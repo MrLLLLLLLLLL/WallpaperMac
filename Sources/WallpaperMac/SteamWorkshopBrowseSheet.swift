@@ -108,6 +108,7 @@ struct SteamWorkshopBrowseSheet: View {
     @State private var downloadQueue = WorkshopDownloadQueue()
     @State private var pausedDownloadItemID: String?
     @State private var queueNeedsLogin = false
+    @State private var isDownloadQueueExpanded = false
     @State private var downloadTask: Task<Void, Never>?
     @State private var isClosing = false
     @State private var searchDebounce: Task<Void, Never>?
@@ -140,6 +141,10 @@ struct SteamWorkshopBrowseSheet: View {
             + (sort == .trending ? 0 : 1)
     }
 
+    private var hasTagFilterSelection: Bool {
+        !selectedTags.isEmpty || !selectedResolutionTags.isEmpty
+    }
+
     private var currentQuery: WorkshopBrowseQuery {
         WorkshopBrowseQuery(
             search: searchText.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -148,7 +153,7 @@ struct SteamWorkshopBrowseSheet: View {
             page: page,
             ageRatings: selectedAgeRatings,
             presetFilter: selectedPresetFilter,
-            requiredTags: selectedTags.union(selectedResolutionTags)
+            matchingAnyTags: selectedTags.union(selectedResolutionTags)
         )
     }
 
@@ -560,7 +565,8 @@ struct SteamWorkshopBrowseSheet: View {
                     filterSection(
                         filterText("分辨率", "Resolution"),
                         selectedCount: selectedResolutionTags.count,
-                        isExpanded: $isResolutionSectionExpanded
+                        isExpanded: $isResolutionSectionExpanded,
+                        subtitle: filterText("任一项匹配", "Any match")
                     ) {
                         if selectedPresetFilter == .all {
                             searchField(
@@ -599,7 +605,7 @@ struct SteamWorkshopBrowseSheet: View {
                         filterText("标签", "Tags"),
                         selectedCount: selectedTags.count,
                         isExpanded: $isTagsSectionExpanded,
-                        subtitle: filterText("同时匹配", "Match all")
+                        subtitle: filterText("任一项匹配", "Any match")
                     ) {
                         if selectedPresetFilter == .all {
                             searchField(
@@ -827,7 +833,7 @@ struct SteamWorkshopBrowseSheet: View {
                 .padding(.bottom, 10)
             }
             if hasPendingDownloadWork {
-                downloadQueueSummary
+                downloadQueuePanel
                     .padding(.bottom, 8)
             }
             resultsBody
@@ -837,40 +843,244 @@ struct SteamWorkshopBrowseSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var downloadQueueSummary: some View {
-        HStack(spacing: 8) {
-            Image(systemName: pausedDownloadItemID == nil ? "arrow.down.circle" : "pause.circle.fill")
-                .foregroundStyle(pausedDownloadItemID == nil ? AppTheme.Palette.accent : AppTheme.Palette.warning)
-            Group {
-                if isDownloading, let activeDownloadItem {
-                    Text("正在下载「\(activeDownloadItem.title)」 · 后续 \(downloadQueue.count) 项")
-                } else if let pausedDownloadItemID,
-                          let failedTitle = downloadQueue.items.first(where: { $0.id == pausedDownloadItemID })?.title {
-                    Text("队列已暂停 · \(failedTitle)")
+    private var downloadQueuePanel: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: pausedDownloadItemID == nil ? "arrow.down.circle" : "pause.circle.fill")
+                    .foregroundStyle(pausedDownloadItemID == nil ? AppTheme.Palette.accent : AppTheme.Palette.warning)
+                Text("下载队列")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.Palette.text)
+                Text("\(downloadQueue.count + (isDownloading ? 1 : 0)) 项")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+                if pausedDownloadItemID != nil {
+                    Text("已暂停")
+                        .font(AppTheme.Typography.micro.weight(.semibold))
+                        .foregroundStyle(AppTheme.Palette.warning)
                 } else if queueNeedsLogin {
-                    Text("等待 Steam 登录 · \(downloadQueue.count) 项")
-                } else {
-                    Text("队列中 \(downloadQueue.count) 项 · 按加入顺序下载")
+                    Text("需要登录")
+                        .font(AppTheme.Typography.micro.weight(.semibold))
+                        .foregroundStyle(AppTheme.Palette.warning)
                 }
-            }
-            .font(.caption)
-            .foregroundStyle(AppTheme.Palette.textSecondary)
-            .lineLimit(1)
-            Spacer(minLength: 4)
-            if !downloadQueue.isEmpty {
-                Button("清空待下载") {
-                    clearPendingDownloadQueue()
+                Spacer(minLength: 4)
+                if !downloadQueue.isEmpty {
+                    Button("清空待下载") {
+                        clearPendingDownloadQueue()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+                    .help("移除所有尚未开始的项目")
+                }
+                Button(isDownloadQueueExpanded ? "收起" : "展开") {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isDownloadQueueExpanded.toggle()
+                    }
                 }
                 .buttonStyle(.plain)
                 .font(.caption)
+                .foregroundStyle(AppTheme.Palette.accent)
+                .accessibilityLabel(isDownloadQueueExpanded ? "收起下载队列" : "展开下载队列")
+                .accessibilityValue(isDownloadQueueExpanded ? "已展开" : "已折叠")
+                .help("队列按加入顺序逐项下载；失败时可重试或跳过后继续。")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            if isDownloadQueueExpanded {
+                ThemeHairline()
+                ScrollView {
+                    VStack(spacing: 0) {
+                        if isDownloading, let activeDownloadItem {
+                            activeDownloadQueueRow(activeDownloadItem)
+                            if !downloadQueue.isEmpty { ThemeHairline() }
+                        }
+
+                        ForEach(downloadQueue.items, id: \.id) { item in
+                            downloadQueueItemRow(
+                                item,
+                                position: downloadQueuePosition(for: item) ?? 1
+                            )
+                            if item.id != downloadQueue.items.last?.id { ThemeHairline() }
+                        }
+
+                        if downloadQueue.isEmpty,
+                           !isDownloading,
+                           let pendingDownloadItem {
+                            pendingDownloadQueueRow(pendingDownloadItem)
+                        }
+                    }
+                }
+                .frame(maxHeight: 210)
+                .scrollIndicators(.automatic)
+            }
+        }
+        .background(AppTheme.Palette.raised, in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(AppTheme.Palette.hairline, lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func activeDownloadQueueRow(_ item: WorkshopBrowseItem) -> some View {
+        let progress = downloadProgress ?? WorkshopDownloadProgress(stage: .preparing, itemID: item.id)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppTheme.Palette.text)
+                        .lineLimit(1)
+                    Text("第 1 / \(downloadQueue.count + 1) 项 · \(downloadStageTitle(progress))")
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button(isDownloadCancelling ? "正在取消…" : "取消") {
+                    cancelDownload()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isDownloadCancelling)
+                .accessibilityLabel("取消下载 \(item.title)")
+            }
+            ProgressView(value: progress.fraction)
+                .tint(AppTheme.Palette.accent)
+                .accessibilityLabel("\(item.title) 下载进度，\(downloadProgressSummary(progress))")
+            Text("\(downloadProgressDetail(progress)) · \(downloadProgressSummary(progress))")
+                .font(AppTheme.Typography.micro)
                 .foregroundStyle(AppTheme.Palette.textSecondary)
-                .help("移除所有尚未开始的项目")
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+    }
+
+    private func downloadQueueItemRow(_ item: WorkshopBrowseItem, position: Int) -> some View {
+        let failure = downloadFailures[item.id]
+        let isPaused = pausedDownloadItemID == item.id
+        let isCheckingLogin = isCheckingDownloadLogin && pendingDownloadItem?.id == item.id
+        let needsLogin = queueNeedsLogin && downloadQueue.first?.id == item.id
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: failure != nil ? "exclamationmark.triangle.fill" : (isPaused ? "pause.circle.fill" : "clock"))
+                    .foregroundStyle(failure != nil ? AppTheme.Palette.danger : (isPaused ? AppTheme.Palette.warning : AppTheme.Palette.accent))
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppTheme.Palette.text)
+                        .lineLimit(1)
+                    Text(queueItemStatus(item, position: position, failure: failure, isCheckingLogin: isCheckingLogin, isPaused: isPaused))
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(failure == nil ? AppTheme.Palette.textSecondary : AppTheme.Palette.danger)
+                        .lineLimit(1)
+                }
+            }
+
+            if let failure {
+                Text(failure.message)
+                    .font(AppTheme.Typography.micro)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                queueFailureActions(failure, item: item)
+            } else if needsLogin {
+                Button("登录并开始队列") { beginQueuedDownloadLogin() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else {
+                HStack {
+                    Spacer()
+                    Button("移除") { removeQueuedDownload(item) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityLabel("从下载队列移除 \(item.title)")
+                }
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(AppTheme.Palette.raised, in: RoundedRectangle(cornerRadius: 6))
-        .accessibilityElement(children: .contain)
+        .padding(.vertical, 8)
+    }
+
+    private func queueItemStatus(
+        _ item: WorkshopBrowseItem,
+        position: Int,
+        failure: DownloadFailurePresentation?,
+        isCheckingLogin: Bool,
+        isPaused: Bool
+    ) -> String {
+        if let failure { return "\(failure.title) · 队列已暂停" }
+        if isCheckingLogin { return "正在检查 Steam 登录状态…" }
+        if isPaused { return "队列已暂停" }
+        if queueNeedsLogin && downloadQueue.first?.id == item.id { return "等待 Steam 登录" }
+        if pausedDownloadItemID != nil { return "等待前项重试或跳过后继续" }
+        return "排队第 \(position) / \(downloadQueue.count + (isDownloading ? 1 : 0)) 项 · 依次下载"
+    }
+
+    @ViewBuilder
+    private func queueFailureActions(_ failure: DownloadFailurePresentation, item: WorkshopBrowseItem) -> some View {
+        switch failure.recovery {
+        case .relogin:
+            HStack(spacing: 6) {
+                Button("重新登录并重试") { beginDownloadRecoveryLogin(for: item) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("跳过并继续") { skipFailedDownload(item) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        case .retry:
+            HStack(spacing: 6) {
+                Button("重试并继续") { retryDownload(item) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("跳过并继续") { skipFailedDownload(item) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        case .networkAndRetry:
+            HStack(spacing: 6) {
+                Button("重试并继续") { retryDownload(item) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("网络设置", action: openNetworkSettings)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("跳过") { skipFailedDownload(item) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        case .none:
+            Button("跳过并继续队列") { skipFailedDownload(item) }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+    }
+
+    private func pendingDownloadQueueRow(_ item: WorkshopBrowseItem) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AppTheme.Palette.text)
+                    .lineLimit(1)
+                Text("正在检查 Steam 登录状态…")
+                    .font(AppTheme.Typography.micro)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
     }
 
     private func loadErrorBanner(_ message: String) -> some View {
@@ -925,7 +1135,9 @@ struct SteamWorkshopBrowseSheet: View {
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(AppTheme.Palette.textTertiary)
             Text(loadError == nil
-                 ? (hasNext ? "本页没有视频项目" : "没有可显示的视频项目")
+                 ? (hasNext
+                    ? (hasTagFilterSelection ? "本页没有匹配所选任一分辨率或标签的项目" : "本页没有视频项目")
+                    : (hasTagFilterSelection ? "没有符合所选分辨率或标签的项目" : "没有可显示的视频项目"))
                  : "暂时无法加载结果")
                 .font(.callout.weight(.medium))
             if loadError == nil && hasNext {
@@ -1461,13 +1673,20 @@ struct SteamWorkshopBrowseSheet: View {
         let progress = downloadProgress ?? WorkshopDownloadProgress(stage: .preparing)
         return VStack(alignment: .leading, spacing: 8) {
             Label(
-                isDownloadCancelling ? "正在停止并清理临时文件…" : "\(downloadStageTitle(progress)) · 进度显示在对应卡片上",
+                isDownloadCancelling ? "正在停止并清理临时文件…" : "\(downloadStageTitle(progress)) · \(downloadProgressDetail(progress))",
                 systemImage: isDownloadCancelling ? "hourglass" : "arrow.down.circle"
             )
             .font(.caption)
             .foregroundStyle(AppTheme.Palette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
+            ProgressView(value: progress.fraction)
+                .tint(AppTheme.Palette.accent)
+                .accessibilityLabel("下载进度，\(downloadProgressSummary(progress))")
             HStack {
+                Text(downloadProgressSummary(progress))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
                 Spacer()
                 Button(isDownloadCancelling ? "正在取消…" : "取消下载") {
                     cancelDownload()
@@ -1521,6 +1740,15 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func formattedBytes(_ value: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+
+    private func downloadProgressSummary(_ progress: WorkshopDownloadProgress) -> String {
+        let percentage = progress.fraction.map { "\(Int(($0 * 100).rounded()))%" }
+        if let receivedBytes = progress.receivedBytes, let expectedBytes = progress.expectedBytes {
+            let byteCount = "\(formattedBytes(receivedBytes)) / \(formattedBytes(expectedBytes))"
+            return percentage.map { "\($0) · \(byteCount)" } ?? byteCount
+        }
+        return percentage ?? "正在处理"
     }
 
     private func downloadFailureBody(

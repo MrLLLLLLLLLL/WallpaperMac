@@ -261,12 +261,27 @@ public actor WorkshopBrowseClient {
         if let cached = pageCache[query], Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
             return cached.value
         }
+        let listingQuery = Self.queryForServerListing(query)
+        if listingQuery != query,
+           let cached = pageCache[listingQuery],
+           Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
+            return cached.value
+        }
         if let cached = listingCache[query], Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
             return cached.value
         }
-        let listing = try await fetchListingWithRetry(for: query)
-        cacheListing(listing, for: query)
+        if let cached = listingCache[listingQuery], Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
+            return cached.value
+        }
+        let listing = try await fetchListingWithRetry(for: listingQuery)
+        cacheListing(listing, for: listingQuery)
         return listing
+    }
+
+    private static func queryForServerListing(_ query: WorkshopBrowseQuery) -> WorkshopBrowseQuery {
+        var listingQuery = query
+        listingQuery.matchingAnyTags.removeAll()
+        return listingQuery
     }
 
     /// Enriches a listing with ratings, tags and file sizes, then caches it.
@@ -285,9 +300,14 @@ public actor WorkshopBrowseClient {
             enrichedItems = listing.items.map { byID[$0.id] ?? $0 }
         }
         // The HTML listing contains candidates before their type metadata is
-        // known. Only enriched Video-tagged projects may leave this boundary.
+        // known. Only enriched Video projects that pass the optional facet
+        // filter may leave this boundary.
+        let importableItems = enrichedItems.filter(\.isImportable)
+        let matchingItems = query.map { query in
+            importableItems.filter { query.matchesAnySelectedTag(in: $0.tags) }
+        } ?? importableItems
         let result = WorkshopBrowsePage(
-            items: enrichedItems.filter(\.isImportable),
+            items: matchingItems,
             page: listing.page,
             hasNext: listing.hasNext
         )
@@ -343,7 +363,7 @@ public actor WorkshopBrowseClient {
         var request = URLRequest(url: url)
         request.timeoutInterval = 25
         request.setValue(
-            "WallpaperMac/0.3.0 (macOS; public Workshop browser)",
+            "WallpaperMac/0.3.1 (macOS; public Workshop browser)",
             forHTTPHeaderField: "User-Agent"
         )
 

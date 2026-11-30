@@ -3115,6 +3115,14 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     let allPresetTags = WorkshopBrowseQuery(requiredTags: ["preset", "Audio responsive"])
     try expect(allPresetTags.requiredTagList, equals: ["Audio responsive"], "Preset never enters the ordinary tag list")
 
+    let anyTags = WorkshopBrowseQuery(matchingAnyTags: ["Anime", "1080p"])
+    try expect(anyTags.matchesAnySelectedTag(in: ["Video", "Anime"]), equals: true, "one matching optional tag is enough")
+    try expect(anyTags.matchesAnySelectedTag(in: ["Video", "1080P"]), equals: true, "tag matching is case-insensitive")
+    try expect(anyTags.matchesAnySelectedTag(in: ["Video", "Nature"]), equals: false, "items with no selected tag are excluded")
+    let anyTagsURL = WorkshopBrowseClient.browseURL(for: anyTags).absoluteString
+    try expect(anyTagsURL.contains("Anime"), equals: false, "disjunctive optional tags are filtered after metadata loading")
+    try expect(anyTagsURL.contains("1080p"), equals: false, "Steam is not given conjunctive required tags for OR filters")
+
     // Page clamps to 1.
     try expect(WorkshopBrowseQuery(page: 0).page, equals: 1, "page clamped")
 }
@@ -3268,6 +3276,12 @@ func testWorkshopBrowseRetriesTemporaryListingFailureAndCachesNames() async thro
     let cached = try await client.browseListing(for: query)
     try expect(cached, equals: listing, "the listing cache serves names without another request")
     try expect(WorkshopBrowseMockURLProtocol.requestCount, equals: 2, "cached listing avoids duplicate network traffic")
+
+    var tagQuery = query
+    tagQuery.matchingAnyTags = ["Anime"]
+    let cachedForTagFilter = try await client.browseListing(for: tagQuery)
+    try expect(cachedForTagFilter, equals: listing, "OR tag filters reuse the unfiltered Steam listing")
+    try expect(WorkshopBrowseMockURLProtocol.requestCount, equals: 2, "client-side tag filters do not repeat identical Steam requests")
 }
 
 func testWorkshopBrowseExposesOnlyVideoProjects() async throws {
@@ -3337,6 +3351,39 @@ func testWorkshopBrowseExposesOnlyVideoProjects() async throws {
     } catch let error as WorkshopMetadataError {
         try expect(error, equals: .unavailable, "direct lookup rejects unavailable items")
     }
+}
+
+func testWorkshopBrowseMatchesAnySelectedTagOrResolution() async throws {
+    func item(_ id: String, tags: [String]) -> WorkshopBrowseItem {
+        WorkshopBrowseItem(
+            id: id,
+            title: id,
+            previewURL: nil,
+            tags: tags,
+            fileSizeBytes: nil,
+            itemDescription: ""
+        )
+    }
+
+    let listing = WorkshopBrowsePage(
+        items: [
+            item("anime", tags: ["Video", "Anime"]),
+            item("resolution", tags: ["Video", "1080p"]),
+            item("both", tags: ["Video", "Anime", "1080p"]),
+            item("neither", tags: ["Video", "Nature"]),
+            item("unsupported", tags: ["Scene", "Anime"])
+        ],
+        page: 2,
+        hasNext: true
+    )
+    let query = WorkshopBrowseQuery(matchingAnyTags: ["Anime", " 1080P "])
+    let result = try await WorkshopBrowseClient().loadDetails(for: listing, query: query)
+
+    try expect(result.items.map(\.id), equals: ["anime", "resolution", "both"], "any selected tag or resolution matches, while unsupported types stay hidden")
+    try expect(result.page, equals: 2, "tag filtering preserves the Steam page number")
+    try expect(result.hasNext, equals: true, "tag filtering preserves pagination availability")
+    try expect(query.matchesAnySelectedTag(in: ["Video", "Nature"]), equals: false, "unmatched item tags are filtered out")
+    try expect(WorkshopBrowseQuery().matchesAnySelectedTag(in: ["Video"]), equals: true, "no optional selection leaves items unfiltered")
 }
 
 func testWorkshopBrowseItemAgeRatingFromTags() throws {
@@ -4329,6 +4376,7 @@ let tests: [(String, () throws -> Void)] = [
     ("lists known Workshop tags with Steam query names", testWorkshopBrowseTagDirectoryUsesSteamQueryNames),
     ("retries temporary Workshop listing failures and caches names", { try runAsyncTest { try await testWorkshopBrowseRetriesTemporaryListingFailureAndCachesNames() } }),
     ("Workshop browser exposes only video projects", { try runAsyncTest { try await testWorkshopBrowseExposesOnlyVideoProjects() } }),
+    ("matches any selected Workshop tag or resolution", { try runAsyncTest { try await testWorkshopBrowseMatchesAnySelectedTagOrResolution() } }),
     ("parses age rating from tags", testWorkshopBrowseItemAgeRatingFromTags),
     ("extracts workshop browse ids from html", testWorkshopBrowseItemIDsFromHTMLMarkers),
     ("reads Workshop names before detail metadata", testWorkshopBrowseSummariesReadTitlesBeforeDetails),

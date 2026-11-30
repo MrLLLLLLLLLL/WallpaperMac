@@ -63,9 +63,13 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     public var page: Int
     public var ageRatings: Set<WorkshopAgeRating>
     public var presetFilter: WorkshopPresetFilter
-    /// Additional Workshop tags are conjunctive: an item must carry all of
+    /// Server-side Workshop tags are conjunctive: an item must carry all of
     /// them. Type and age-rating options use exclusions for OR within a facet.
     public var requiredTags: Set<String>
+    /// Optional resolution and ordinary tags form one disjunctive group. Steam
+    /// cannot express this in one browse URL, so matching happens after details
+    /// are loaded.
+    public var matchingAnyTags: Set<String>
     /// Types to exclude when no explicit type selection is active. The app's
     /// Workshop browser currently limits results to downloadable video items.
     public var excludedKinds: Set<WorkshopKind>
@@ -90,7 +94,8 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
         kindFilters: Set<WorkshopKind> = [],
         ageRatings: Set<WorkshopAgeRating> = [],
         presetFilter: WorkshopPresetFilter = .all,
-        requiredTags: Set<String> = []
+        requiredTags: Set<String> = [],
+        matchingAnyTags: Set<String> = []
     ) {
         self.search = search
         self.kindFilters = kindFilters.isEmpty ? kindFilter.map { Set([$0]) } ?? [] : kindFilters
@@ -102,7 +107,18 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0.caseInsensitiveCompare("Preset") != .orderedSame }
         self.requiredTags = presetFilter == .all ? Set(normalizedTags) : []
+        self.matchingAnyTags = presetFilter == .all
+            ? Set(matchingAnyTags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            : []
         self.excludedKinds = excludedKinds
+    }
+
+    public func matchesAnySelectedTag(in itemTags: [String]) -> Bool {
+        matchingAnyTags.isEmpty || itemTags.contains { itemTag in
+            matchingAnyTags.contains { selectedTag in
+                itemTag.localizedCaseInsensitiveCompare(selectedTag) == .orderedSame
+            }
+        }
     }
 
     /// Tag name used for a single type selection. Multiple types are OR-ed

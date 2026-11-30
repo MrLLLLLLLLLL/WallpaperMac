@@ -42,7 +42,7 @@ open dist/WallpaperMac.app
 
 ### 持久化与兼容性约束
 
-详细协议见 [存储与恢复协议](docs/development/storage-and-recovery.md)。
+字段与目录布局见 [README 的壁纸库说明](README.md#壁纸库与文件结构)；迁移、恢复与写盘边界以实现和核心回归覆盖为准。
 
 - managedCopy 资源使用 `Assets/{UUID}/{原始文件名}`；旧 `Assets/{UUID}-{原始文件名}` 必须在加载时迁移，不能只改新导入路径。
 - 外部引用只能移除索引记录，不能删除用户原文件；托管副本才可以由应用删除。
@@ -107,14 +107,14 @@ git diff --check
 - 一个提交聚焦一个可审查目的，例如 `fix: 修复队列切换后的播放器释放` 或 `docs: 重构安装与数据说明`。
 - PR 描述说明用户可见行为、受影响资源类型、兼容性、系统边界，以及实际执行过的验证命令。
 - 不把 `dist/`、`.build/` 或无关格式化改动混入功能 PR。
-- 影响版本行为时更新 `CHANGELOG.md`；需要发布说明时在本地 `docs/release-notes/` 补充，但该目录按项目约定不随公开仓库分发。
-- 不要通过 PR 修改发布公钥、签名密钥、私有用户文档或真实用户数据。
+- 影响版本行为时更新 `CHANGELOG.md`；发布说明应写入对应版本章节，供用户和 GitHub Release 共用。
+- 不要通过 PR 修改发布公钥、签名密钥或真实用户数据。
 
 ## 6. 发布流程
 
 只有维护者明确要求时才执行：
 
-1. 确认 `VERSION`、`ApplicationVersionInfo.developmentFallbackVersion`、README 当前版本、`CHANGELOG.md` 和 `docs/release-notes/<version>.md` 已同步，工作区干净。
+1. 确认 `VERSION`、`ApplicationVersionInfo.developmentFallbackVersion`、README 当前版本和 `CHANGELOG.md` 已同步，工作区干净。
 2. 设置 `WALLPAPERMAC_UPDATE_SIGNING_KEY` 与 `WALLPAPERMAC_UPDATE_SIGNING_PUBLIC_KEY`（worktree 中指向主 checkout），运行 `./scripts/test-release.sh`，必须输出 `ALL_RELEASE_TESTS_PASSED`。
 3. 运行 `./scripts/build-release.sh`，生成同源 ZIP、DMG、`.zip.sig` 和 `SHA256SUMS.txt`。缺私钥时 fail-closed；`WALLPAPERMAC_ALLOW_UNSIGNED=1` 只供本地开发。
 4. 运行 `./scripts/publish-release.sh --yes`，创建标签、推送、创建 Release 上传四个产物，并自动用生产模式 `update-artifact-smoke.sh` 校验线上产物，要求输出 `PUBLISH_RELEASE_PASSED`。

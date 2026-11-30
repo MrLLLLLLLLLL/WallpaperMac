@@ -52,7 +52,7 @@ public struct WorkshopMetadata: Equatable, Sendable {
     public var kindFromTags: WorkshopKind? {
         // Fail closed when Steam supplies conflicting type tags. Any known
         // non-video type wins over Video, so a mislabeled web item cannot
-        // enter the 0.3.0 video-only Workshop browser.
+        // enter the video-only Workshop browser.
         if tags.contains("Application") { return .application }
         if tags.contains("Scene") { return .scene }
         if tags.contains("Web") { return .web }
@@ -64,7 +64,7 @@ public struct WorkshopMetadata: Equatable, Sendable {
         consumerAppID == 431960
     }
 
-    /// True when metadata rules the item out of the 0.3.0 video-only import.
+    /// True when metadata rules the item out of the video-only import flow.
     public var unsupportedReason: WorkshopUnsupportedReason? {
         guard isAvailable else { return .unavailable }
         if let app = consumerAppID, app != 431960 {

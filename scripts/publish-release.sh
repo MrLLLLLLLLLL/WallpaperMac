@@ -17,13 +17,20 @@ fi
 ZIP="dist/WallpaperMac-v${VERSION}-macOS.zip"
 DMG="dist/WallpaperMac-v${VERSION}-macOS.dmg"
 SUMS="dist/WallpaperMac-v${VERSION}-SHA256SUMS.txt"
-NOTES="docs/release-notes/${VERSION}.md"
 PUBLIC_KEY="${WALLPAPERMAC_UPDATE_SIGNING_PUBLIC_KEY:-$ROOT/secrets/WallpaperMac.update.key.pub}"
+NOTES_FILE="$(mktemp "${TMPDIR:-/tmp}/wallpapermac-release-body.XXXXXX")"
+trap 'rm -f "$NOTES_FILE"' EXIT INT TERM
+
+awk -v version="$VERSION" '
+    index($0, "## [" version "] - ") == 1 { found = 1; next }
+    found && index($0, "## [") == 1 { exit }
+    found { print }
+' CHANGELOG.md > "$NOTES_FILE"
+[[ -s "$NOTES_FILE" ]] || { print -u2 "Missing CHANGELOG section for version $VERSION"; exit 1; }
 
 for f in "$ZIP" "$ZIP.sig" "$DMG" "$SUMS"; do
     [[ -f "$f" ]] || { print -u2 "Missing release artifact: $f (run build-release.sh first)"; exit 1; }
 done
-[[ -f "$NOTES" ]] || { print -u2 "Missing release notes: $NOTES"; exit 1; }
 command -v gh >/dev/null || { print -u2 "gh CLI is required"; exit 1; }
 
 if [[ "${1:-}" != "--yes" ]]; then
@@ -63,7 +70,7 @@ git push origin "v$VERSION"
 printf '%s\n' "== Creating GitHub release =="
 gh release create "v$VERSION" \
     --title "WallpaperMac $VERSION" \
-    --notes-file "$NOTES" \
+    --notes-file "$NOTES_FILE" \
     "$DMG" "$ZIP" "$ZIP.sig" "$SUMS"
 
 printf '%s\n' '== Verifying live artifacts (production smoke) =='

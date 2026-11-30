@@ -1,8 +1,8 @@
 # WallpaperMac
 
-WallpaperMac 是一个原生 macOS 壁纸引擎与壁纸库管理器。**0.3.0 重磅接入 Wallpaper Engine Steam 创意工坊**，可浏览并导入视频壁纸；创意工坊列表仅显示视频项目。壁纸库也支持图片、视频、本地 HTML 项目和 HTTP/HTTPS 网页壁纸，并提供多显示器、播放队列、隐藏壁纸、主题、自动更新和锁屏图片同步。
+WallpaperMac 是一个原生 macOS 壁纸引擎与壁纸库管理器。**0.3.0 重磅接入 Wallpaper Engine Steam 创意工坊**，可浏览并导入视频壁纸；创意工坊列表仅显示视频项目。0.3.1 在创意工坊加入默认折叠的下载队列，可直接恢复暂停或失败的下载；分辨率和标签按任一匹配筛选，并按队列顺序逐项下载。壁纸库也支持图片、视频、本地 HTML 项目和 HTTP/HTTPS 网页壁纸，并提供多显示器、播放队列、隐藏壁纸、主题、自动更新和锁屏图片同步。
 
-当前版本：**0.3.0** · 最新发布版：**0.3.0** · 平台：**macOS 13+** · 构建：**Swift Package Manager** · 许可证：**GPL-3.0-or-later**
+当前版本：**0.3.1** · 最新发布版：**0.3.1（2026-12-01）** · 平台：**macOS 13+** · 构建：**Swift Package Manager** · 许可证：**GPL-3.0-or-later**
 
 ## 文档导航
 
@@ -15,8 +15,6 @@ WallpaperMac 是一个原生 macOS 壁纸引擎与壁纸库管理器。**0.3.0 �
 - [开发与测试](#开发与测试)
 - [发布](#发布)
 - [贡献与安全](#贡献与安全)
-
-本地文档中心还提供：[快速开始](docs/guides/quick-start.md)、[网页模板指南](docs/guides/web-wallpaper-template.md)、[构建与发布手册](docs/development/build-and-release.md)、[发布检查清单](docs/release-checklist.md)。这些 `docs/` 内容按项目约定只保存在本地，不随公开仓库分发。
 
 ## 产品能力
 
@@ -110,7 +108,7 @@ Library/
 
 外部引用不是资源复制。移动原文件、拔出磁盘或权限变化会使条目标记为失效；重新挂载、恢复路径或使用应用内重新定位即可。若希望应用独立保存素材，导入时选择“复制到应用库”。
 
-详细的字段、迁移事务、备份恢复和完整快照写盘协议见 [存储与恢复协议](docs/development/storage-and-recovery.md)。
+字段、迁移事务、备份恢复和完整快照写盘行为以本节的数据目录说明及实现为准。
 
 ## 播放、队列与多显示器
 
@@ -206,7 +204,7 @@ open dist/WallpaperMac.app
 
 ## 发布
 
-只有维护者明确要求时才发版。版本载体必须一致：`VERSION`、`ApplicationVersionInfo.developmentFallbackVersion`、README 当前版本、`CHANGELOG.md` 和 `docs/release-notes/<version>.md`。
+只有维护者明确要求时才发版。版本载体必须一致：`VERSION`、`ApplicationVersionInfo.developmentFallbackVersion`、README 当前版本和 `CHANGELOG.md`。
 
 ```bash
 # 本地完整发布闸门（worktree 中请将两个变量指向主 checkout 的 secrets/）
