@@ -78,7 +78,18 @@ struct WallpaperContextMenu: View {
         }
 
         if !isBatch {
-            Button(item.sourceURL.isFileURL ? "在 Finder 中显示" : "在浏览器中打开") { model.showInFinder(item) }
+            // Local web wallpapers can be previewed in a real browser over
+            // the loopback server (file:// pages would break there too);
+            // Finder reveal stays available alongside it.
+            if item.type == .web, item.sourceURL.isFileURL,
+               let httpURL = LocalWallpaperServer.shared.url(forItem: item) {
+                Button("在浏览器中打开") {
+                    NSWorkspace.shared.open(httpURL)
+                }
+                Button("在 Finder 中显示") { model.showInFinder(item) }
+            } else {
+                Button(item.sourceURL.isFileURL ? "在 Finder 中显示" : "在浏览器中打开") { model.showInFinder(item) }
+            }
         }
 
         if !queuesContainingSelection.isEmpty {

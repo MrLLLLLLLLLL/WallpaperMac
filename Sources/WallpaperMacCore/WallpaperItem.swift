@@ -98,6 +98,7 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, type, sourceURL, playbackURL, entryURL, relativeEntryPath, storageMode, thumbnailURL, lockScreenOverrideURL, metadata, availability
         case createdAt, lastUsedAt, isFavorite, groupID, fitModeOverride, isHidden
+        case workshopItemID, workshopProperties, workshopPropertyDefaults
     }
 
     public let id: UUID
@@ -128,6 +129,13 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
     public var lockScreenOverrideURL: URL?
     public var metadata: WallpaperMetadata?
     public var availability: WallpaperAvailability
+    /// Steam Workshop id for items imported through the Workshop browser.
+    /// Optional so older library indexes continue to decode unchanged.
+    public var workshopItemID: String?
+    /// Resolved Wallpaper Engine settings carried by a Workshop preset.
+    public var workshopProperties: [String: WorkshopJSONValue]?
+    /// Original resolved values used by this wallpaper, for a one-click reset.
+    public var workshopPropertyDefaults: [String: WorkshopJSONValue]?
     public var createdAt: Date
     public var lastUsedAt: Date?
     public var isFavorite: Bool
@@ -152,6 +160,15 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
         // missing availability must not look healthy, and missing createdAt
         // must not sort the item as brand new.
         availability = try container.decodeIfPresent(WallpaperAvailability.self, forKey: .availability) ?? .missing
+        workshopItemID = try container.decodeIfPresent(String.self, forKey: .workshopItemID)
+        workshopProperties = try container.decodeIfPresent(
+            [String: WorkshopJSONValue].self,
+            forKey: .workshopProperties
+        )
+        workshopPropertyDefaults = try container.decodeIfPresent(
+            [String: WorkshopJSONValue].self,
+            forKey: .workshopPropertyDefaults
+        )
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast
         lastUsedAt = try container.decodeIfPresent(Date.self, forKey: .lastUsedAt)
         isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
@@ -173,6 +190,9 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
         lockScreenOverrideURL: URL? = nil,
         metadata: WallpaperMetadata? = nil,
         availability: WallpaperAvailability = .available,
+        workshopItemID: String? = nil,
+        workshopProperties: [String: WorkshopJSONValue]? = nil,
+        workshopPropertyDefaults: [String: WorkshopJSONValue]? = nil,
         createdAt: Date = Date(),
         lastUsedAt: Date? = nil,
         isFavorite: Bool = false,
@@ -192,6 +212,9 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
         self.lockScreenOverrideURL = lockScreenOverrideURL
         self.metadata = metadata
         self.availability = availability
+        self.workshopItemID = workshopItemID
+        self.workshopProperties = workshopProperties
+        self.workshopPropertyDefaults = workshopPropertyDefaults
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
         self.isFavorite = isFavorite

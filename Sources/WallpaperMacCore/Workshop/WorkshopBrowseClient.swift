@@ -8,6 +8,7 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
     public let tags: [String]
     public let fileSizeBytes: Int64?
     public let itemDescription: String
+    public let metadataLoaded: Bool
 
     public init(
         id: String,
@@ -15,7 +16,8 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
         previewURL: URL?,
         tags: [String],
         fileSizeBytes: Int64?,
-        itemDescription: String
+        itemDescription: String,
+        metadataLoaded: Bool = true
     ) {
         self.id = id
         self.title = title
@@ -23,13 +25,14 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
         self.tags = tags
         self.fileSizeBytes = fileSizeBytes
         self.itemDescription = itemDescription
+        self.metadataLoaded = metadataLoaded
     }
 
     public var kind: WorkshopKind {
         if tags.contains("Application") { return .application }
         if tags.contains("Scene") { return .scene }
-        if tags.contains("Video") { return .video }
         if tags.contains("Web") { return .web }
+        if tags.contains("Video") { return .video }
         return .unknown
     }
 
@@ -41,9 +44,16 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
         return nil
     }
 
-    /// v1 can import only video and web items.
+    public var isPreset: Bool {
+        tags.contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("Preset") == .orderedSame
+        }
+    }
+
+    /// The Workshop browser only exposes video projects in this release.
     public var isImportable: Bool {
-        kind == .video || kind == .web
+        kind == .video && !isPreset
     }
 }
 
@@ -69,6 +79,8 @@ public actor WorkshopBrowseClient {
         case httpStatus(Int)
         case layoutChanged
         case emptyPage
+        case detailsUnavailable
+        case videoProjectsOnly
 
         public var errorDescription: String? {
             switch self {
@@ -80,6 +92,10 @@ public actor WorkshopBrowseClient {
                 return "Steam 页面结构已变化，暂时无法解析列表。可以改用条目链接导入。"
             case .emptyPage:
                 return "没有更多结果了。"
+            case .detailsUnavailable:
+                return "已找到此页工坊条目，但 Steam 暂未返回条目详情。请重试，当前页不会被当作末页。"
+            case .videoProjectsOnly:
+                return "创意工坊当前仅显示视频项目；该条目不会加入结果列表。"
             }
         }
     }
@@ -89,14 +105,23 @@ public actor WorkshopBrowseClient {
 
     private let session: URLSession
     private let metadataClient: WorkshopMetadataClient
+    private struct CachedPage {
+        let value: WorkshopBrowsePage
+        let storedAt: Date
+    }
+    private var pageCache: [WorkshopBrowseQuery: CachedPage] = [:]
+    private var listingCache: [WorkshopBrowseQuery: CachedPage] = [:]
+    private let cacheLifetime: TimeInterval = 300
+    private let maximumCachedPages = 42
+    private let listingRetryLimit = 3
 
     public init(session: URLSession = .shared, metadataClient: WorkshopMetadataClient = WorkshopMetadataClient()) {
         self.session = session
         self.metadataClient = metadataClient
     }
 
-    /// Builds the public browse URL from a query. `kindFilter` maps to Steam's
-    /// requiredtags (AND semantics); excluded types go to `excludedtags[]`.
+    /// Builds the public browse URL from a query. Required tags are conjunctive;
+    /// multi-select type and rating facets are represented with exclusions.
     public static func browseURL(for query: WorkshopBrowseQuery) -> URL {
         var items: [(String, String)] = [
             ("appid", String(appID)),
@@ -108,13 +133,21 @@ public actor WorkshopBrowseClient {
             ("numperpage", String(pageSize)),
             ("l", "english")
         ]
-        if let tag = query.kindTag {
-            items.append(("requiredtags[]", tag))
-        }
+        // The app's Workshop surface is video-only. Keep this invariant in
+        // the request builder too, so a caller cannot use a broader or stale
+        // type selection to expose other project kinds.
+        items.append(("requiredtags[]", "Video"))
         if let rating = query.ageRating {
             items.append(("requiredtags[]", rating.rawValue))
         }
-        items.append(contentsOf: query.excludedKindTags.map { ("excludedtags[]", $0) })
+        items.append(contentsOf: query.requiredTagList
+            .filter { $0.caseInsensitiveCompare("Video") != .orderedSame }
+            .map { ("requiredtags[]", $0) })
+        items.append(contentsOf: query.excludedKindTags
+            .filter { $0.caseInsensitiveCompare("Video") != .orderedSame }
+            .map { ("excludedtags[]", $0) })
+        items.append(contentsOf: query.excludedAgeRatingTags.map { ("excludedtags[]", $0) })
+        items.append(contentsOf: query.excludedPresetTags.map { ("excludedtags[]", $0) })
         let unreserved = CharacterSet(
             charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
         )
@@ -179,19 +212,25 @@ public actor WorkshopBrowseClient {
         return ids
     }
 
-    /// True when the page still names a next page (pagination control exists
-    /// and is not on the last page). Conservative: unknown markup → false.
-    public static func hasNextPage(html: String, currentPage: Int) -> Bool {
-        // Steam renders p=N+1 links when another page exists.
-        let next = "p=\(currentPage + 1)"
-        // Avoid matching the current page's own controls.
-        let current = "p=\(currentPage)"
-        guard let nextRange = html.range(of: next) else { return false }
-        // If the only p= occurrence is the current page, no next.
-        if html.range(of: current) == nil { return true }
-        // Any p=next after the first p=current suggests a next link.
-        _ = nextRange
-        return html.contains("pagebtn") || html.contains(next)
+    /// Steam sometimes omits pagination links even when more results exist.
+    /// Treat any non-empty page as pageable; the next request confirms the end
+    /// and the UI returns to the last successful page if it is empty.
+    public static func hasNextPage(
+        html: String,
+        currentPage: Int,
+        resultCount: Int = 0
+    ) -> Bool {
+        if resultCount >= pageSize { return true }
+        let nextPage = currentPage + 1
+        let pattern = "(?:\\?|&(?:amp;)?)p=\(nextPage)(?:&(?:amp;)?|[\\\"'#])"
+        if let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+           expression.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)) != nil {
+            return true
+        }
+        if html.localizedCaseInsensitiveContains("data-page=\"\(nextPage)\"") {
+            return true
+        }
+        return resultCount > 0
     }
 
     /// One browse page: fetch HTML → ids → enrich via details API.
@@ -207,11 +246,104 @@ public actor WorkshopBrowseClient {
     public func browse(
         for query: WorkshopBrowseQuery
     ) async throws -> WorkshopBrowsePage {
+        if let cached = pageCache[query], Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
+            return cached.value
+        }
+        let listing = try await browseListing(for: query)
+        let result = try await loadDetails(for: listing)
+        cache(result, for: query)
+        return result
+    }
+
+    /// Returns server-rendered names and previews before the slower details API
+    /// is queried. This keeps the page useful while metadata is enriched.
+    public func browseListing(for query: WorkshopBrowseQuery) async throws -> WorkshopBrowsePage {
+        if let cached = pageCache[query], Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
+            return cached.value
+        }
+        if let cached = listingCache[query], Date().timeIntervalSince(cached.storedAt) < cacheLifetime {
+            return cached.value
+        }
+        let listing = try await fetchListingWithRetry(for: query)
+        cacheListing(listing, for: query)
+        return listing
+    }
+
+    /// Enriches a listing with ratings, tags and file sizes, then caches it.
+    public func loadDetails(
+        for listing: WorkshopBrowsePage,
+        query: WorkshopBrowseQuery? = nil
+    ) async throws -> WorkshopBrowsePage {
+        let ids = listing.items.filter { !$0.metadataLoaded }.map(\.id)
+        let enrichedItems: [WorkshopBrowseItem]
+        if ids.isEmpty {
+            enrichedItems = listing.items
+        } else {
+            let details = try await enrich(ids: ids)
+            guard !details.isEmpty else { throw BrowseError.detailsUnavailable }
+            let byID = Dictionary(uniqueKeysWithValues: details.map { ($0.id, $0) })
+            enrichedItems = listing.items.map { byID[$0.id] ?? $0 }
+        }
+        // The HTML listing contains candidates before their type metadata is
+        // known. Only enriched Video-tagged projects may leave this boundary.
+        let result = WorkshopBrowsePage(
+            items: enrichedItems.filter(\.isImportable),
+            page: listing.page,
+            hasNext: listing.hasNext
+        )
+        if let query {
+            cache(result, for: query)
+            cacheListing(result, for: query)
+        }
+        return result
+    }
+
+    private func fetchListingWithRetry(for query: WorkshopBrowseQuery) async throws -> WorkshopBrowsePage {
+        var lastError: Error = BrowseError.network("未知错误")
+        for attempt in 1...listingRetryLimit {
+            try Task.checkCancellation()
+            do {
+                return try await fetchListing(for: query)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as BrowseError {
+                try Task.checkCancellation()
+                guard shouldRetry(error), attempt < listingRetryLimit else { throw error }
+                lastError = error
+            } catch {
+                try Task.checkCancellation()
+                guard attempt < listingRetryLimit else { throw error }
+                lastError = error
+            }
+            try await Task.sleep(for: .milliseconds(Int64(retryDelay(for: lastError, attempt: attempt) * 1_000)))
+        }
+        throw lastError
+    }
+
+    private func shouldRetry(_ error: BrowseError) -> Bool {
+        switch error {
+        case .network:
+            return true
+        case .httpStatus(let status):
+            return status == 429 || (500...599).contains(status)
+        case .layoutChanged, .emptyPage, .detailsUnavailable, .videoProjectsOnly:
+            return false
+        }
+    }
+
+    private func retryDelay(for error: Error, attempt: Int) -> Double {
+        if let browseError = error as? BrowseError, case .httpStatus(429) = browseError {
+            return Double(attempt) * 2.0
+        }
+        return Double(attempt) * 0.8
+    }
+
+    private func fetchListing(for query: WorkshopBrowseQuery) async throws -> WorkshopBrowsePage {
         let url = Self.browseURL(for: query)
         var request = URLRequest(url: url)
         request.timeoutInterval = 25
         request.setValue(
-            "WallpaperMac/0.2 (macOS; public Workshop browser)",
+            "WallpaperMac/0.3.0 (macOS; public Workshop browser)",
             forHTTPHeaderField: "User-Agent"
         )
 
@@ -232,21 +364,88 @@ public actor WorkshopBrowseClient {
 
         let ids = Self.itemIDs(in: pageHTML)
         guard !ids.isEmpty else {
-            // First page with no ids is a layout/network problem; later pages
-            // legitimately run out of results.
             if query.page <= 1 { throw BrowseError.layoutChanged }
-            return WorkshopBrowsePage(items: [], page: query.page, hasNext: false)
+            if Self.isConfirmedEmptyPage(pageHTML) {
+                return WorkshopBrowsePage(items: [], page: query.page, hasNext: false)
+            }
+            throw BrowseError.layoutChanged
         }
 
-        let tiles = try await enrich(ids: ids)
-        let hasNext = Self.hasNextPage(html: pageHTML, currentPage: query.page) && tiles.count > 1
+        let summaries = Self.itemSummaries(in: pageHTML)
+        let tiles = ids.map { id in
+            let summary = summaries[id]
+            return WorkshopBrowseItem(
+                id: id,
+                title: summary?.title ?? id,
+                previewURL: summary?.previewURL,
+                tags: [],
+                fileSizeBytes: nil,
+                itemDescription: "",
+                metadataLoaded: false
+            )
+        }
+        let hasNext = Self.hasNextPage(
+            html: pageHTML,
+            currentPage: query.page,
+            resultCount: ids.count
+        )
         return WorkshopBrowsePage(items: tiles, page: query.page, hasNext: hasNext)
+    }
+
+    /// Warms three neighboring pages on either side in sequence. The active
+    /// page is loaded first; serialized prefetching avoids competing bursts
+    /// against Steam while retaining fast paging once results are cached.
+    public func prefetch(around query: WorkshopBrowseQuery, radius: Int = 3) async {
+        let safeRadius = min(max(0, radius), 3)
+        guard safeRadius > 0 else { return }
+        var pages: [Int] = []
+        for distance in 1...safeRadius {
+            pages.append(query.page + distance)
+            if query.page - distance >= 1 { pages.append(query.page - distance) }
+        }
+        for pageNumber in pages {
+            guard !Task.isCancelled else { return }
+            var pageQuery = query
+            pageQuery.page = pageNumber
+            do {
+                let result = try await browse(for: pageQuery)
+                if pageNumber > query.page, !result.hasNext { return }
+            } catch is CancellationError {
+                return
+            } catch {
+                // A failed neighbor should not prevent later pages from being
+                // warmed. The active page remains usable and the pager can retry.
+            }
+        }
+    }
+
+    /// Returns tags from the cached neighborhood used by the browse sidebar.
+    /// The neighborhood is bounded to avoid loading a catalog for the entire
+    /// Workshop before the user has narrowed the result set.
+    public func cachedTags(around query: WorkshopBrowseQuery, radius: Int = 3) -> [String] {
+        let safeRadius = min(max(0, radius), 3)
+        let firstPage = max(1, query.page - safeRadius)
+        let lastPage = query.page + safeRadius
+        var tags = Set<String>()
+        for pageNumber in firstPage...lastPage {
+            var pageQuery = query
+            pageQuery.page = pageNumber
+            guard let cached = pageCache[pageQuery], Date().timeIntervalSince(cached.storedAt) < cacheLifetime else {
+                continue
+            }
+            tags.formUnion(cached.value.items.flatMap(\.tags))
+        }
+        return tags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     /// Looks up a single item (paste-a-link path) as a page of one.
     public func lookup(itemID: String) async throws -> WorkshopBrowseItem {
         let meta = try await metadataClient.fetch(itemID: itemID)
-        return Self.tile(from: meta)
+        let item = Self.tile(from: meta)
+        guard meta.isAvailable, meta.isWallpaperEngineItem, item.isImportable else {
+            throw BrowseError.videoProjectsOnly
+        }
+        return item
     }
 
     private func enrich(ids: [String]) async throws -> [WorkshopBrowseItem] {
@@ -256,8 +455,45 @@ public actor WorkshopBrowseClient {
         for meta in metadatas { byID[meta.itemID] = meta }
         // Preserve page order; skip ids Steam refused to serve.
         return ids.compactMap { id in
-            byID[id].map(Self.tile(from:))
+            byID[id].flatMap { metadata in
+                guard metadata.isAvailable, metadata.isWallpaperEngineItem else { return nil }
+                return Self.tile(from: metadata)
+            }
         }
+    }
+
+    private func cache(_ page: WorkshopBrowsePage, for query: WorkshopBrowseQuery) {
+        let now = Date()
+        pageCache = pageCache.filter { now.timeIntervalSince($0.value.storedAt) < cacheLifetime }
+        pageCache[query] = CachedPage(value: page, storedAt: now)
+        pruneCachesIfNeeded()
+    }
+
+    private func cacheListing(_ page: WorkshopBrowsePage, for query: WorkshopBrowseQuery) {
+        let now = Date()
+        listingCache = listingCache.filter { now.timeIntervalSince($0.value.storedAt) < cacheLifetime }
+        listingCache[query] = CachedPage(value: page, storedAt: now)
+        pruneCachesIfNeeded()
+    }
+
+    private func pruneCachesIfNeeded() {
+        if pageCache.count > maximumCachedPages {
+            let keys = pageCache.sorted { $0.value.storedAt < $1.value.storedAt }
+                .prefix(pageCache.count - maximumCachedPages).map(\.key)
+            for key in keys { pageCache.removeValue(forKey: key) }
+        }
+        if listingCache.count > maximumCachedPages {
+            let keys = listingCache.sorted { $0.value.storedAt < $1.value.storedAt }
+                .prefix(listingCache.count - maximumCachedPages).map(\.key)
+            for key in keys { listingCache.removeValue(forKey: key) }
+        }
+    }
+
+    private static func isConfirmedEmptyPage(_ html: String) -> Bool {
+        let lowercased = html.lowercased()
+        return lowercased.contains("no items matching")
+            || lowercased.contains("no items found")
+            || lowercased.contains("no results found")
     }
 
     static func tile(from metadata: WorkshopMetadata) -> WorkshopBrowseItem {
@@ -267,8 +503,80 @@ public actor WorkshopBrowseClient {
             previewURL: metadata.previewURL,
             tags: metadata.tags,
             fileSizeBytes: metadata.fileSizeBytes,
-            itemDescription: metadata.itemDescription
+            itemDescription: metadata.itemDescription,
+            metadataLoaded: true
         )
+    }
+
+    private struct Summary {
+        let title: String
+        let previewURL: URL?
+    }
+
+    /// Extracts the title and preview already present in Steam's SSR tile.
+    /// Handles absolute and relative links plus Steam's lazy-image attributes.
+    /// Details such as tags and sizes remain the responsibility of the API.
+    public static func itemSummaries(in html: String) -> [String: (title: String, previewURL: URL?)] {
+        let pattern = #"(?is)<a\b[^>]*href=[\"'](?:(?:https?:)?//steamcommunity\.com)?/sharedfiles/filedetails/\?id=(\d+)[^\"']*[\"'][^>]*>(.*?)</a>"#
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [:] }
+        let nsHTML = html as NSString
+        var summaries: [String: (String, URL?)] = [:]
+        for match in expression.matches(in: html, range: NSRange(location: 0, length: nsHTML.length)) {
+            guard match.numberOfRanges == 3 else { continue }
+            let id = nsHTML.substring(with: match.range(at: 1))
+            let tileHTML = nsHTML.substring(with: match.range(at: 2))
+            let image = (try? NSRegularExpression(
+                pattern: #"(?is)<img\b[^>]*>"#
+            ))?.firstMatch(
+                in: tileHTML,
+                range: NSRange(location: 0, length: (tileHTML as NSString).length)
+            )
+            let imageTag = image.map { (tileHTML as NSString).substring(with: $0.range) } ?? ""
+            let title = (imageTag.isEmpty ? nil : attribute("alt", in: imageTag))
+                ?? (imageTag.isEmpty ? nil : attribute("title", in: imageTag))
+                ?? plainText(in: tileHTML)
+            guard !title.isEmpty else { continue }
+            let source = imageTag.isEmpty ? nil
+                : (attribute("src", in: imageTag) ?? attribute("data-src", in: imageTag))
+                .flatMap(URL.init(string:))
+            summaries[id] = (title, source)
+        }
+        return summaries
+    }
+
+    private static func plainText(in html: String) -> String {
+        let stripped = html.replacingOccurrences(of: #"(?is)<[^>]+>"#, with: "", options: .regularExpression)
+        return decodeHTMLEntities(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func attribute(_ name: String, in tag: String) -> String? {
+        let pattern = #"(?is)\b\#(NSRegularExpression.escapedPattern(for: name))\s*=\s*([\"'])(.*?)\1"#
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: tag, range: NSRange(location: 0, length: (tag as NSString).length)),
+              match.numberOfRanges > 2 else { return nil }
+        let value = (tag as NSString).substring(with: match.range(at: 2))
+        return decodeHTMLEntities(value)
+    }
+
+    private static func decodeHTMLEntities(_ value: String) -> String {
+        var decoded = value
+        for (entity, replacement) in [
+            ("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&#x27;", "'"),
+            ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " ")
+        ] {
+            decoded = decoded.replacingOccurrences(of: entity, with: replacement)
+        }
+        guard let expression = try? NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|([0-9]+));"#) else {
+            return decoded
+        }
+        let ns = decoded as NSString
+        for match in expression.matches(in: decoded, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let tokenRange = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
+            guard let number = UInt32(ns.substring(with: tokenRange), radix: match.range(at: 1).location == NSNotFound ? 10 : 16),
+                  let scalar = UnicodeScalar(number) else { continue }
+            decoded = (decoded as NSString).replacingCharacters(in: match.range, with: String(scalar))
+        }
+        return decoded
     }
 
     private static func digits(at start: Int, in bytes: [UInt8]) -> String? {
@@ -292,5 +600,30 @@ public actor WorkshopBrowseClient {
             index += 1
         }
         return nil
+    }
+}
+
+public enum WorkshopDownloadMatcher {
+    public static func isDownloaded(_ workshopItem: WorkshopBrowseItem, in library: [WallpaperItem]) -> Bool {
+        library.contains { wallpaper in
+            if wallpaper.workshopItemID == workshopItem.id { return true }
+            if wallpaper.sourceURL.pathComponents.contains(workshopItem.id) { return true }
+            guard wallpaper.workshopItemID == nil,
+                  wallpaper.type == wallpaperType(for: workshopItem.kind) else { return false }
+            return normalized(wallpaper.name) == normalized(workshopItem.title)
+        }
+    }
+
+    private static func wallpaperType(for kind: WorkshopKind) -> WallpaperType? {
+        switch kind {
+        case .video: return .video
+        case .web: return .web
+        case .scene, .application, .unknown: return nil
+        }
+    }
+
+    private static func normalized(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
 }

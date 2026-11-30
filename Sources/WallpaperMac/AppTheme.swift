@@ -258,17 +258,17 @@ enum AppTheme {
     }
 
     enum Typography {
-        static func display(_ size: CGFloat = 23) -> Font {
-            .system(size: size, weight: .semibold, design: .serif)
+        static func display(_ size: CGFloat = 21) -> Font {
+            .system(size: size, weight: .semibold)
         }
 
-        static let pageTitle = Font.system(size: 23, weight: .semibold, design: .serif)
-        static let inspectorTitle = Font.system(size: 20, weight: .semibold, design: .serif)
-        static let section = Font.system(size: 11, weight: .semibold)
-        static let body = Font.system(size: 13)
-        static let bodyMedium = Font.system(size: 13, weight: .medium)
-        static let caption = Font.system(size: 11)
-        static let micro = Font.system(size: 10)
+        static let pageTitle = Font.system(size: 22, weight: .semibold)
+        static let inspectorTitle = Font.system(size: 18, weight: .semibold)
+        static let section = Font.system(size: 12, weight: .semibold)
+        static let body = Font.system(size: 14)
+        static let bodyMedium = Font.system(size: 14, weight: .medium)
+        static let caption = Font.system(size: 12)
+        static let micro = Font.system(size: 11)
 
         static func mono(_ size: CGFloat = 10, weight: Font.Weight = .medium) -> Font {
             .system(size: size, weight: weight, design: .monospaced)
@@ -276,10 +276,11 @@ enum AppTheme {
     }
 
     enum Metrics {
-        static let sidebarWidth: CGFloat = 220
-        static let inspectorWidth: CGFloat = 340
-        static let headerHeight: CGFloat = 76
-        static let libraryHeaderMinimumWidth: CGFloat = 680
+        static let navigationWidth: CGFloat = 76
+        static let sidebarWidth: CGFloat = 204
+        static let inspectorWidth: CGFloat = 330
+        static let headerHeight: CGFloat = 68
+        static let expandedInspectorBreakpoint: CGFloat = 1320
         static var cardCorner: CGFloat { current.cardCorner }
         static var controlCorner: CGFloat { max(3, current.cardCorner - 1) }
         static var panelCorner: CGFloat { current.cardCorner + 2 }
@@ -287,12 +288,13 @@ enum AppTheme {
 }
 
 enum MainWindowMetrics {
+    static let navigationWidth = AppTheme.Metrics.navigationWidth
     static let sidebarWidth = AppTheme.Metrics.sidebarWidth
     static let inspectorWidth = AppTheme.Metrics.inspectorWidth
     static let libraryHeaderHeight = AppTheme.Metrics.headerHeight
-    static let libraryHeaderMinimumWidth = AppTheme.Metrics.libraryHeaderMinimumWidth
-    static let minimumWindowWidth =
-        sidebarWidth + inspectorWidth + libraryHeaderMinimumWidth + 2
+    static let expandedInspectorBreakpoint = AppTheme.Metrics.expandedInspectorBreakpoint
+    static let minimumWindowWidth: CGFloat = 960
+    static let minimumWindowHeight: CGFloat = 640
 }
 
 struct ThemeHairline: View {

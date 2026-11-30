@@ -60,30 +60,53 @@ public struct UpdateChecker: Sendable {
 
         let assets = release.assets ?? []
         guard let zip = assets.first(where: { Self.isZipAssetName($0.name) && Self.assetName($0.name, matchesVersion: remote.description) }),
-              let zipURLString = zip.browserDownloadUrl,
-              let zipURL = URL(string: zipURLString) else {
+              let zipName = zip.name else {
             throw UpdateCheckError.missingAsset("WallpaperMac-v\(remote)-macOS.zip")
+        }
+        guard let zipURL = Self.validatedGitHubHTTPSURL(
+            zip.browserDownloadUrl,
+            expectedFilename: zipName
+        ) else {
+            throw UpdateCheckError.invalidAssetURL(zipName)
         }
 
         // checksums/sig must belong to the same release version as the zip.
         let checksumsAsset = assets.first(where: {
             Self.isChecksumsAssetName($0.name) && Self.assetName($0.name, matchesVersion: remote.description)
         })
-        let checksumsURL = checksumsAsset.flatMap { asset -> URL? in
-            guard let urlString = asset.browserDownloadUrl else { return nil }
-            return URL(string: urlString)
+        let checksumsURL: URL?
+        if let checksumsAsset {
+            let name = checksumsAsset.name ?? "SHA256SUMS"
+            guard let url = Self.validatedGitHubHTTPSURL(
+                checksumsAsset.browserDownloadUrl,
+                expectedFilename: name
+            ) else {
+                throw UpdateCheckError.invalidAssetURL(name)
+            }
+            checksumsURL = url
+        } else {
+            checksumsURL = nil
         }
         let signatureAsset = assets.first(where: {
             Self.isSignatureAssetName($0.name) && Self.assetName($0.name, matchesVersion: remote.description)
         })
-        let signatureURL = signatureAsset.flatMap { asset -> URL? in
-            guard let urlString = asset.browserDownloadUrl else { return nil }
-            return URL(string: urlString)
+        let signatureURL: URL?
+        if let signatureAsset {
+            let name = signatureAsset.name ?? "WallpaperMac-v\(remote)-macOS.zip.sig"
+            guard let url = Self.validatedGitHubHTTPSURL(
+                signatureAsset.browserDownloadUrl,
+                expectedFilename: name
+            ) else {
+                throw UpdateCheckError.invalidAssetURL(name)
+            }
+            signatureURL = url
+        } else {
+            signatureURL = nil
         }
 
         let notes = release.body?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let releasePageURL = (release.htmlUrl).flatMap(URL.init(string:))
+        let releasePageURL = Self.validatedGitHubHTTPSURL(release.htmlUrl)
             ?? URL(string: "https://github.com/\(defaultRepository)/releases/tag/\(tag)")!
         let publishedAt = (release.publishedAt).flatMap(Self.parsePublishedAt)
 
@@ -160,6 +183,27 @@ public struct UpdateChecker: Sendable {
     static func matchesAssetName(_ name: String?, pattern: String) -> Bool {
         guard let name else { return false }
         return name.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func validatedGitHubHTTPSURL(
+        _ rawValue: String?,
+        expectedFilename: String? = nil
+    ) -> URL? {
+        guard let rawValue,
+              let components = URLComponents(string: rawValue),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil || components.port == 443,
+              components.query == nil,
+              components.fragment == nil,
+              let url = components.url,
+              url.path.hasPrefix("/"),
+              expectedFilename == nil || url.lastPathComponent == expectedFilename else {
+            return nil
+        }
+        return url
     }
 
     private static func parsePublishedAt(_ raw: String) -> Date? {

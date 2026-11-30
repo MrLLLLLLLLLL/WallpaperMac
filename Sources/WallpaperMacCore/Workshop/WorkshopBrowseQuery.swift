@@ -2,7 +2,7 @@ import Foundation
 
 /// How a Workshop browse page is ordered. The raw value is Steam's
 /// `browsesort` query value; `days` only applies to `trending`.
-public enum WorkshopBrowseSort: String, CaseIterable, Identifiable, Sendable {
+public enum WorkshopBrowseSort: String, CaseIterable, Identifiable, Sendable, Hashable {
     case trending = "trend"
     case topRated = "toprated"
     case mostSubscribed = "totaluniquesubscribers"
@@ -27,7 +27,7 @@ public enum WorkshopBrowseSort: String, CaseIterable, Identifiable, Sendable {
 
 /// Age-rating filter matching Wallpaper Engine's own Workshop filter list.
 /// Steam exposes these as tags on every item.
-public enum WorkshopAgeRating: String, CaseIterable, Identifiable, Sendable {
+public enum WorkshopAgeRating: String, CaseIterable, Identifiable, Sendable, Hashable {
     case everyone = "Everyone"
     case questionable = "Questionable"
     case mature = "Mature"
@@ -36,27 +36,49 @@ public enum WorkshopAgeRating: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .everyone: return "全年龄"
-        case .questionable: return "轻度成人"
-        case .mature: return "成人"
+        case .everyone: return "大众级"
+        case .questionable: return "家长指导级"
+        case .mature: return "限制级"
         }
     }
 }
 
+/// Whether Workshop results should include preset projects. Presets are a
+/// separate facet because Steam expresses them with the same tag system used
+/// by the user's optional tag filters.
+public enum WorkshopPresetFilter: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case all
+    case presets
+    case nonPresets
+
+    public var id: String { rawValue }
+}
+
 /// Everything the browse grid needs to describe a query. Kept pure so URL
 /// construction and default/exclusion rules are unit-testable.
-public struct WorkshopBrowseQuery: Equatable, Sendable {
+public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     public var search: String
-    public var kindFilter: WorkshopKind?
+    public var kindFilters: Set<WorkshopKind>
     public var sort: WorkshopBrowseSort
     public var page: Int
-    /// When set, only items carrying this exact rating tag are returned.
-    /// Nil shows every rating.
-    public var ageRating: WorkshopAgeRating?
-    /// Types to exclude even when `kindFilter` is nil. Defaults to
-    /// Application and Scene (neither is importable on macOS) so the grid
-    /// shows only realistic wallpaper types unless the user asks for them.
+    public var ageRatings: Set<WorkshopAgeRating>
+    public var presetFilter: WorkshopPresetFilter
+    /// Additional Workshop tags are conjunctive: an item must carry all of
+    /// them. Type and age-rating options use exclusions for OR within a facet.
+    public var requiredTags: Set<String>
+    /// Types to exclude when no explicit type selection is active. The app's
+    /// Workshop browser currently limits results to downloadable video items.
     public var excludedKinds: Set<WorkshopKind>
+
+    /// Compatibility accessor for callers that still model a single type.
+    public var kindFilter: WorkshopKind? {
+        kindFilters.count == 1 ? kindFilters.first : nil
+    }
+
+    /// Compatibility accessor for callers that still model a single rating.
+    public var ageRating: WorkshopAgeRating? {
+        ageRatings.count == 1 ? ageRatings.first : nil
+    }
 
     public init(
         search: String = "",
@@ -64,39 +86,75 @@ public struct WorkshopBrowseQuery: Equatable, Sendable {
         sort: WorkshopBrowseSort = .trending,
         page: Int = 1,
         ageRating: WorkshopAgeRating? = nil,
-        excludedKinds: Set<WorkshopKind> = [.application, .scene]
+        excludedKinds: Set<WorkshopKind> = [.web, .application, .scene],
+        kindFilters: Set<WorkshopKind> = [],
+        ageRatings: Set<WorkshopAgeRating> = [],
+        presetFilter: WorkshopPresetFilter = .all,
+        requiredTags: Set<String> = []
     ) {
         self.search = search
-        self.kindFilter = kindFilter
+        self.kindFilters = kindFilters.isEmpty ? kindFilter.map { Set([$0]) } ?? [] : kindFilters
         self.sort = sort
         self.page = max(1, page)
-        self.ageRating = ageRating
+        self.ageRatings = ageRatings.isEmpty ? ageRating.map { Set([$0]) } ?? [] : ageRatings
+        self.presetFilter = presetFilter
+        let normalizedTags = requiredTags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.caseInsensitiveCompare("Preset") != .orderedSame }
+        self.requiredTags = presetFilter == .all ? Set(normalizedTags) : []
         self.excludedKinds = excludedKinds
     }
 
-    /// Tag names Steam accepts in `requiredtags[]` / `excludedtags[]`.
+    /// Tag name used for a single type selection. Multiple types are OR-ed
+    /// through `excludedtags[]`, because Steam treats required tags as AND.
     public var kindTag: String? {
-        switch kindFilter {
+        guard let kind = kindFilter else { return nil }
+        switch kind {
         case .video: return "Video"
         case .web: return "Web"
         case .scene: return "Scene"
         case .application: return "Application"
-        case .unknown, .none: return nil
+        case .unknown: return nil
         }
     }
 
     public var excludedKindTags: [String] {
-        // A type filter already pins the result set; excluding siblings would
-        // double up requiredtags AND semantics and hide everything.
-        guard kindFilter == nil else { return [] }
-        return excludedKinds.compactMap { kind in
-            switch kind {
-            case .video: return "Video"
-            case .web: return "Web"
-            case .scene: return "Scene"
-            case .application: return "Application"
-            case .unknown: return nil
-            }
-        }.sorted()
+        let knownKinds: [WorkshopKind] = [.video, .web, .scene, .application]
+        if !kindFilters.isEmpty {
+            // A single selection is expressed as one required tag. For a
+            // multi-selection, exclude unselected kinds to express OR.
+            guard kindFilters.count > 1 else { return [] }
+            return knownKinds.filter { !kindFilters.contains($0) }.compactMap(Self.tag(for:)).sorted()
+        }
+        return excludedKinds.compactMap(Self.tag(for:)).sorted()
+    }
+
+    public var excludedAgeRatingTags: [String] {
+        guard ageRatings.count > 1 else { return [] }
+        return WorkshopAgeRating.allCases
+            .filter { !ageRatings.contains($0) }
+            .map(\.rawValue)
+            .sorted()
+    }
+
+    public var excludedPresetTags: [String] {
+        presetFilter == .nonPresets ? ["Preset"] : []
+    }
+
+    private static func tag(for kind: WorkshopKind) -> String? {
+        switch kind {
+        case .video: return "Video"
+        case .web: return "Web"
+        case .scene: return "Scene"
+        case .application: return "Application"
+        case .unknown: return nil
+        }
+    }
+
+    /// Tags accepted by Steam in `requiredtags[]`, sorted for stable URLs.
+    public var requiredTagList: [String] {
+        var tags = requiredTags
+        if presetFilter == .presets { tags.insert("Preset") }
+        return tags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 }

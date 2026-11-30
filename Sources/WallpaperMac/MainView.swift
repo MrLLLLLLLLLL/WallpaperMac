@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 import WallpaperMacCore
 
 enum SidebarDestination: Hashable {
+    case workshop
     case all
     case images
     case videos
@@ -20,9 +21,23 @@ enum SidebarDestination: Hashable {
         switch self {
         case .all, .images, .videos, .web, .favorites, .recent, .group:
             return true
-        case .displaysOverview, .display, .queue:
+        case .workshop, .displaysOverview, .display, .queue:
             return false
         }
+    }
+
+    var isDisplayWorkspace: Bool {
+        switch self {
+        case .displaysOverview, .display:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isQueueWorkspace: Bool {
+        if case .queue = self { return true }
+        return false
     }
 }
 
@@ -96,6 +111,29 @@ struct ImportSummary: Identifiable {
     }
 }
 
+private func validateNoSymbolicLinks(in directory: URL) throws {
+    guard let enumerator = FileManager.default.enumerator(
+        at: directory,
+        includingPropertiesForKeys: [.isSymbolicLinkKey],
+        options: []
+    ) else {
+        throw NSError(
+            domain: "WallpaperMac.WorkshopProperties",
+            code: 4,
+            userInfo: [NSLocalizedDescriptionKey: "无法读取所选文件夹。"]
+        )
+    }
+    for case let child as URL in enumerator {
+        if try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
+            throw NSError(
+                domain: "WallpaperMac.WorkshopProperties",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "所选文件夹包含符号链接，不能安全复制。"]
+            )
+        }
+    }
+}
+
 @MainActor
 final class LibraryViewModel: ObservableObject {
     struct LibraryMigrationCompletion: Identifiable {
@@ -140,7 +178,8 @@ final class LibraryViewModel: ObservableObject {
     @Published var isDropTargeted = false
     @Published var isImporting = false
     @Published var isWebURLImportPresented = false
-    @Published var isSteamWorkshopImportPresented = false
+    @Published private(set) var workshopShutdownRequest = 0
+    @Published private(set) var workshopNavigationRequest = 0
     @Published var pendingImportURLs: [URL] = []
     @Published private(set) var pendingImportCandidates: [WallpaperImportCandidate] = []
     @Published private(set) var pendingWebEntryCandidates: [URL] = []
@@ -180,6 +219,40 @@ final class LibraryViewModel: ObservableObject {
 
     private func isCurrentLibrarySession(_ session: UUID) -> Bool {
         session == librarySessionID
+    }
+
+    private var workshopReturnDestination: SidebarDestination = .all
+    private var pendingWorkshopDestination: SidebarDestination?
+
+    func openWorkshopWorkspace() {
+        if destination != .workshop {
+            workshopReturnDestination = destination
+        }
+        destination = .workshop
+    }
+
+    func returnFromWorkshopWorkspace() {
+        destination = workshopReturnDestination == .workshop ? .all : workshopReturnDestination
+    }
+
+    func navigate(to destination: SidebarDestination) {
+        guard self.destination != destination else { return }
+        if self.destination == .workshop {
+            pendingWorkshopDestination = destination
+            workshopNavigationRequest += 1
+        } else {
+            self.destination = destination
+        }
+    }
+
+    func takePendingWorkshopDestination() -> SidebarDestination? {
+        defer { pendingWorkshopDestination = nil }
+        return pendingWorkshopDestination
+    }
+
+    func shutdownWorkshopWorkspace() {
+        workshopShutdownRequest += 1
+        destination = .all
     }
 
     init() {
@@ -428,6 +501,8 @@ final class LibraryViewModel: ObservableObject {
             }
             let matchesDestination: Bool
             switch destination {
+            case .workshop:
+                matchesDestination = true
             case .all:
                 matchesDestination = true
             case .display(let displayID):
@@ -599,6 +674,10 @@ final class LibraryViewModel: ObservableObject {
         let libraryURL = self.libraryURL
         let candidates = items.filter { item in
             guard item.availability == .available else { return false }
+            if item.type == .web {
+                return item.thumbnailURL == nil
+                    || !FileManager.default.fileExists(atPath: item.thumbnailURL!.path)
+            }
             guard let metadata = item.metadata else { return true }
             guard metadata.fileSizeBytes != nil, metadata.fileExtension != nil else { return true }
             switch item.type {
@@ -766,6 +845,9 @@ final class LibraryViewModel: ObservableObject {
                 // Commit the index first. Only after it succeeds do we ask the
                 // player to drop references, so a failed delete cannot leave a
                 // half-removed queue/assignment state behind.
+                LocalWallpaperServer.shared.unregister(
+                    wallpaperIDs: Set(removedIDs.map(\.uuidString))
+                )
                 self.wallpaperManager.removeWallpaperIDs(removedIDs)
                 self.selectedWallpaperIDs.subtract(removedIDs)
                 if let selectedWallpaperID, removedIDs.contains(selectedWallpaperID) {
@@ -913,6 +995,68 @@ final class LibraryViewModel: ObservableObject {
         try await steamWorkshopCoordinator.resolveAndFetch(rawLink: raw)
     }
 
+    private func existingWorkshopProjects() -> [String: WorkshopExistingProject] {
+        var projects: [String: WorkshopExistingProject] = [:]
+        let fileManager = FileManager.default
+        for item in wallpapers where item.type == .web && item.availability == .available {
+            let itemID = item.workshopItemID ?? Self.legacyWorkshopItemID(
+                for: item.sourceURL,
+                libraryURL: libraryURL
+            )
+            guard let itemID, projects[itemID] == nil else { continue }
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: item.sourceURL.path, isDirectory: &isDirectory),
+                  fileManager.isReadableFile(atPath: item.sourceURL.path) else { continue }
+            let directory = isDirectory.boolValue ? item.sourceURL : item.sourceURL.deletingLastPathComponent()
+            let relativeEntry: String
+            if let stored = item.relativeEntryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty {
+                relativeEntry = stored
+            } else if let entry = item.entryURL, entry.path.hasPrefix(directory.path + "/") {
+                relativeEntry = String(entry.path.dropFirst(directory.path.count + 1))
+            } else if isDirectory.boolValue {
+                continue
+            } else {
+                relativeEntry = item.sourceURL.lastPathComponent
+            }
+            guard !relativeEntry.hasPrefix("/"),
+                  !relativeEntry.split(separator: "/").contains(".."),
+                  fileManager.fileExists(atPath: directory.appendingPathComponent(relativeEntry).path) else {
+                continue
+            }
+            let manifest = try? WorkshopProjectManifest.parse(
+                at: directory.appendingPathComponent("project.json")
+            )
+            var properties = manifest?.propertyValues ?? [:]
+            for (key, value) in item.workshopProperties ?? [:] {
+                properties[key] = value
+            }
+            projects[itemID] = WorkshopExistingProject(
+                itemID: itemID,
+                title: item.name,
+                directory: directory,
+                entryFile: relativeEntry,
+                properties: properties
+            )
+        }
+        return projects
+    }
+
+    private static func legacyWorkshopItemID(for sourceURL: URL, libraryURL: URL) -> String? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        let assetsRoot = libraryURL.appendingPathComponent("Assets", isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        let parent = sourceURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let grandparent = parent.deletingLastPathComponent()
+        guard grandparent == assetsRoot,
+              UUID(uuidString: parent.lastPathComponent) != nil else { return nil }
+        let candidate = sourceURL.lastPathComponent
+        guard candidate.count >= 6, candidate.count <= 20,
+              candidate.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return candidate
+    }
+
     /// Downloads one workshop item via SteamCMD and imports it into the library.
     /// Returns the plan so the sheet can explain unsupported types.
     func downloadSteamWorkshopItem(
@@ -920,8 +1064,8 @@ final class LibraryViewModel: ObservableObject {
         username: String,
         password: String,
         steamGuardCode: String?,
-        onProgress: @escaping @Sendable (String?, Double?) -> Void
-    ) async throws -> WorkshopImportPlan {
+        onProgress: @escaping @Sendable (WorkshopDownloadProgress) -> Void
+    ) async throws -> WorkshopDownloadResult {
         let context = WorkshopDownloadCoordinator.Context(
             rootDirectory: WorkshopDownloadCoordinator.defaultRootDirectory(),
             credentials: .init(
@@ -931,42 +1075,66 @@ final class LibraryViewModel: ObservableObject {
             )
         )
 
-        let plan = try await steamWorkshopCoordinator.downloadAndPlan(
+        let result = try await steamWorkshopCoordinator.downloadWithDependencies(
             itemID: itemID,
-            context: context
+            context: context,
+            existingProjects: existingWorkshopProjects()
         ) { phase in
             switch phase {
-            case .downloading(let status, let fraction):
-                onProgress(status, fraction)
-            case .installingSteamCMD(let state):
+            case .preparingSteamCMD(let currentItemID):
+                onProgress(.init(stage: .preparing, itemID: currentItemID))
+            case .installingSteamCMD(let currentItemID, let state):
                 switch state {
                 case .downloading(let name, let received, let expected):
-                    if let expected, expected > 0 {
-                        onProgress("安装 SteamCMD：\(name)", Double(received) / Double(expected))
-                    } else {
-                        onProgress("安装 SteamCMD：\(name)", nil)
-                    }
+                    onProgress(.init(
+                        stage: .installingSteamCMD,
+                        itemID: currentItemID,
+                        packageName: name,
+                        receivedBytes: received,
+                        expectedBytes: expected
+                    ))
                 case .extracting(let name):
-                    onProgress("解压 SteamCMD：\(name)", nil)
+                    onProgress(.init(
+                        stage: .installingSteamCMD,
+                        itemID: currentItemID,
+                        packageName: name,
+                        detail: "正在解压下载组件"
+                    ))
                 case .checking:
-                    onProgress("检查 SteamCMD…", nil)
+                    onProgress(.init(stage: .installingSteamCMD, itemID: currentItemID, detail: "正在检查下载组件"))
                 case .committing:
-                    onProgress("完成 SteamCMD 安装…", nil)
+                    onProgress(.init(stage: .installingSteamCMD, itemID: currentItemID, detail: "正在完成组件安装"))
                 default:
-                    onProgress("准备 SteamCMD…", nil)
+                    onProgress(.init(stage: .installingSteamCMD, itemID: currentItemID, detail: "正在准备下载组件"))
                 }
+            case .downloading(let currentItemID, _, let fraction):
+                onProgress(.init(stage: .downloading, itemID: currentItemID, fraction: fraction))
+            case .resolvingPresetDependency(let dependencyID):
+                onProgress(.init(stage: .resolvingPresetDependency, itemID: dependencyID))
+            case .reusingExistingDependency(let dependencyID):
+                onProgress(.init(
+                    stage: .resolvingPresetDependency,
+                    itemID: dependencyID,
+                    detail: "已在壁纸库中，复用现有资源"
+                ))
+            case .planning(let currentItemID):
+                onProgress(.init(stage: .checkingProject, itemID: currentItemID))
             default:
                 break
             }
         }
 
-        guard plan.isSupported else { return plan }
+        let plan = result.requestedPlan
+        guard plan.isSupported else { return result }
 
         // Staging must be cleaned on every path after a supported download
         // (success, rename, or import failure) — use a local helper and call
         // it before every exit so no early return can leak the download.
+        let cleanupIDs = Set([itemID] + result.stagingItemIDs + plan.stagingItemIDs)
         let cleanupStaging = { [steamWorkshopCoordinator, context] in
-            await steamWorkshopCoordinator.cleanupStaging(itemID: itemID, context: context)
+            for cleanupID in cleanupIDs {
+                await steamWorkshopCoordinator.cleanupStaging(itemID: cleanupID, context: context)
+            }
         }
 
         let worker = storeWorker
@@ -975,79 +1143,103 @@ final class LibraryViewModel: ObservableObject {
         // If the user cancelled while SteamCMD was finishing, do not begin the
         // library import; the existing catch cleans staging and rethrows.
         try Task.checkCancellation()
-        // Await the importer directly so Task cancellation from the browse
-        // sheet propagates into file I/O; the previous continuation-wrapped
-        // Task could not be cancelled once the copy had started.
-        let importResult: WallpaperImportResult
-        switch plan {
-        case .video(let sourceURL, _):
-            importResult = try await worker.importItems(
-                at: [sourceURL],
-                entryURL: nil,
-                storageMode: .managedCopy
-            )
-        case .webProject(let directory, let entryFile, _):
-            // Backslash entries come from Windows-authored
-            // project.json; resolveEntry normalizes and contains.
-            let entry = WorkshopImportPlanner.resolveEntry(entryFile, in: directory)
-            importResult = try await worker.importItems(
-                at: [directory],
-                entryURL: entry,
-                storageMode: .managedCopy
-            )
-        case .unsupported(let reason):
-            // Surface the real reason (missing entry, wrong type, scene…)
-            // instead of collapsing everything into "unknown type".
-            throw reason
-        }
+        var imports = result.prerequisites
+        imports.append(WorkshopDownloadPrerequisite(itemID: itemID, plan: plan))
+        var importedIDs: [UUID] = []
+        var failures: [String] = []
+        var requestedImportedID: UUID?
+        var finalSnapshot: WallpaperLibrarySnapshot?
+        var seenWorkshopIDs = Set<String>()
+        for download in imports where seenWorkshopIDs.insert(download.itemID).inserted {
+            try Task.checkCancellation()
+            onProgress(.init(stage: .importing, itemID: download.itemID))
+            let importPlan = download.plan
+            let importResult: WallpaperImportResult
+            switch importPlan {
+            case .video(let sourceURL, _):
+                importResult = try await worker.importItems(at: [sourceURL], entryURL: nil, storageMode: .managedCopy)
+            case .webProject(let directory, let entryFile, _),
+                 .webPreset(let directory, let entryFile, _, _, _, _):
+                let entry = WorkshopImportPlanner.resolveEntry(entryFile, in: directory)
+                importResult = try await worker.importItems(at: [directory], entryURL: entry, storageMode: .managedCopy)
+            case .unsupported(let reason):
+                throw reason
+            }
+            guard !importResult.importedIDs.isEmpty else {
+                failures.append(contentsOf: importResult.failures.map { "\(download.itemID)：\($0)" })
+                throw NSError(
+                    domain: "WallpaperMac.WorkshopImport",
+                    code: download.itemID == itemID ? 2 : 1,
+                    userInfo: [NSLocalizedDescriptionKey: download.itemID == itemID
+                        ? "工坊壁纸没有导入任何资源：\(download.itemID)"
+                        : "前置网页壁纸导入失败：\(download.itemID)"]
+                )
+            }
+            importedIDs.append(contentsOf: importResult.importedIDs)
+            finalSnapshot = importResult.snapshot
+            failures.append(contentsOf: importResult.failures.map { "\(download.itemID)：\($0)" })
 
-        // Apply the workshop title when the importer fell back to a raw
-        // filename / numeric id. update(item:) merges into the existing index;
-        // save(items:) would *replace* wallpapers.json with this one row and
-        // erase every previously imported wallpaper.
-        if let title = plan.titleOverride,
-           let imported = importResult.snapshot.items.first(where: { importResult.importedIDs.contains($0.id) }),
-           imported.name != title {
-            var renamed = imported
-            renamed.name = title
-            if (try? await worker.update(item: renamed)) != nil,
-               let refreshed = try? await worker.snapshot() {
-                await MainActor.run { [weak self] in
-                    guard let self, self.isCurrentLibrarySession(session) else { return }
-                    self.applyMutationSnapshot(refreshed)
-                    self.selectedWallpaperID = importResult.importedIDs.last
-                    if !importResult.importedIDs.isEmpty || !importResult.failures.isEmpty {
-                        self.importSummary = ImportSummary(
-                            importedCount: importResult.importedIDs.count,
-                            failures: importResult.failures
-                        )
-                    }
+            for imported in importResult.snapshot.items where importResult.importedIDs.contains(imported.id) {
+                if let title = importPlan.titleOverride, !title.isEmpty {
+                    var renamed = imported
+                    renamed.name = title
+                    _ = try await worker.update(item: renamed)
                 }
-                await cleanupStaging()
-                return plan
+                let propertyValues: [String: WorkshopJSONValue]
+                switch importPlan {
+                case .webPreset(_, _, _, let properties, _, _):
+                    propertyValues = properties
+                case .webProject:
+                    let root = imported.sourceURL
+                    let manifestURL = root.appendingPathComponent("project.json")
+                    propertyValues = (try? WorkshopProjectManifest.parse(at: manifestURL).propertyValues) ?? [:]
+                case .video, .unsupported:
+                    propertyValues = [:]
+                }
+                do {
+                    _ = try await worker.updateWorkshopProperties(
+                        id: imported.id,
+                        workshopItemID: download.itemID,
+                        properties: propertyValues,
+                        defaults: propertyValues
+                    )
+                } catch {
+                    NSLog("WallpaperMac: could not persist Workshop settings for %@: %@", download.itemID, error.localizedDescription)
+                    failures.append("\(download.itemID)：Workshop 标识或壁纸配置保存失败")
+                }
+                if download.itemID == itemID { requestedImportedID = imported.id }
             }
         }
+        if let refreshed = try? await worker.snapshot() { finalSnapshot = refreshed }
 
         await MainActor.run { [weak self] in
             guard let self, self.isCurrentLibrarySession(session) else { return }
-            self.applyMutationSnapshot(importResult.snapshot)
-            self.selectedWallpaperID = importResult.importedIDs.last
-            if !importResult.importedIDs.isEmpty || !importResult.failures.isEmpty {
+            if let finalSnapshot { self.applyMutationSnapshot(finalSnapshot) }
+            self.selectedWallpaperID = requestedImportedID ?? importedIDs.last
+            // Successful Workshop downloads are reflected in the library and
+            // the card's downloaded state; avoid interrupting continued
+            // browsing with a completion alert. Keep the alert for partial or
+            // complete failures so the user can act on them.
+            if !failures.isEmpty {
                 self.importSummary = ImportSummary(
-                    importedCount: importResult.importedIDs.count,
-                    failures: importResult.failures
+                    importedCount: importedIDs.count,
+                    failures: failures
                 )
             }
-            // importSummary already raises a modal alert — do not stack a
-            // toast behind it. Only surface failures when nothing imported.
-            if importResult.importedIDs.isEmpty, !importResult.failures.isEmpty {
-                self.lastError = importResult.failures.joined(separator: "\n")
+            if importedIDs.isEmpty, !failures.isEmpty {
+                self.lastError = failures.joined(separator: "\n")
             }
         }
 
         await cleanupStaging()
-        return plan
+        return result
         } catch {
+            if let refreshed = try? await worker.snapshot() {
+                await MainActor.run { [weak self] in
+                    guard let self, self.isCurrentLibrarySession(session) else { return }
+                    self.applyMutationSnapshot(refreshed)
+                }
+            }
             await cleanupStaging()
             throw error
         }
@@ -1524,11 +1716,9 @@ final class LibraryViewModel: ObservableObject {
         let worker = storeWorker
         let session = librarySessionID
         Task { [weak self] in
-            var updated: [WallpaperItem] = []
+            let updated: [WallpaperItem]
             do {
-                for id in ids {
-                    updated.append(try await worker.updateHidden(id: id, isHidden: isHidden))
-                }
+                updated = try await worker.updateHidden(ids: ids, isHidden: isHidden)
             } catch {
                 guard let self, self.isCurrentLibrarySession(session) else { return }
                 self.lastError = error.localizedDescription
@@ -1585,6 +1775,128 @@ final class LibraryViewModel: ObservableObject {
             }
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    func applyWorkshopProperties(
+        for item: WallpaperItem,
+        values: [String: WorkshopJSONValue],
+        defaults: [String: WorkshopJSONValue],
+        selectedFiles: [String: URL],
+        definitions: [WorkshopPropertyDefinition]
+    ) async throws -> WallpaperItem {
+        let worker = storeWorker
+        let session = librarySessionID
+        let oldValues = item.workshopProperties ?? [:]
+        let fileDefinitions = Dictionary(
+            definitions.filter { ["file", "directory"].contains($0.normalizedType) }.map { ($0.key, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let staged = try await Task.detached(priority: .userInitiated) {
+            var persistedValues = values
+            var createdFiles: [URL] = []
+            guard !selectedFiles.isEmpty else { return (persistedValues, createdFiles) }
+            guard item.storageMode == .managedCopy else {
+                throw NSError(
+                    domain: "WallpaperMac.WorkshopProperties",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "文件配置只能用于应用库中的壁纸副本。"]
+                )
+            }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: item.sourceURL.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                throw NSError(
+                    domain: "WallpaperMac.WorkshopProperties",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "壁纸项目目录不可用，无法保存所选文件。"]
+                )
+            }
+            let projectRoot = item.sourceURL.standardizedFileURL.resolvingSymlinksInPath()
+            let destinationDirectory = projectRoot.appendingPathComponent("wallpapermac-properties", isDirectory: true)
+            try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+            do {
+                for (key, source) in selectedFiles {
+                    guard let definition = fileDefinitions[key] else { continue }
+                    let sourceValues = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    let expectsDirectory = definition.normalizedType == "directory"
+                    guard sourceValues.isSymbolicLink != true,
+                          sourceValues.isDirectory == expectsDirectory else {
+                        throw NSError(
+                            domain: "WallpaperMac.WorkshopProperties",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: expectsDirectory
+                                ? "请选择文件夹。" : "请选择单个文件。"]
+                        )
+                    }
+                    if !expectsDirectory,
+                       !WorkshopPropertyFileTypes.supports(
+                           extension: source.pathExtension,
+                           fileType: definition.fileType
+                       ) {
+                        throw NSError(
+                            domain: "WallpaperMac.WorkshopProperties",
+                            code: 6,
+                            userInfo: [NSLocalizedDescriptionKey: "所选文件类型与壁纸配置要求不符。"]
+                        )
+                    }
+                    let ext = expectsDirectory ? "" : source.pathExtension.lowercased()
+                        .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+                    let name = UUID().uuidString + (ext.isEmpty ? "" : ".\(ext)")
+                    let destination = destinationDirectory.appendingPathComponent(name)
+                    let accessed = source.startAccessingSecurityScopedResource()
+                    defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+                    if expectsDirectory {
+                        try validateNoSymbolicLinks(in: source)
+                    }
+                    try FileManager.default.copyItem(at: source, to: destination)
+                    createdFiles.append(destination)
+                    persistedValues[key] = .string("wallpapermac-properties/\(name)")
+                }
+            } catch {
+                for file in createdFiles { try? FileManager.default.removeItem(at: file) }
+                throw error
+            }
+            return (persistedValues, createdFiles)
+        }.value
+
+        var valuesWerePersisted = false
+        do {
+            let updated = try await worker.updateWorkshopProperties(
+                id: item.id,
+                properties: staged.0,
+                defaults: defaults
+            )
+            valuesWerePersisted = true
+            guard isCurrentLibrarySession(session),
+                  let index = wallpapers.firstIndex(where: { $0.id == updated.id }) else { return updated }
+            wallpapers[index] = updated
+            for displayID in playbackDisplayIDs(for: updated) {
+                wallpaperManager.reload(displayID: displayID, policy: playbackPolicy)
+            }
+            let retained = Set(staged.0.values.compactMap { value -> String? in
+                guard case .string(let path) = value else { return nil }
+                return path
+            })
+            let root = item.sourceURL.standardizedFileURL.resolvingSymlinksInPath()
+            Task.detached(priority: .utility) {
+                let ownedDirectory = root.appendingPathComponent("wallpapermac-properties", isDirectory: true)
+                for value in oldValues.values {
+                    guard case .string(let path) = value,
+                          path.hasPrefix("wallpapermac-properties/"),
+                          !retained.contains(path) else { continue }
+                    let oldURL = root.appendingPathComponent(path).standardizedFileURL
+                    guard oldURL.path.hasPrefix(ownedDirectory.path + "/") else { continue }
+                    try? FileManager.default.removeItem(at: oldURL)
+                }
+            }
+            showToast("壁纸配置已应用")
+            return updated
+        } catch {
+            if !valuesWerePersisted {
+                for file in staged.1 { try? FileManager.default.removeItem(at: file) }
+            }
+            throw error
         }
     }
 
@@ -1698,6 +2010,9 @@ final class LibraryViewModel: ObservableObject {
                 let snapshot = try await worker.remove(items: items)
                 guard let self, self.isCurrentLibrarySession(session) else { return }
                 // Index first; keep queue/display references intact on failure.
+                LocalWallpaperServer.shared.unregister(
+                    wallpaperIDs: Set(removedIDs.map(\.uuidString))
+                )
                 self.wallpaperManager.removeWallpaperIDs(removedIDs)
                 self.selectedWallpaperIDs.subtract(removedIDs)
                 if let selectedWallpaperID, removedIDs.contains(selectedWallpaperID) {
@@ -1922,6 +2237,7 @@ struct MainView: View {
     }
     @ObservedObject private var themeStore = ThemeStore.shared
     @AppStorage(SettingsKey.onboardingCompleted) private var onboardingCompleted = false
+    @State private var isCompactInspectorPresented = false
 
     var body: some View {
         Group {
@@ -1943,9 +2259,6 @@ struct MainView: View {
         }
         .sheet(isPresented: $model.isWebURLImportPresented) {
             WebWallpaperURLImportSheet { model.importWebWallpaper($0) }
-        }
-        .sheet(isPresented: $model.isSteamWorkshopImportPresented) {
-            SteamWorkshopBrowseSheet(model: model)
         }
         .sheet(isPresented: $model.isNewGroupSheetPresented, onDismiss: {
             model.discardPendingGroupAssignment()
@@ -1972,6 +2285,11 @@ struct MainView: View {
         }
         .sheet(item: $model.hiddenAuthRequest) { request in
             HiddenWallpaperAuthSheet(model: model, request: request)
+        }
+        .sheet(isPresented: $isCompactInspectorPresented) {
+            InspectorView(model: model)
+                .frame(width: 380, height: 560)
+                .background(AppTheme.Palette.panel)
         }
         .confirmationDialog("删除壁纸记录？", isPresented: $model.isDeleteConfirmationPresented, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
@@ -2045,19 +2363,49 @@ struct MainView: View {
     }
 
     private var mainWorkspace: some View {
-        HStack(spacing: 0) {
-            SidebarView(model: model)
-                .frame(width: MainWindowMetrics.sidebarWidth)
-            ThemeVerticalHairline()
-            WorkspaceContentView(model: model)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if model.destination.isLibraryWorkspace {
+        GeometryReader { proxy in
+            let showsInspector = model.destination.isLibraryWorkspace
+                && proxy.size.width >= MainWindowMetrics.expandedInspectorBreakpoint
+            HStack(spacing: 0) {
+                PrimaryNavigationRailView(model: model)
+                    .frame(width: MainWindowMetrics.navigationWidth)
                 ThemeVerticalHairline()
-                InspectorView(model: model)
-                    .frame(width: MainWindowMetrics.inspectorWidth)
+
+                if model.destination != .workshop {
+                    SidebarView(model: model)
+                        .frame(width: MainWindowMetrics.sidebarWidth)
+                    ThemeVerticalHairline()
+                }
+
+                ZStack {
+                    WorkspaceContentView(
+                        model: model,
+                        compactDetailsAction: model.destination.isLibraryWorkspace && !showsInspector
+                            ? { isCompactInspectorPresented = true }
+                            : nil
+                    )
+                    .opacity(model.destination == .workshop ? 0 : 1)
+                    .allowsHitTesting(model.destination != .workshop)
+                    .accessibilityHidden(model.destination == .workshop)
+
+                    SteamWorkshopBrowseSheet(
+                        model: model,
+                        isActive: model.destination == .workshop
+                    )
+                    .opacity(model.destination == .workshop ? 1 : 0)
+                    .allowsHitTesting(model.destination == .workshop)
+                    .accessibilityHidden(model.destination != .workshop)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if showsInspector {
+                    ThemeVerticalHairline()
+                    InspectorView(model: model)
+                        .frame(width: MainWindowMetrics.inspectorWidth)
+                }
             }
+            .background(AppTheme.Palette.canvas)
         }
-        .background(AppTheme.Palette.canvas)
         .disabled(model.isMigratingLibrary)
         .overlay {
             if model.isMigratingLibrary {
@@ -2692,19 +3040,105 @@ private struct QueueEditorView: View {
     }
 }
 
+private struct PrimaryNavigationRailView: View {
+    @ObservedObject var model: LibraryViewModel
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(AppTheme.Palette.accent)
+                .frame(width: 42, height: 42)
+                .padding(.top, 8)
+                .help("WallpaperMac")
+
+            navigationItem("壁纸库", icon: "square.grid.2x2", isSelected: model.destination.isLibraryWorkspace) {
+                model.navigate(to: .all)
+            }
+            navigationItem("创意工坊", icon: "shippingbox", isSelected: model.destination == .workshop) {
+                model.openWorkshopWorkspace()
+            }
+
+            ThemeHairline()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+
+            navigationItem("显示器", icon: "display.2", isSelected: model.destination.isDisplayWorkspace) {
+                model.navigate(to: .displaysOverview)
+            }
+            navigationItem("队列", icon: "list.bullet.rectangle", isSelected: model.destination.isQueueWorkspace) {
+                if let queue = model.queueLibrary.first(where: \.isDefault) ?? model.queueLibrary.first {
+                    model.navigate(to: .queue(queue.id))
+                } else {
+                    model.beginCreateQueue()
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            ThemeIconButton(systemName: "gearshape", help: "设置") {
+                (NSApp.delegate as? AppDelegate)?.showSettingsWindow()
+            }
+            .frame(width: 38, height: 38)
+            .padding(.bottom, 6)
+        }
+        .frame(maxHeight: .infinity)
+        .background(AppTheme.Palette.sidebar)
+    }
+
+    private func navigationItem(
+        _ title: String,
+        icon: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                    .frame(height: 19)
+                Text(title)
+                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+            }
+            .foregroundStyle(isSelected ? AppTheme.Palette.text : AppTheme.Palette.textSecondary)
+            .frame(width: 64, height: 54)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? AppTheme.Palette.accentWash : .clear)
+            )
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    Capsule()
+                        .fill(AppTheme.Palette.accent)
+                        .frame(width: 2, height: 26)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityValue(isSelected ? "已选中" : "")
+    }
+}
+
 private struct SidebarView: View {
     @ObservedObject var model: LibraryViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("壁纸库")
+                Text(contextTitle)
                     .font(AppTheme.Typography.display(19))
                     .foregroundStyle(AppTheme.Palette.text)
                 Spacer()
-                Text(verbatim: "\(visibleItems.count)")
-                    .font(AppTheme.Typography.mono(10))
-                    .foregroundStyle(AppTheme.Palette.textTertiary)
+                if model.destination.isLibraryWorkspace {
+                    Text(verbatim: "\(visibleItems.count)")
+                        .font(AppTheme.Typography.mono(10))
+                        .foregroundStyle(AppTheme.Palette.textTertiary)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 18)
@@ -2714,134 +3148,147 @@ private struct SidebarView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    SidebarRow(title: "全部壁纸", icon: "square.grid.2x2", isSelected: model.destination == .all, trailing: "\(visibleItems.count)") { model.destination = .all }
-                    SidebarRow(title: "图片", icon: "photo", isSelected: model.destination == .images, trailing: "\(count(of: .image))") { model.destination = .images }
-                    SidebarRow(title: "视频", icon: "film", isSelected: model.destination == .videos, trailing: "\(count(of: .video))") { model.destination = .videos }
-                    SidebarRow(title: "网页", icon: "safari", isSelected: model.destination == .web, trailing: "\(count(of: .web))") { model.destination = .web }
-                    SidebarRow(title: "收藏", icon: "star", isSelected: model.destination == .favorites, trailing: "\(visibleItems.filter(\.isFavorite).count)") { model.destination = .favorites }
-                    SidebarRow(title: "最近使用", icon: "clock", isSelected: model.destination == .recent) { model.destination = .recent }
-
-                    if !model.displayRows.isEmpty {
-                        sectionHeader("显示器")
-                        SidebarRow(
-                            title: "总览",
-                            icon: "rectangle.grid.2x2",
-                            isSelected: model.destination == .displaysOverview,
-                            trailing: "\(model.displayRows.count)"
-                        ) {
-                            model.destination = .displaysOverview
-                        }
-                        ForEach(model.displayRows) { display in
-                            SidebarRow(
-                                title: display.name,
-                                icon: display.isConnected ? "display" : "display.trianglebadge.exclamationmark",
-                                isSelected: model.destination == .display(display.id),
-                                trailing: display.isConnected ? nil : "断开",
-                                trailingColor: AppTheme.Palette.warning,
-                                statusDot: display.isConnected ? AppTheme.Palette.applied : AppTheme.Palette.warning
-                            ) {
-                                model.destination = .display(display.id)
-                            }
-                        }
-                    }
-
-                    sectionHeader("播放队列") {
-                        Button { model.beginCreateQueue() } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(AppTheme.Palette.textSecondary)
-                        .help("新建播放队列")
-                    }
-
-                    ForEach(model.queueLibrary) { queue in
-                        SidebarRow(
-                            title: queue.name,
-                            icon: queueIcon(queue),
-                            isSelected: model.destination == .queue(queue.id),
-                            trailing: "\(visibleWallpaperCount(queue))"
-                        ) {
-                            model.destination = .queue(queue.id)
-                        }
-                    }
-
-                    sectionHeader("分组") {
-                        Button { model.beginCreateGroup(for: []) } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(AppTheme.Palette.textSecondary)
-                        .help("新建分组")
-                    }
-
-                    ForEach(model.groups) { group in
-                        SidebarRow(
-                            title: group.name,
-                            icon: "folder",
-                            isSelected: model.destination == .group(group.id),
-                            trailing: "\(groupCount(group.id))"
-                        ) {
-                            model.destination = .group(group.id)
-                        }
-                    }
+                    contextNavigation
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 10)
             }
 
-            Spacer(minLength: 8)
-            ThemeHairline()
-            HStack(spacing: 6) {
-                Image(systemName: model.showsHiddenWallpapers ? "eye" : "eye.slash")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(model.showsHiddenWallpapers ? AppTheme.Palette.accent : AppTheme.Palette.textTertiary)
-                    .frame(width: 14)
-                Text("显示隐藏壁纸")
-                    .font(AppTheme.Typography.micro)
-                    .foregroundStyle(AppTheme.Palette.textSecondary)
-                Spacer(minLength: 4)
-                Toggle("显示隐藏壁纸", isOn: Binding(
-                    get: { model.showsHiddenWallpapers },
-                    set: { model.requestSetShowsHiddenWallpapers($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(AppTheme.Palette.accent)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .help("隐藏壁纸默认不显示；打开需要密码")
-            .accessibilityLabel("显示隐藏壁纸")
-
-            ThemeHairline()
+            if model.destination.isLibraryWorkspace {
+                Spacer(minLength: 8)
+                ThemeHairline()
+                HStack(spacing: 6) {
+                    Image(systemName: model.showsHiddenWallpapers ? "eye" : "eye.slash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(model.showsHiddenWallpapers ? AppTheme.Palette.accent : AppTheme.Palette.textTertiary)
+                        .frame(width: 14)
+                    Text("显示隐藏壁纸")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(AppTheme.Palette.textSecondary)
+                    Spacer(minLength: 4)
+                    Toggle("显示隐藏壁纸", isOn: Binding(
+                        get: { model.showsHiddenWallpapers },
+                        set: { model.requestSetShowsHiddenWallpapers($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .tint(AppTheme.Palette.accent)
+                }
                 .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .help("隐藏壁纸默认不显示；打开需要密码")
+                .accessibilityLabel("显示隐藏壁纸")
 
-            HStack(spacing: 6) {
-                ThemeIconButton(systemName: "folder", help: "迁移壁纸库") {
-                    model.chooseLibraryForMigration()
+                ThemeHairline()
+                    .padding(.horizontal, 10)
+
+                HStack(spacing: 6) {
+                    ThemeIconButton(systemName: "folder", help: "迁移壁纸库") {
+                        model.chooseLibraryForMigration()
+                    }
+                    Text(model.libraryURL.lastPathComponent)
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(AppTheme.Palette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(model.libraryURL.path)
+                    Spacer(minLength: 0)
                 }
-                Text(model.libraryURL.lastPathComponent)
-                    .font(AppTheme.Typography.caption)
-                    .foregroundStyle(AppTheme.Palette.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(model.libraryURL.path)
-                Spacer(minLength: 4)
-                ThemeIconButton(systemName: "gearshape", help: "设置") {
-                    (NSApp.delegate as? AppDelegate)?.showSettingsWindow()
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
         }
         .background(AppTheme.Palette.sidebar)
     }
 
+    @ViewBuilder
+    private var contextNavigation: some View {
+        if model.destination.isLibraryWorkspace {
+            sectionHeader("筛选")
+            SidebarRow(title: "全部壁纸", icon: "square.grid.2x2", isSelected: model.destination == .all, trailing: "\(visibleItems.count)") {
+                model.destination = .all
+            }
+            SidebarRow(title: "图片", icon: "photo", isSelected: model.destination == .images, trailing: "\(count(of: .image))") { model.destination = .images }
+            SidebarRow(title: "视频", icon: "film", isSelected: model.destination == .videos, trailing: "\(count(of: .video))") { model.destination = .videos }
+            SidebarRow(title: "网页", icon: "safari", isSelected: model.destination == .web, trailing: "\(count(of: .web))") { model.destination = .web }
+            SidebarRow(title: "收藏", icon: "star", isSelected: model.destination == .favorites, trailing: "\(visibleItems.filter(\.isFavorite).count)") { model.destination = .favorites }
+            SidebarRow(title: "最近使用", icon: "clock", isSelected: model.destination == .recent) { model.destination = .recent }
+
+            if !model.groups.isEmpty || model.destination.isLibraryWorkspace {
+                sectionHeader("分组") {
+                    Button { model.beginCreateGroup(for: []) } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+                    .help("新建分组")
+                }
+                ForEach(model.groups) { group in
+                    SidebarRow(
+                        title: group.name,
+                        icon: "folder",
+                        isSelected: model.destination == .group(group.id),
+                        trailing: "\(groupCount(group.id))"
+                    ) {
+                        model.destination = .group(group.id)
+                    }
+                }
+            }
+        } else if model.destination.isDisplayWorkspace {
+            sectionHeader("已连接显示器")
+            SidebarRow(
+                title: "总览",
+                icon: "rectangle.grid.2x2",
+                isSelected: model.destination == .displaysOverview,
+                trailing: "\(model.displayRows.count)"
+            ) {
+                model.destination = .displaysOverview
+            }
+            ForEach(model.displayRows) { display in
+                SidebarRow(
+                    title: display.name,
+                    icon: display.isConnected ? "display" : "display.trianglebadge.exclamationmark",
+                    isSelected: model.destination == .display(display.id),
+                    trailing: display.isConnected ? nil : "断开",
+                    trailingColor: AppTheme.Palette.warning,
+                    statusDot: display.isConnected ? AppTheme.Palette.applied : AppTheme.Palette.warning
+                ) {
+                    model.destination = .display(display.id)
+                }
+            }
+        } else if model.destination.isQueueWorkspace {
+            sectionHeader("队列") {
+                Button { model.beginCreateQueue() } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(AppTheme.Palette.textSecondary)
+                .help("新建播放队列")
+            }
+            ForEach(model.queueLibrary) { queue in
+                SidebarRow(
+                    title: queue.name,
+                    icon: queueIcon(queue),
+                    isSelected: model.destination == .queue(queue.id),
+                    trailing: "\(visibleWallpaperCount(queue))"
+                ) {
+                    model.destination = .queue(queue.id)
+                }
+            }
+        }
+    }
+
     private var visibleItems: [WallpaperItem] {
         model.wallpapers.filter { model.isWallpaperVisible($0) }
+    }
+
+    private var contextTitle: String {
+        if model.destination.isDisplayWorkspace { return "显示器" }
+        if model.destination.isQueueWorkspace { return "播放队列" }
+        return "壁纸库"
     }
 
     private func count(of type: WallpaperType) -> Int {
@@ -2943,6 +3390,7 @@ private struct SidebarRow: View {
 
 private struct WorkspaceContentView: View {
     @ObservedObject var model: LibraryViewModel
+    var compactDetailsAction: (() -> Void)?
 
     var body: some View {
         switch model.destination {
@@ -2952,14 +3400,17 @@ private struct WorkspaceContentView: View {
             DisplayWorkspaceView(model: model, displayID: displayID)
         case .queue(let queueID):
             QueueWorkspaceView(model: model, queueID: queueID)
+        case .workshop:
+            EmptyView()
         default:
-            LibraryContentView(model: model)
+            LibraryContentView(model: model, compactDetailsAction: compactDetailsAction)
         }
     }
 }
 
 private struct LibraryContentView: View {
     @ObservedObject var model: LibraryViewModel
+    var compactDetailsAction: (() -> Void)? = nil
     @State private var isDropTargeted = false
     @State private var showingBatchRemoveConfirmation = false
 
@@ -2989,7 +3440,7 @@ private struct LibraryContentView: View {
                     hasItems: !model.wallpapers.isEmpty,
                     importAction: { model.importWallpapers() },
                     importURLAction: { model.isWebURLImportPresented = true },
-                    importWorkshopAction: { model.isSteamWorkshopImportPresented = true },
+                    importWorkshopAction: { model.openWorkshopWorkspace() },
                     clearFiltersAction: {
                         model.searchText = ""
                         model.selectedType = nil
@@ -3219,6 +3670,11 @@ private struct LibraryContentView: View {
             ThemeMenuLabel(title: nil, systemImage: "arrow.up.arrow.down")
         }
         ThemeViewModeSwitch(layout: $model.layout)
+        if model.selectedWallpaper != nil, let compactDetailsAction {
+            ThemeIconButton(systemName: "sidebar.right", help: "查看壁纸详情") {
+                compactDetailsAction()
+            }
+        }
         ThemeIconButton(systemName: "checklist", help: "批量管理") {
             model.isSelectionMode = true
         }
@@ -3229,7 +3685,7 @@ private struct LibraryContentView: View {
         Menu {
             Button("导入文件或文件夹") { model.importWallpapers() }
             Button("导入网址") { model.isWebURLImportPresented = true }
-            Button("浏览 Steam 创意工坊…") { model.isSteamWorkshopImportPresented = true }
+            Button("浏览 Steam 创意工坊…") { model.openWorkshopWorkspace() }
         } label: {
             if compact {
                 Image(systemName: "plus")
@@ -3395,6 +3851,7 @@ private struct LibraryContentView: View {
 
     private var title: String {
         switch model.destination {
+        case .workshop: return "创意工坊"
         case .all: return "全部壁纸"
         case .images: return "图片"
         case .videos: return "视频"
@@ -3963,11 +4420,11 @@ private struct ImportSheet: View {
         .groupBoxStyle(ThemeGroupBoxStyle())
         .onAppear {
             selectedStorageMode = model.storageMode
-            selectedEntry = candidates.first(where: { $0.lastPathComponent.lowercased() == "index.html" }) ?? candidates.first
+            selectedEntry = candidates.first
         }
         .onChange(of: candidates) { values in
             guard selectedEntry == nil else { return }
-            selectedEntry = values.first(where: { $0.lastPathComponent.lowercased() == "index.html" }) ?? values.first
+            selectedEntry = values.first
         }
     }
 
@@ -4112,6 +4569,7 @@ private struct InspectorView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         preview(for: item)
                         titleBlock(for: item)
+                        WorkshopPropertyEditor(model: model, item: item)
                         LockScreenPreviewView(model: model, item: item)
                         displaySection(for: item)
                         if item.type != .image {

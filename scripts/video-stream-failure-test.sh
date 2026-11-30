@@ -83,7 +83,11 @@ PY
 # A controllable decoder failure: every launch is logged and exits non-zero.
 cat > "$TEST_ROOT/failing-ffmpeg" <<'SH'
 #!/bin/zsh
-printf '%s\n' "$$" >> "$WALLPAPERMAC_FFMPEG_TEST_COUNT"
+# WallpaperVideoCompatibilityService also invokes ffmpeg to extract metadata
+# thumbnails. Count only the rawvideo decoder used by the streaming player.
+if [[ " $* " == *" -f rawvideo "* ]]; then
+    printf '%s\n' "$$" >> "$WALLPAPERMAC_FFMPEG_TEST_COUNT"
+fi
 exit 1
 SH
 chmod +x "$TEST_ROOT/failing-ffmpeg"

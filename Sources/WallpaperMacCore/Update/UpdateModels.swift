@@ -46,6 +46,7 @@ public enum UpdateCheckError: Error, Equatable, Sendable, LocalizedError {
     case notFound
     case invalidResponse
     case missingAsset(String)
+    case invalidAssetURL(String)
     case invalidReleaseVersion(String)
 
     public var errorDescription: String? {
@@ -62,6 +63,8 @@ public enum UpdateCheckError: Error, Equatable, Sendable, LocalizedError {
             return "更新服务返回了无法解析的数据"
         case .missingAsset(let name):
             return "发布资源缺少必要文件：\(name)"
+        case .invalidAssetURL(let name):
+            return "发布资源地址不安全或与文件名不匹配：\(name)"
         case .invalidReleaseVersion(let tag):
             return "无法解析发布版本号：\(tag)"
         }

@@ -71,6 +71,10 @@ private struct SettingsView: View {
     @AppStorage(SettingsKey.autoCheckUpdates) private var autoCheckUpdates = true
     @AppStorage(SettingsKey.autoInstallUpdates) private var autoInstallUpdates = false
     @AppStorage(SettingsKey.lockScreenSyncEnabled) private var lockScreenSyncEnabled = false
+    @AppStorage(SettingsKey.workshopBrowseLanguage)
+    private var workshopBrowseLanguage = WorkshopBrowseLanguage.system.rawValue
+    @AppStorage(WorkshopPreviewCache.limitMegabytesDefaultsKey)
+    private var workshopPreviewCacheLimitMB = WorkshopPreviewCache.defaultLimitMegabytes
     @ObservedObject private var lockScreenService = LockScreenWallpaperService.shared
     @State private var launchAtLoginError: String?
     @State private var isSyncingLoginToggle = false
@@ -84,6 +88,13 @@ private struct SettingsView: View {
     @State private var steamUsername: String = UserDefaults.standard.string(forKey: SteamSessionStore.usernameDefaultsKey) ?? ""
     @State private var steamLoginError: String?
     @State private var isSteamLoginPresented = false
+    @State private var workshopPreviewCacheSnapshot = WorkshopPreviewCache.Snapshot(
+        usedBytes: 0,
+        itemCount: 0,
+        maximumBytes: Int64(WorkshopPreviewCache.defaultLimitMegabytes) * 1_048_576
+    )
+    @State private var isClearingWorkshopPreviewCache = false
+    @State private var workshopPreviewCacheError: String?
     private let steamLoginService = SteamLoginService()
 
     private var applicationVersionInfo: ApplicationVersionInfo {
@@ -124,6 +135,12 @@ private struct SettingsView: View {
             updateService.updateAutomaticPreferences()
             hideHiddenHotKey = GlobalHotKeyService.shared.selectedShortcut
             hotKeyMessage = GlobalHotKeyService.shared.lastRegistrationResult?.message
+            Task {
+                await WorkshopPreviewCache.shared.setMaximumBytes(
+                    Int64(workshopPreviewCacheLimitMB) * 1_048_576
+                )
+                workshopPreviewCacheSnapshot = await WorkshopPreviewCache.shared.snapshot()
+            }
         }
         .onChange(of: libraryPath) { _ in notifySettingsChanged() }
         .onChange(of: storageMode) { _ in notifySettingsChanged() }
@@ -145,6 +162,17 @@ private struct SettingsView: View {
         }
         .onChange(of: lockScreenSyncEnabled) { _ in
             lockScreenService.updatePreference()
+        }
+        .onChange(of: workshopPreviewCacheLimitMB) { megabytes in
+            Task {
+                await WorkshopPreviewCache.shared.setMaximumBytes(Int64(megabytes) * 1_048_576)
+                workshopPreviewCacheSnapshot = await WorkshopPreviewCache.shared.snapshot()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: WorkshopPreviewCache.didChangeNotification)) { _ in
+            Task { @MainActor in
+                workshopPreviewCacheSnapshot = await WorkshopPreviewCache.shared.snapshot()
+            }
         }
         .onChange(of: isRecordingHotKey) { recording in
             GlobalHotKeyService.shared.isRecordingHotKey = recording
@@ -446,6 +474,77 @@ private struct SettingsView: View {
             }
             .onAppear { Task { await refreshSteamLoginState() } }
 
+            settingsSection("浏览语言") {
+                settingsPickerRow(
+                    "筛选语言",
+                    description: "跟随系统时，中文系统显示简体中文，其他系统显示英文；常见标签会翻译，未知标签保留原文。"
+                ) {
+                    Picker("筛选语言", selection: $workshopBrowseLanguage) {
+                        ForEach(WorkshopBrowseLanguage.allCases) { language in
+                            Text(language.settingsTitle).tag(language.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+            }
+
+            settingsSection("预览缓存") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("已浏览的创意工坊预览会保存在本机，达到上限时自动移除最久未使用的图片。")
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("缓存上限")
+                        .font(AppTheme.Typography.body)
+                        .foregroundStyle(AppTheme.Palette.text)
+                    Picker("缓存上限", selection: $workshopPreviewCacheLimitMB) {
+                        ForEach([64, 128, 256, 512], id: \.self) { megabytes in
+                            Text("\(megabytes) MB").tag(megabytes)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    HStack {
+                        Label("当前占用", systemImage: "internaldrive")
+                            .font(AppTheme.Typography.body)
+                            .foregroundStyle(AppTheme.Palette.text)
+                        Spacer()
+                        Text("\(byteCountText(workshopPreviewCacheSnapshot.usedBytes)) / \(workshopPreviewCacheLimitMB) MB")
+                            .font(AppTheme.Typography.mono(11))
+                            .foregroundStyle(AppTheme.Palette.textSecondary)
+                    }
+                    ProgressView(value: cacheUsageFraction)
+                        .tint(AppTheme.Palette.accent)
+                        .accessibilityLabel("预览缓存占用")
+                    HStack {
+                        Text("\(workshopPreviewCacheSnapshot.itemCount) 张预览图")
+                            .font(AppTheme.Typography.micro)
+                            .foregroundStyle(AppTheme.Palette.textTertiary)
+                        Spacer()
+                        Button {
+                            clearWorkshopPreviewCache()
+                        } label: {
+                            Label("清空缓存", systemImage: "trash")
+                        }
+                        .buttonStyle(QuietButtonStyle(compact: true))
+                        .disabled(isClearingWorkshopPreviewCache || workshopPreviewCacheSnapshot.itemCount == 0)
+                    }
+                    if isClearingWorkshopPreviewCache {
+                        ProgressView("正在清空缓存…")
+                            .controlSize(.small)
+                    }
+                    if let workshopPreviewCacheError {
+                        Text(workshopPreviewCacheError)
+                            .font(AppTheme.Typography.micro)
+                            .foregroundStyle(AppTheme.Palette.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
         case .startup:
             settingsSection("启动") {
                 settingsToggle("登录时启动", description: "登录 macOS 后自动打开 WallpaperMac。", binding: $launchAtLogin)
@@ -737,6 +836,26 @@ private struct SettingsView: View {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
+    private var cacheUsageFraction: Double {
+        let limit = max(1, workshopPreviewCacheSnapshot.maximumBytes)
+        return min(1, Double(workshopPreviewCacheSnapshot.usedBytes) / Double(limit))
+    }
+
+    @MainActor
+    private func clearWorkshopPreviewCache() {
+        isClearingWorkshopPreviewCache = true
+        workshopPreviewCacheError = nil
+        Task {
+            do {
+                try await WorkshopPreviewCache.shared.clear()
+            } catch {
+                workshopPreviewCacheError = error.localizedDescription
+            }
+            workshopPreviewCacheSnapshot = await WorkshopPreviewCache.shared.snapshot()
+            isClearingWorkshopPreviewCache = false
+        }
+    }
+
     private func downloadAmountText(_ progress: UpdateDownloadProgress) -> String {
         if let total = progress.totalBytes, total > 0 {
             return "\(byteCountText(progress.bytesReceived)) / \(byteCountText(total))"
@@ -846,7 +965,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .appearance: return "六套基于一天光线的界面主题"
         case .playback: return "静音、循环、适配与节能策略"
         case .interaction: return "网页壁纸点击与快捷键"
-        case .steam: return "创意工坊下载账号"
+        case .steam: return "工坊账号、筛选语言与预览缓存"
         case .startup: return "登录项与软件更新"
         case .about: return "版本、构建与项目信息"
         }
@@ -1041,6 +1160,8 @@ enum SettingsKey {
     static let lastSyncedDesktopImages = "WallpaperMac.lastSyncedDesktopImages"
     static let automaticUpdateBlockedVersion = "WallpaperMac.automaticUpdateBlockedVersion"
     static let steamWorkshopAccount = "WallpaperMac.steamWorkshopAccount"
+    static let workshopBrowseLanguage = "WallpaperMac.workshopBrowseLanguage"
+    static let workshopBrowseCardSize = "WallpaperMac.workshopBrowseCardSize"
 }
 
 extension Notification.Name {

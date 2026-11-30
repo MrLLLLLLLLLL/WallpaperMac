@@ -92,7 +92,7 @@ public enum WallpaperLibraryMigrator {
             let existing = try fileManager.contentsOfDirectory(
                 at: destination,
                 includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
+                options: []
             )
             guard existing.isEmpty else {
                 throw WallpaperLibraryMigrationError.destinationNotEmpty(destination)
@@ -101,7 +101,13 @@ public enum WallpaperLibraryMigrator {
             try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
         }
 
+        let staging = destination.appendingPathComponent(
+            ".wallpapermac-migration-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        var committedItems: [URL] = []
         do {
+            try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
             let contents = try fileManager.contentsOfDirectory(
                 at: source,
                 includingPropertiesForKeys: nil,
@@ -110,19 +116,29 @@ public enum WallpaperLibraryMigrator {
             for sourceItem in contents {
                 let name = sourceItem.lastPathComponent
                 guard name != ".DS_Store", !name.hasPrefix("._") else { continue }
-                let destinationItem = destination.appendingPathComponent(name)
-                try fileManager.copyItem(at: sourceItem, to: destinationItem)
+                try fileManager.copyItem(at: sourceItem, to: staging.appendingPathComponent(name))
             }
             // Metadata is rewritten inside the same do/catch as the copy. A
             // malformed index or backup therefore follows the same rollback
             // path as a failed file copy and cannot leave a nonempty target.
             try rewriteMetadata(
-                at: destination,
+                at: staging,
                 storedSource: storedSource,
                 resolvedSource: source,
                 storedDestination: storedDestination,
                 fileManager: fileManager
             )
+            let stagedItems = try fileManager.contentsOfDirectory(
+                at: staging,
+                includingPropertiesForKeys: nil,
+                options: []
+            )
+            for stagedItem in stagedItems {
+                let finalItem = destination.appendingPathComponent(stagedItem.lastPathComponent)
+                try fileManager.moveItem(at: stagedItem, to: finalItem)
+                committedItems.append(finalItem)
+            }
+            try fileManager.removeItem(at: staging)
             let metrics = try libraryMetrics(at: source, fileManager: fileManager)
             return WallpaperLibraryMigrationResult(
                 sourceURL: source,
@@ -131,15 +147,16 @@ public enum WallpaperLibraryMigrator {
                 byteCount: metrics.byteCount
             )
         } catch {
-            if destinationExisted {
-                for item in (try? fileManager.contentsOfDirectory(
-                    at: destination,
-                    includingPropertiesForKeys: nil,
-                    options: []
-                )) ?? [] {
-                    try? fileManager.removeItem(at: item)
-                }
-            } else {
+            try? fileManager.removeItem(at: staging)
+            for item in committedItems.reversed() {
+                try? fileManager.removeItem(at: item)
+            }
+            if !destinationExisted,
+               let remaining = try? fileManager.contentsOfDirectory(
+                   at: destination,
+                   includingPropertiesForKeys: nil,
+                   options: []
+               ), remaining.isEmpty {
                 try? fileManager.removeItem(at: destination)
             }
             if error is WallpaperLibraryMigrationError {

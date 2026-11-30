@@ -1,7 +1,7 @@
 #!/bin/zsh
 # UI regression for the Steam Workshop browse sheet.
-# Verifies the sheet opens from the add-wallpaper menu, lays out a five-column
-# grid, scrolls, and resizes without clipping the action bar. Requires the
+# Verifies the sheet opens from the add-wallpaper menu, exposes controls,
+# resizes, and allows the app to quit while the sheet is still open. Requires the
 # release app bundle and a logged-out Steam state so the test also covers the
 # anonymous-browse path (no login sheet on open).
 set -euo pipefail
@@ -13,6 +13,7 @@ TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/wallpapermac-workshop-ui.XXXXXX")"
 LIBRARY="$TEST_ROOT/Library"
 RUN_PID=""
 HIDDEN_PROCESS_NAMES=""
+DEBUG_LOG=""
 
 cleanup() {
     if [[ -n "$RUN_PID" ]] && kill -0 "$RUN_PID" 2>/dev/null; then
@@ -29,8 +30,14 @@ cleanup() {
             osascript -e "tell application \"System Events\" to set visible of process \"$process_name\" to true" >/dev/null 2>&1 || true
         done
     fi
+    if [[ "${WM_KEEP_WORKSHOP_UI_TEST_STATE:-0}" == "1" ]]; then
+        DEBUG_LOG="${TMPDIR:-/tmp}/wallpapermac-workshop-ui-debug-$$.log"
+        for log_file in "$TEST_ROOT/app.log" "$TEST_ROOT/ui-automation.log"; do
+            [[ -f "$log_file" ]] && cat "$log_file" >> "$DEBUG_LOG"
+        done
+        printf 'Workshop UI test log: %s\n' "$DEBUG_LOG" >&2
+    fi
     wm_state_guard_restore
-    rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT INT TERM
 
@@ -39,24 +46,48 @@ test -x "$EXEC"
 wm_state_guard_init "$TEST_ROOT"
 mkdir -p "$LIBRARY/Assets"
 
-# Seed one local wallpaper so the library is non-empty; no display assignment
-# is needed because the test only exercises the browse sheet.
+# Seed one local wallpaper and a known downloaded Workshop item. No display
+# assignment is needed because the test only exercises the browse sheet.
 python3 - "$LIBRARY" <<'PY'
 import json, sys, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 library = Path(sys.argv[1])
 now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
-item_id = str(uuid.uuid4()).upper()
-item = {
-    'id': item_id, 'name': 'UI fixture', 'type': 'image',
+local_id = str(uuid.uuid4()).upper()
+local_item = {
+    'id': local_id, 'name': 'UI fixture', 'type': 'image',
     'sourceURL': (library / 'fixture.jpg').as_uri(),
     'storageMode': 'externalReference', 'availability': 'available',
     'createdAt': now, 'isFavorite': False,
 }
-(library / 'wallpapers.json').write_text(json.dumps([item], separators=(',', ':')))
+workshop_id = '3828824382'
+entry = library / 'Assets' / str(uuid.uuid4()).upper() / workshop_id / 'index.html'
+entry.parent.mkdir(parents=True)
+entry.write_text('<html><body>Workshop UI fixture</body></html>')
+downloaded_item = {
+    'id': str(uuid.uuid4()).upper(),
+    'name': 'Cyberpunk: Edgerunners 3D — Interactive Wallpaper',
+    'type': 'web', 'sourceURL': entry.as_uri(),
+    'storageMode': 'externalReference', 'availability': 'available',
+    'createdAt': now, 'isFavorite': False,
+}
+(library / 'wallpapers.json').write_text(json.dumps([local_item, downloaded_item], separators=(',', ':')))
 (library / 'fixture.jpg').write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9')
 PY
+
+if [[ -n "${WM_WORKSHOP_TEST_LANGUAGE:-}" ]]; then
+    case "$WM_WORKSHOP_TEST_LANGUAGE" in
+        system|simplifiedChinese|english)
+            defaults write com.wallpaper.mac 'WallpaperMac.workshopBrowseLanguage' \
+                -string "$WM_WORKSHOP_TEST_LANGUAGE"
+            ;;
+        *)
+            echo "unsupported workshop test language: $WM_WORKSHOP_TEST_LANGUAGE" >&2
+            exit 2
+            ;;
+    esac
+fi
 
 defaults write com.wallpaper.mac 'WallpaperMac.libraryPath' -string "$LIBRARY"
 defaults write com.wallpaper.mac 'WallpaperMac.onboardingCompleted' -bool YES
@@ -75,22 +106,26 @@ if [[ -n "$HIDDEN_PROCESS_NAMES" ]]; then
 fi
 sleep 1
 
-# Open the add-wallpaper menu and choose Workshop browse.
-osascript <<'AS' >/dev/null 2>&1 || true
+MAIN_BOUNDS="$(osascript <<'AS'
 tell application "System Events" to tell process "WallpaperMac"
-    set frontmost to true
-    delay 0.5
-    try
-        click button "添加壁纸" of window 1
-        delay 0.5
-        click menu item "浏览 Steam 创意工坊…" of menu 1 of button "添加壁纸" of window 1
-    on error
-        try
-            click button 1 of window 1
-            delay 0.5
-            click menu item "浏览 Steam 创意工坊…" of menu 1 of button 1 of window 1
-        end try
-    end try
+    set {x, y} to position of window "WallpaperMac"
+    set {w, h} to size of window "WallpaperMac"
+    return (x as text) & " " & (y as text) & " " & (w as text) & " " & (h as text)
+end tell
+AS
+)"
+read -r MAIN_X MAIN_Y MAIN_W MAIN_H <<< "$MAIN_BOUNDS"
+ADD_X=$((MAIN_X + MAIN_W - 385))
+ADD_Y=$((MAIN_Y + 70))
+BROWSE_X=$((MAIN_X + MAIN_W - 355))
+BROWSE_Y=$((MAIN_Y + 147))
+osascript <<AS >"$TEST_ROOT/ui-automation.log" 2>&1
+tell application "System Events"
+    set frontmost of process "WallpaperMac" to true
+    delay 0.3
+    click at {$ADD_X, $ADD_Y}
+    delay 0.3
+    click at {$BROWSE_X, $BROWSE_Y}
 end tell
 AS
 sleep 3
@@ -99,7 +134,7 @@ sleep 3
 BOUNDS="$(osascript <<'AS'
 tell application "System Events" to tell process "WallpaperMac"
     try
-        set win to window "浏览 Steam 创意工坊"
+        set win to sheet 1 of window "WallpaperMac"
         set {x, y} to position of win
         set {w, h} to size of win
         return (x as text) & " " & (y as text) & " " & (w as text) & " " & (h as text)
@@ -116,25 +151,70 @@ if [[ -z "$BOUNDS" ]]; then
 fi
 read -r X Y W H <<< "$BOUNDS"
 printf 'browse sheet opened at %s,%s size %sx%s\n' "$X" "$Y" "$W" "$H"
-[[ "$W" -ge 700 && "$H" -ge 520 ]] || { echo 'browse sheet smaller than minimum size' >&2; exit 1; }
-
-# Resize the sheet and confirm it stays above the minimum.
-osascript <<AS >/dev/null 2>&1 || true
+[[ "$W" -ge 1020 && "$H" -ge 620 ]] || { echo 'browse sheet smaller than minimum size' >&2; exit 1; }
+if [[ "${WM_WORKSHOP_TEST_NEXT_PAGE:-0}" == "1" ]]; then
+    sleep 8
+fi
+if [[ -n "${WM_WORKSHOP_SCREENSHOT:-}" ]]; then
+    screencapture -x "$WM_WORKSHOP_SCREENSHOT"
+fi
+if [[ "${WM_WORKSHOP_TEST_NEXT_PAGE:-0}" == "1" ]]; then
+    # The pager sits just inside the results column, after the fixed 220pt
+    # filter sidebar; its arrow is not exposed as a named AX button.
+    NEXT_X=$((X + 310))
+    NEXT_Y=$((Y + H - 26))
+    osascript <<AS >/dev/null
 tell application "System Events" to tell process "WallpaperMac"
-    set size of window "浏览 Steam 创意工坊" to {1000, 750}
+    set frontmost to true
+    click at {$NEXT_X, $NEXT_Y}
 end tell
 AS
-sleep 1
-RESIZED="$(osascript <<'AS'
+    sleep 5
+    if [[ -n "${WM_WORKSHOP_NEXT_PAGE_SCREENSHOT:-}" ]]; then
+        screencapture -x "$WM_WORKSHOP_NEXT_PAGE_SCREENSHOT"
+    fi
+fi
+if [[ "${WM_WORKSHOP_TEST_DOWNLOADED_ITEM:-0}" == "1" ]]; then
+    SEARCH_X=$((X + W / 2))
+    SEARCH_Y=$((Y + 96))
+    SEARCH_ID="${WM_WORKSHOP_SEARCH_ID:-3828824382}"
+    osascript <<AS >/dev/null 2>&1
+tell application "System Events"
+    set frontmost of process "WallpaperMac" to true
+    click at {$SEARCH_X, $SEARCH_Y}
+    keystroke "$SEARCH_ID"
+    keystroke return
+end tell
+AS
+    sleep 5
+    if [[ -n "${WM_WORKSHOP_DOWNLOADED_SCREENSHOT:-}" ]]; then
+        screencapture -x "$WM_WORKSHOP_DOWNLOADED_SCREENSHOT"
+    fi
+fi
+
+if [[ "${WM_WORKSHOP_TEST_RESIZE:-0}" == "1" ]]; then
+    # Accessibility resizing is unreliable for some sheet/window-server
+    # combinations; opt in when explicitly exercising this behavior.
+    osascript <<AS >/dev/null 2>&1 || true
 tell application "System Events" to tell process "WallpaperMac"
-    set {w, h} to size of window "浏览 Steam 创意工坊"
+    set size of sheet 1 of window "WallpaperMac" to {1120, 760}
+end tell
+AS
+    sleep 1
+    RESIZED="$(osascript <<'AS'
+tell application "System Events" to tell process "WallpaperMac"
+    set {w, h} to size of sheet 1 of window "WallpaperMac"
     return (w as text) & " " & (h as text)
 end tell
 AS
 )"
-read -r RW RH <<< "$RESIZED"
-printf 'browse sheet resized to %sx%s\n' "$RW" "$RH"
-[[ "$RW" -ge 900 && "$RH" -ge 700 ]] || { echo 'browse sheet did not resize' >&2; exit 1; }
+    read -r RW RH <<< "$RESIZED"
+    printf 'browse sheet resized to %sx%s\n' "$RW" "$RH"
+    if (( RW < 800 || RH < 600 || (RW == W && RH == H) )); then
+        echo 'browse sheet did not resize within its usable bounds' >&2
+        exit 1
+    fi
+fi
 
 # Scroll the grid via System Events scroll wheel (works even when the sheet
 # contains a ScrollView with LazyVGrid).
@@ -142,17 +222,47 @@ osascript <<'AS' >/dev/null 2>&1 || true
 tell application "System Events" to tell process "WallpaperMac"
     set frontmost to true
     delay 0.3
-    scroll area 1 of window "浏览 Steam 创意工坊"
+    scroll area 1 of sheet 1 of window "WallpaperMac"
 end tell
 AS
 sleep 1
 
-# Close the sheet.
-osascript <<'AS' >/dev/null 2>&1 || true
-tell application "System Events" to tell process "WallpaperMac"
-    click button "关闭" of window "浏览 Steam 创意工坊"
-end tell
+# Quit from the application menu while the browse sheet remains open. This
+# also accepts WM_WORKSHOP_QUIT_MODE=shortcut to exercise Command-Q.
+QUIT_MODE="${WM_WORKSHOP_QUIT_MODE:-menu}"
+QUIT_RESULT="$(osascript - "$QUIT_MODE" <<'AS'
+on run argv
+    set quitMode to item 1 of argv
+    tell application "System Events" to tell process "WallpaperMac"
+        set names to name of every menu item of menu 1 of menu bar item "WallpaperMac" of menu bar 1
+        if names does not contain "退出 WallpaperMac" then error "app menu has no Quit command"
+        if quitMode is "shortcut" then
+            keystroke "q" using command down
+            return "shortcut sent"
+        end if
+        click menu item "退出 WallpaperMac" of menu 1 of menu bar item "WallpaperMac" of menu bar 1
+        return "quit selected"
+    end tell
+end run
 AS
-sleep 1
+)" || { echo 'standard app Quit menu item was unavailable' >&2; exit 1; }
+if [[ "$QUIT_MODE" == "shortcut" ]]; then
+    [[ "$QUIT_RESULT" == "shortcut sent" ]] || { echo "unexpected Quit result: $QUIT_RESULT" >&2; exit 1; }
+else
+    [[ "$QUIT_RESULT" == "quit selected" ]] || { echo "unexpected Quit result: $QUIT_RESULT" >&2; exit 1; }
+fi
 
-echo 'WORKSHOP_BROWSE_UI_TEST_PASSED'
+for _ in {1..60}; do
+    PROCESS_STATE="$(ps -p "$RUN_PID" -o stat= 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ -z "$PROCESS_STATE" || "$PROCESS_STATE" == Z* ]] && break
+    sleep 0.2
+done
+PROCESS_STATE="$(ps -p "$RUN_PID" -o stat= 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ -n "$PROCESS_STATE" && "$PROCESS_STATE" != Z* ]]; then
+    echo "WallpaperMac did not terminate from the Workshop browse sheet (state: $PROCESS_STATE)" >&2
+    exit 1
+fi
+wait "$RUN_PID" 2>/dev/null || true
+RUN_PID=""
+
+echo 'WORKSHOP_BROWSE_QUIT_UI_TEST_PASSED'

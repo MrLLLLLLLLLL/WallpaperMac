@@ -41,7 +41,21 @@ struct WallpaperResourceMetadataService {
                 }
             }
         case .web:
-            break
+            guard let previewURL = WorkshopImportPlanner.previewImageURL(
+                in: item.sourceURL,
+                fileManager: .default
+            ) else {
+                return nil
+            }
+            if item.thumbnailURL == nil || !FileManager.default.fileExists(atPath: item.thumbnailURL!.path) {
+                if let thumbnailURL = copyWebPreview(
+                    from: previewURL,
+                    itemID: item.id,
+                    libraryURL: libraryURL
+                ) {
+                    updated.thumbnailURL = thumbnailURL
+                }
+            }
         }
 
         updated.metadata = metadata
@@ -124,6 +138,21 @@ struct WallpaperResourceMetadataService {
             try data.write(to: destination, options: .atomic)
             return destination
         } catch {
+            return nil
+        }
+    }
+
+    private static func copyWebPreview(from sourceURL: URL, itemID: UUID, libraryURL: URL) -> URL? {
+        let thumbnailDirectory = libraryURL.appendingPathComponent("Thumbnails", isDirectory: true)
+        let destination = thumbnailDirectory.appendingPathComponent(
+            "\(itemID.uuidString).\(sourceURL.pathExtension.lowercased())"
+        )
+        do {
+            try FileManager.default.createDirectory(at: thumbnailDirectory, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: sourceURL, to: destination)
+            return destination
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
             return nil
         }
     }

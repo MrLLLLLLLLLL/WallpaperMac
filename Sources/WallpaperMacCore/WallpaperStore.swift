@@ -91,6 +91,10 @@ public final class WallpaperStore {
         libraryURL.appendingPathComponent("display-playback-bindings.json")
     }
 
+    private var queueConfigurationTransactionURL: URL {
+        libraryURL.appendingPathComponent("playback-queue-configuration.pending.json")
+    }
+
     private var displayProfilesURL: URL {
         libraryURL.appendingPathComponent("display-profiles.json")
     }
@@ -167,6 +171,7 @@ public final class WallpaperStore {
 
     public func save(playbackQueues: [PlaybackQueue]) throws {
         try ensureQueuePersistenceAllowed()
+        try recoverPendingQueueConfigurationTransaction()
         try ensureLibraryDirectories()
         let normalized = normalizedQueues(playbackQueues)
         let data = try encoder.encode(normalized)
@@ -183,6 +188,7 @@ public final class WallpaperStore {
 
     public func save(displayPlaybackBindings: [DisplayPlaybackBinding]) throws {
         try ensureQueuePersistenceAllowed()
+        try recoverPendingQueueConfigurationTransaction()
         try ensureLibraryDirectories()
         let data = try encoder.encode(displayPlaybackBindings)
         try data.write(to: displayPlaybackBindingsURL, options: .atomic)
@@ -240,8 +246,36 @@ public final class WallpaperStore {
         displayPlaybackBindings: [DisplayPlaybackBinding]
     ) throws {
         try ensureQueuePersistenceAllowed()
-        try save(playbackQueues: playbackQueues)
-        try save(displayPlaybackBindings: displayPlaybackBindings)
+        try ensureLibraryDirectories()
+        let transaction = QueueConfigurationTransaction(
+            queues: normalizedQueues(playbackQueues),
+            bindings: displayPlaybackBindings
+        )
+        let data = try encoder.encode(transaction)
+        try data.write(to: queueConfigurationTransactionURL, options: .atomic)
+        try writeQueueConfigurationFiles(transaction)
+        try? fileManager.removeItem(at: queueConfigurationTransactionURL)
+    }
+
+    private struct QueueConfigurationTransaction: Codable {
+        let queues: [PlaybackQueue]
+        let bindings: [DisplayPlaybackBinding]
+    }
+
+    private func writeQueueConfigurationFiles(_ transaction: QueueConfigurationTransaction) throws {
+        try ensureLibraryDirectories()
+        let queuesData = try encoder.encode(normalizedQueues(transaction.queues))
+        let bindingsData = try encoder.encode(transaction.bindings)
+        try queuesData.write(to: playbackQueuesURL, options: .atomic)
+        try bindingsData.write(to: displayPlaybackBindingsURL, options: .atomic)
+    }
+
+    private func recoverPendingQueueConfigurationTransaction() throws {
+        guard fileManager.fileExists(atPath: queueConfigurationTransactionURL.path) else { return }
+        let data = try Data(contentsOf: queueConfigurationTransactionURL)
+        let transaction = try decoder.decode(QueueConfigurationTransaction.self, from: data)
+        try writeQueueConfigurationFiles(transaction)
+        try fileManager.removeItem(at: queueConfigurationTransactionURL)
     }
 
     private func ensureQueuePersistenceAllowed() throws {
@@ -281,6 +315,7 @@ public final class WallpaperStore {
     ///   marker are treated as an untrusted partial migration and can be
     ///   regenerated from the still-present legacy file.
     private func migrateLegacyDisplayQueuesIfNeeded() throws {
+        try recoverPendingQueueConfigurationTransaction()
         if fileManager.fileExists(atPath: migrationMarkerURL.path) {
             return
         }
@@ -473,7 +508,7 @@ public final class WallpaperStore {
         ) else {
             return []
         }
-        return enumerator.compactMap { candidate in
+        let candidates: [URL] = enumerator.compactMap { candidate in
             guard let url = candidate as? URL,
                   ["html", "htm"].contains(url.pathExtension.lowercased()),
                   (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true else {
@@ -481,6 +516,25 @@ public final class WallpaperStore {
             }
             return url
         }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        let manifestURL = sourceURL.appendingPathComponent("project.json")
+        let declaredEntry: URL? = {
+            guard let manifest = try? WorkshopProjectManifest.parse(at: manifestURL),
+                  manifest.kind == .web,
+                  let file = manifest.file?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !file.isEmpty else {
+                return nil
+            }
+            return WorkshopImportPlanner.resolveEntry(file, in: sourceURL).standardizedFileURL
+        }()
+        return candidates.sorted { lhs, rhs in
+            let lhsPath = lhs.standardizedFileURL
+            let rhsPath = rhs.standardizedFileURL
+            let lhsPriority = lhsPath == declaredEntry ? 0 : (lhs.lastPathComponent.lowercased() == "index.html" ? 1 : 2)
+            let rhsPriority = rhsPath == declaredEntry ? 0 : (rhs.lastPathComponent.lowercased() == "index.html" ? 1 : 2)
+            if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
+            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+        }
     }
 
     @discardableResult
@@ -520,6 +574,7 @@ public final class WallpaperStore {
         // its parent implicitly; relative resources require an explicit folder.
         let managedCopySourceURL = sourceURL
         let storedURL: URL
+        var thumbnailURL: URL?
 
         switch storageMode {
         case .managedCopy:
@@ -577,6 +632,10 @@ public final class WallpaperStore {
                 )
             }
 
+            if type == .web, sourceIsDirectory {
+                thumbnailURL = copyWebPreviewThumbnail(from: sourceURL, itemID: id)
+            }
+
             let item = WallpaperItem(
                 id: id,
                 name: displayName(for: sourceURL),
@@ -585,13 +644,17 @@ public final class WallpaperStore {
                 playbackURL: playbackURL,
                 entryURL: resolvedEntryURL,
                 relativeEntryPath: relativeEntryPath,
-                storageMode: storageMode
+                storageMode: storageMode,
+                thumbnailURL: thumbnailURL
             )
             var currentItems = try items()
             currentItems.append(item)
             try save(currentItems)
             return item
         } catch {
+            if let thumbnailURL {
+                try? fileManager.removeItem(at: thumbnailURL)
+            }
             if storageMode == .managedCopy {
                 if fileManager.fileExists(atPath: storedURL.path) {
                     try? fileManager.removeItem(at: storedURL)
@@ -649,6 +712,33 @@ public final class WallpaperStore {
         return currentItems[index]
     }
 
+    /// Updates Wallpaper Engine settings without replacing unrelated item
+    /// fields that may have changed while the inspector was open.
+    @discardableResult
+    public func updateWorkshopProperties(
+        id: UUID,
+        workshopItemID: String? = nil,
+        properties: [String: WorkshopJSONValue],
+        defaults: [String: WorkshopJSONValue]
+    ) throws -> WallpaperItem {
+        var currentItems = try items()
+        guard let index = currentItems.firstIndex(where: { $0.id == id }) else {
+            throw WallpaperStoreError.itemNotFound(id)
+        }
+        if (workshopItemID == nil || currentItems[index].workshopItemID == workshopItemID)
+            && currentItems[index].workshopProperties == properties
+            && currentItems[index].workshopPropertyDefaults == defaults {
+            return currentItems[index]
+        }
+        if let workshopItemID {
+            currentItems[index].workshopItemID = workshopItemID
+        }
+        currentItems[index].workshopProperties = properties
+        currentItems[index].workshopPropertyDefaults = defaults
+        try save(currentItems)
+        return currentItems[index]
+    }
+
     /// Field-level last-used update; never writes a stale whole-item snapshot.
     @discardableResult
     public func touchLastUsed(id: UUID, date: Date = Date()) throws -> WallpaperItem {
@@ -665,16 +755,35 @@ public final class WallpaperStore {
     /// snapshot prevents concurrent metadata/favorite edits from being lost.
     @discardableResult
     public func updateHidden(id: UUID, isHidden: Bool) throws -> WallpaperItem {
-        var currentItems = try items()
-        guard let index = currentItems.firstIndex(where: { $0.id == id }) else {
+        guard let updated = try updateHidden(ids: [id], isHidden: isHidden).first else {
             throw WallpaperStoreError.itemNotFound(id)
         }
-        guard currentItems[index].isHidden != isHidden else {
-            return currentItems[index]
+        return updated
+    }
+
+    /// Applies a visibility change as one read-modify-write so a batch cannot
+    /// be left partially committed when one selected ID is stale.
+    @discardableResult
+    public func updateHidden(ids: Set<UUID>, isHidden: Bool) throws -> [WallpaperItem] {
+        guard !ids.isEmpty else { return [] }
+        var currentItems = try items()
+        let matchedIDs = Set(currentItems.lazy.map(\.id)).intersection(ids)
+        guard matchedIDs.count == ids.count else {
+            throw WallpaperStoreError.itemNotFound(ids.subtracting(matchedIDs).first ?? UUID())
         }
-        currentItems[index].isHidden = isHidden
-        try save(currentItems)
-        return currentItems[index]
+        var updatedItems: [WallpaperItem] = []
+        var didChange = false
+        for index in currentItems.indices where ids.contains(currentItems[index].id) {
+            if currentItems[index].isHidden != isHidden {
+                currentItems[index].isHidden = isHidden
+                didChange = true
+            }
+            updatedItems.append(currentItems[index])
+        }
+        if didChange {
+            try save(currentItems)
+        }
+        return updatedItems
     }
 
     public func hiddenWallpaperLock() throws -> HiddenWallpaperLock? {
@@ -815,9 +924,7 @@ public final class WallpaperStore {
             }
 
             // The replacement may have different dimensions, duration, or artwork.
-            // Force a fresh enrichment pass after relocation instead of showing stale metadata.
-            removeThumbnailIfOwned(by: item)
-            removeLockScreenOverrideIfOwned(by: item)
+            // Keep existing previews intact until the new record is durable.
             updated.metadata = nil
             updated.thumbnailURL = nil
             updated.lockScreenOverrideURL = nil
@@ -847,6 +954,8 @@ public final class WallpaperStore {
 
             updated.availability = availability(for: updated)
             let persisted = try update(item: updated)
+            removeThumbnailIfOwned(by: item)
+            removeLockScreenOverrideIfOwned(by: item)
             if item.playbackURL != persisted.playbackURL {
                 removePlaybackProxyIfOwned(at: item.playbackURL)
             }
@@ -1113,6 +1222,24 @@ public final class WallpaperStore {
     private func ensureLibraryDirectories() throws {
         let assetsURL = libraryURL.appendingPathComponent("Assets", isDirectory: true)
         try fileManager.createDirectory(at: assetsURL, withIntermediateDirectories: true)
+    }
+
+    private func copyWebPreviewThumbnail(from directory: URL, itemID: UUID) -> URL? {
+        guard let source = WorkshopImportPlanner.previewImageURL(in: directory, fileManager: fileManager) else {
+            return nil
+        }
+        let thumbnailDirectory = libraryURL.appendingPathComponent("Thumbnails", isDirectory: true)
+        let destination = thumbnailDirectory.appendingPathComponent(
+            "\(itemID.uuidString).\(source.pathExtension.lowercased())"
+        )
+        do {
+            try fileManager.createDirectory(at: thumbnailDirectory, withIntermediateDirectories: true)
+            try fileManager.copyItem(at: source, to: destination)
+            return destination
+        } catch {
+            try? fileManager.removeItem(at: destination)
+            return nil
+        }
     }
 
     private func managedAssetDirectory(for id: UUID) -> URL {

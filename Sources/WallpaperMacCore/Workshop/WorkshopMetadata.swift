@@ -3,7 +3,7 @@ import Foundation
 /// Content kind of a Workshop item as advertised by Steam's tags.
 /// Tags are a pre-download hint only; `project.json` remains authoritative
 /// after the files land on disk.
-public enum WorkshopKind: String, Equatable, Sendable, Codable {
+public enum WorkshopKind: String, Equatable, Hashable, Sendable, Codable {
     case video
     case web
     case scene
@@ -50,12 +50,13 @@ public struct WorkshopMetadata: Equatable, Sendable {
     /// Best-effort kind from the type tags Steam attaches (exact names from
     /// Wallpaper Engine's own filter list). Nil when no type tag matches.
     public var kindFromTags: WorkshopKind? {
-        // Order matters only when multiple type tags appear; Application and
-        // Scene are never downloadable as video/web so they win first.
+        // Fail closed when Steam supplies conflicting type tags. Any known
+        // non-video type wins over Video, so a mislabeled web item cannot
+        // enter the 0.3.0 video-only Workshop browser.
         if tags.contains("Application") { return .application }
         if tags.contains("Scene") { return .scene }
-        if tags.contains("Video") { return .video }
         if tags.contains("Web") { return .web }
+        if tags.contains("Video") { return .video }
         return nil
     }
 
@@ -63,18 +64,21 @@ public struct WorkshopMetadata: Equatable, Sendable {
         consumerAppID == 431960
     }
 
-    /// True when the metadata alone already rules the item out of v1 import.
+    /// True when metadata rules the item out of the 0.3.0 video-only import.
     public var unsupportedReason: WorkshopUnsupportedReason? {
         guard isAvailable else { return .unavailable }
+        if let app = consumerAppID, app != 431960 {
+            return .wrongApp(app)
+        }
         if let kind = kindFromTags {
             switch kind {
             case .scene: return .scene
             case .application: return .application
-            case .video, .web, .unknown: break
+            case .web, .unknown: return .videoProjectsOnly
+            case .video: break
             }
-        }
-        if let app = consumerAppID, app != 431960 {
-            return .wrongApp(app)
+        } else {
+            return .videoProjectsOnly
         }
         return nil
     }
@@ -82,29 +86,41 @@ public struct WorkshopMetadata: Equatable, Sendable {
 
 public enum WorkshopUnsupportedReason: Error, Equatable, Sendable, LocalizedError {
     case unavailable
+    case videoProjectsOnly
     case scene
     case application
     case wrongApp(Int)
     case unknownType(String?)
     case missingEntryFile(String)
     case entryFileMissingOnDisk(String)
+    case presetRequiresDependency(String)
+    case invalidPresetDependency(String)
+    case presetDependencyNotWeb(String)
 
     public var userMessage: String {
         switch self {
         case .unavailable:
             return "该工坊条目不存在、已隐藏或已被作者移除。"
+        case .videoProjectsOnly:
+            return "创意工坊当前只支持 Wallpaper Engine 视频壁纸。"
         case .scene:
-            return "场景（Scene）壁纸依赖 Wallpaper Engine 的私有渲染器，当前版本仅支持视频和网页壁纸。"
+            return "场景（Scene）壁纸依赖 Wallpaper Engine 的私有渲染器，当前版本只支持视频壁纸。"
         case .application:
             return "应用（Application）壁纸是 Windows 程序，无法在 macOS 上运行。"
         case .wrongApp(let app):
             return "该条目属于其他 Steam 应用（appid \(app)），不是 Wallpaper Engine 壁纸。"
         case .unknownType(let type):
-            return "无法识别的壁纸类型（\(type ?? "缺失")），仅支持视频和网页壁纸。"
+            return "无法识别的壁纸类型（\(type ?? "缺失")），创意工坊当前只支持视频壁纸。"
         case .missingEntryFile(let file):
             return "工坊项目缺少入口文件（\(file)）。"
         case .entryFileMissingOnDisk(let file):
             return "下载完成但找不到入口文件（\(file)），请重试下载。"
+        case .presetRequiresDependency(let id):
+            return "这是预设，需要先下载并加载网页壁纸 \(id)。"
+        case .invalidPresetDependency(let id):
+            return "预设中的前置壁纸 ID 无效（\(id)），无法安全下载。"
+        case .presetDependencyNotWeb(let id):
+            return "预设依赖 \(id) 不是可用的网页壁纸，无法套用该配置。"
         }
     }
 

@@ -1,5 +1,83 @@
 import Foundation
 
+public struct WorkshopExistingProject: Equatable, Sendable {
+    public let itemID: String
+    public let title: String
+    public let directory: URL
+    public let entryFile: String
+    public let properties: [String: WorkshopJSONValue]
+
+    public init(
+        itemID: String,
+        title: String,
+        directory: URL,
+        entryFile: String,
+        properties: [String: WorkshopJSONValue] = [:]
+    ) {
+        self.itemID = itemID
+        self.title = title
+        self.directory = directory
+        self.entryFile = entryFile
+        self.properties = properties
+    }
+
+    public func validatedPlan(fileManager: FileManager = .default) -> WorkshopImportPlan? {
+        guard itemID.count >= 6, itemID.count <= 20,
+              itemID.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        var normalizedEntry = entryFile.replacingOccurrences(of: "\\", with: "/")
+        let manifestURL = directory.appendingPathComponent("project.json")
+        if let manifest = try? WorkshopProjectManifest.parse(at: manifestURL),
+           manifest.kind == .web {
+            guard case .webProject(_, let manifestEntry, _) = WorkshopImportPlanner.plan(
+                directory: directory,
+                manifest: manifest,
+                fileManager: fileManager
+            ) else { return nil }
+            normalizedEntry = manifestEntry.replacingOccurrences(of: "\\", with: "/")
+        }
+        guard !normalizedEntry.hasPrefix("/"),
+              !normalizedEntry.split(separator: "/").contains("..") else { return nil }
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath().path
+        let resolvedEntry = WorkshopImportPlanner.resolveEntry(normalizedEntry, in: directory)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        guard resolvedEntry.path.hasPrefix(root + "/"),
+              fileManager.fileExists(atPath: resolvedEntry.path),
+              fileManager.isReadableFile(atPath: resolvedEntry.path) else { return nil }
+        return .webProject(directory: directory, entryFile: normalizedEntry, title: title)
+    }
+}
+
+public struct WorkshopDownloadPrerequisite: Equatable, Sendable {
+    public let itemID: String
+    public let plan: WorkshopImportPlan
+
+    public init(itemID: String, plan: WorkshopImportPlan) {
+        self.itemID = itemID
+        self.plan = plan
+    }
+}
+
+public struct WorkshopDownloadResult: Equatable, Sendable {
+    /// Newly downloaded dependencies in prerequisite-first order.
+    public let prerequisites: [WorkshopDownloadPrerequisite]
+    public let requestedPlan: WorkshopImportPlan
+    public let stagingItemIDs: [String]
+
+    public init(
+        prerequisites: [WorkshopDownloadPrerequisite],
+        requestedPlan: WorkshopImportPlan,
+        stagingItemIDs: [String]
+    ) {
+        var seen = Set<String>()
+        self.prerequisites = prerequisites.filter { seen.insert($0.itemID).inserted }
+        self.requestedPlan = requestedPlan
+        self.stagingItemIDs = Array(Set(stagingItemIDs)).sorted()
+    }
+}
+
 /// End-to-end orchestration for one workshop import: resolve link → metadata
 /// → (optional) SteamCMD install → download → plan import.
 /// All steps are injectable so tests can drive the flow without Steam.
@@ -9,10 +87,12 @@ public actor WorkshopDownloadCoordinator {
         case fetchingMetadata
         case metadataReady(WorkshopMetadata)
         case unsupported(WorkshopUnsupportedReason)
-        case preparingSteamCMD
-        case installingSteamCMD(SteamCMDInstaller.State)
-        case downloading(status: String?, fraction: Double?)
-        case planning
+        case preparingSteamCMD(itemID: String)
+        case installingSteamCMD(itemID: String, state: SteamCMDInstaller.State)
+        case downloading(itemID: String, status: String?, fraction: Double?)
+        case resolvingPresetDependency(itemID: String)
+        case reusingExistingDependency(itemID: String)
+        case planning(itemID: String)
         case ready(WorkshopImportPlan)
         case failed(String)
     }
@@ -91,19 +171,79 @@ public actor WorkshopDownloadCoordinator {
         context: Context,
         onPhase: (@Sendable (Phase) -> Void)? = nil
     ) async throws -> WorkshopImportPlan {
+        try await downloadWithDependencies(
+            itemID: itemID,
+            context: context,
+            onPhase: onPhase
+        ).requestedPlan
+    }
+
+    public func downloadWithDependencies(
+        itemID: String,
+        context: Context,
+        existingProjects: [String: WorkshopExistingProject] = [:],
+        onPhase: (@Sendable (Phase) -> Void)? = nil
+    ) async throws -> WorkshopDownloadResult {
+        let resolved = try await resolveAndPlan(
+            itemID: itemID,
+            context: context,
+            existingProjects: existingProjects,
+            onPhase: onPhase,
+            allowExisting: false,
+            dependencyDepth: 0,
+            dependencyChain: []
+        )
+        return WorkshopDownloadResult(
+            prerequisites: resolved.prerequisites,
+            requestedPlan: resolved.plan,
+            stagingItemIDs: resolved.stagingItemIDs
+        )
+    }
+
+    private struct ResolvedDownload {
+        let plan: WorkshopImportPlan
+        let prerequisites: [WorkshopDownloadPrerequisite]
+        let stagingItemIDs: [String]
+        let isExisting: Bool
+    }
+
+    private func resolveAndPlan(
+        itemID: String,
+        context: Context,
+        existingProjects: [String: WorkshopExistingProject],
+        onPhase: (@Sendable (Phase) -> Void)?,
+        allowExisting: Bool,
+        dependencyDepth: Int,
+        dependencyChain: Set<String>
+    ) async throws -> ResolvedDownload {
         try Task.checkCancellation()
         // itemID becomes a directory name; digits only, never traversal.
         guard itemID.allSatisfy({ $0.isASCII && $0.isNumber }),
               itemID.count >= 6, itemID.count <= 20 else {
             throw SteamCMDFailure.itemUnavailable
         }
+        guard dependencyDepth <= 4, !dependencyChain.contains(itemID) else {
+            throw WorkshopUnsupportedReason.invalidPresetDependency(itemID)
+        }
+        if allowExisting, let existing = existingProjects[itemID],
+           let existingPlan = existing.validatedPlan(fileManager: fileManager) {
+            onPhase?(.reusingExistingDependency(itemID: itemID))
+            return ResolvedDownload(
+                plan: existingPlan,
+                prerequisites: [],
+                stagingItemIDs: [],
+                isExisting: true
+            )
+        }
+        var nextDependencyChain = dependencyChain
+        nextDependencyChain.insert(itemID)
         guard let credentials = context.credentials else {
             throw SteamCMDSession.SessionError.launchFailed("缺少 Steam 登录凭据")
         }
 
-        onPhase?(.preparingSteamCMD)
+        onPhase?(.preparingSteamCMD(itemID: itemID))
         let executable = try await ensureSteamCMD(context: context) { state in
-            onPhase?(.installingSteamCMD(state))
+            onPhase?(.installingSteamCMD(itemID: itemID, state: state))
         }
         try Task.checkCancellation()
 
@@ -147,7 +287,7 @@ public actor WorkshopDownloadCoordinator {
             withIntermediateDirectories: true
         )
 
-        onPhase?(.downloading(status: "启动 SteamCMD…", fraction: nil))
+        onPhase?(.downloading(itemID: itemID, status: "启动 SteamCMD…", fraction: nil))
         let session = SteamCMDSession(executable: executable)
         let result = try await session.run(
             command: command,
@@ -155,7 +295,7 @@ public actor WorkshopDownloadCoordinator {
             environment: environment,
             workingDirectory: stagingRoot
         ) { progress in
-            onPhase?(.downloading(status: progress.status, fraction: progress.fraction))
+            onPhase?(.downloading(itemID: itemID, status: progress.status, fraction: progress.fraction))
         }
 
         try Task.checkCancellation()
@@ -166,12 +306,102 @@ public actor WorkshopDownloadCoordinator {
             throw SteamCMDFailure.loggedInButDownloadFailed("未找到下载内容")
         }
 
-        onPhase?(.planning)
-        let plan = WorkshopImportPlanner.plan(directory: downloaded, fileManager: fileManager)
-        try Task.checkCancellation()
+        onPhase?(.planning(itemID: itemID))
+        let manifestURL = downloaded.appendingPathComponent("project.json")
+        let hasManifest = fileManager.fileExists(atPath: manifestURL.path)
+        let manifest = hasManifest ? try? WorkshopProjectManifest.parse(at: manifestURL) : nil
+        if hasManifest && manifest == nil {
+            return ResolvedDownload(
+                plan: .unsupported(.unknownType(nil)),
+                prerequisites: [],
+                stagingItemIDs: [],
+                isExisting: false
+            )
+        }
+        if manifest?.dependencyID != nil {
+            return ResolvedDownload(
+                plan: .unsupported(.videoProjectsOnly),
+                prerequisites: [],
+                stagingItemIDs: [],
+                isExisting: false
+            )
+        }
 
-        preserveStaging = plan.isSupported
-        return plan
+        let planned = WorkshopImportPlanner.plan(
+            directory: downloaded,
+            manifest: manifest,
+            fileManager: fileManager
+        )
+        try Task.checkCancellation()
+        let plan: WorkshopImportPlan
+        switch planned {
+        case .video:
+            plan = planned
+            preserveStaging = true
+        case .webProject(_, _, _), .webPreset(_, _, _, _, _, _):
+            plan = .unsupported(.videoProjectsOnly)
+        case .unsupported:
+            plan = planned
+        }
+        return ResolvedDownload(
+            plan: plan,
+            prerequisites: [],
+            stagingItemIDs: preserveStaging ? [itemID] : [],
+            isExisting: false
+        )
+    }
+
+    private static func relativeEntryPath(_ entryFile: String, in directory: URL) -> String? {
+        let entry = WorkshopImportPlanner.resolveEntry(entryFile, in: directory)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let root = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        guard entry.hasPrefix(root + "/") else { return nil }
+        return String(entry.dropFirst(root.count + 1))
+    }
+
+    /// Presets carry user-selected files in addition to their property values.
+    /// Merge those files into the dependency tree while keeping its project.json.
+    private static func overlayPresetAssets(
+        from presetDirectory: URL,
+        onto dependencyDirectory: URL,
+        fileManager: FileManager
+    ) throws {
+        let sourceRoot = presetDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPath = sourceRoot.path.hasSuffix("/") ? sourceRoot.path : sourceRoot.path + "/"
+        guard let enumerator = fileManager.enumerator(
+            at: presetDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            throw WorkshopUnsupportedReason.invalidPresetDependency(presetDirectory.lastPathComponent)
+        }
+        for case let source as URL in enumerator {
+            let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            let resolved = source.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(rootPath) else {
+                throw WorkshopUnsupportedReason.invalidPresetDependency(presetDirectory.lastPathComponent)
+            }
+            let relative = String(source.standardizedFileURL.path.dropFirst(presetDirectory.standardizedFileURL.path.count + 1))
+            guard relative != "project.json", relative != "preview.jpg",
+                  !relative.hasPrefix("../"), !relative.hasPrefix("/") else { continue }
+            let destination = dependencyDirectory.appendingPathComponent(relative)
+            if values.isDirectory == true {
+                try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+            } else {
+                try fileManager.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if fileManager.fileExists(atPath: destination.path) {
+                    try fileManager.removeItem(at: destination)
+                }
+                try fileManager.copyItem(at: source, to: destination)
+            }
+        }
     }
 
     /// Removes the per-item staging folder after a successful library import.

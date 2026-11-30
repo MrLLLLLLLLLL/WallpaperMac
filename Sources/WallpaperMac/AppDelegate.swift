@@ -6,8 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: MainWindowController?
     private var settingsWindowController: SettingsWindowController?
     private var statusBarController: StatusBarController?
+    private var terminationTask: Task<Void, Never>?
+    private var terminationPrepared = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        configureMainMenu()
         // Apply the saved app appearance before any window is created so the
         // titlebar is drawn in the theme's color scheme from the start.
         _ = ThemeStore.shared
@@ -20,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showMainWindow: { [weak self] in self?.showMainWindow() },
             showSettings: { [weak self] in self?.showSettingsWindow() },
             openLibrary: { [weak self] in self?.openLibrary() },
-            quitApplication: { NSApp.terminate(nil) }
+            quitApplication: { [weak self] in self?.requestApplicationTermination() }
         )
         showMainWindow()
 
@@ -53,6 +56,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UpdateService.shared.updateAutomaticPreferences()
         LockScreenWallpaperService.shared.updatePreference()
 
+        // Local loopback server for web wallpapers (file:// breaks WebGL and
+        // fetch). Failure
+        // degrades to file:// loading everywhere via url(forItem:) == nil.
+        do {
+            try LocalWallpaperServer.shared.start()
+        } catch {
+            NSLog("WallpaperMac local wallpaper server did not start: \(error.localizedDescription)")
+        }
+
         // Runtime-test hook: a distributed notification carries view-local
         // coordinates; re-post locally so WallpaperContentView can synthesize
         // NSEvents when the window server blocks injected clicks.
@@ -66,6 +78,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 object: nil,
                 userInfo: note.userInfo
             )
+        }
+    }
+
+    private func configureMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        appMenuItem.title = "WallpaperMac"
+
+        let appMenu = NSMenu()
+        let quitItem = NSMenuItem(
+            title: "退出 WallpaperMac",
+            action: #selector(quitApplicationAction(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        quitItem.keyEquivalentModifierMask = [.command]
+        appMenu.addItem(quitItem)
+
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func quitApplicationAction(_ sender: Any?) {
+        requestApplicationTermination()
+    }
+
+    func requestApplicationTermination() {
+        guard terminationTask == nil else { return }
+        mainWindowController?.dismissWorkshopBrowseForTermination()
+
+        terminationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(100))
+            for _ in 0..<40 {
+                if !NSApp.windows.contains(where: { $0.attachedSheet != nil }) { break }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            self.endAttachedSheets()
+            try? await Task.sleep(for: .milliseconds(50))
+            self.terminationPrepared = true
+            self.terminationTask = nil
+            NSApp.terminate(nil)
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard terminationPrepared else {
+            requestApplicationTermination()
+            return .terminateCancel
+        }
+        terminationPrepared = false
+        return .terminateNow
+    }
+
+    private func endAttachedSheets() {
+        func endSheets(attachedTo window: NSWindow) {
+            guard let sheet = window.attachedSheet else { return }
+            endSheets(attachedTo: sheet)
+            window.endSheet(sheet, returnCode: .cancel)
+        }
+
+        for window in NSApp.windows where window.sheetParent == nil {
+            endSheets(attachedTo: window)
         }
     }
 
@@ -135,7 +211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openLibrary() {
+    /// The configured library directory (settings override or default).
+    private static func libraryRootURL() -> URL {
         let defaults = UserDefaults.standard
         let defaultPath = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("WallpaperMac", isDirectory: true)
@@ -145,7 +222,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .appendingPathComponent("Library/Application Support/WallpaperMac/Library", isDirectory: true)
                 .path
         let path = defaults.string(forKey: SettingsKey.libraryPath) ?? defaultPath
-        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private func openLibrary() {
+        NSWorkspace.shared.open(Self.libraryRootURL())
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -153,6 +234,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Stop the loopback wallpaper server first: no new requests while the
+        // app is tearing down, and existing web views are going away anyway.
+        LocalWallpaperServer.shared.stop()
         // Restore the system images that were in place before lock-screen sync.
         // This is separate from disabling the preference: quitting restores,
         // while disabling only stops future writes.

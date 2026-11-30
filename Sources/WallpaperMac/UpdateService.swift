@@ -245,7 +245,7 @@ final class UpdateService: ObservableObject {
                 }
                 try await UpdateInstaller.launchDetachedInstall(of: prepared, installLock: installLock)
                 await MainActor.run {
-                    NSApp.terminate(nil)
+                    (NSApp.delegate as? AppDelegate)?.requestApplicationTermination()
                 }
             } catch {
                 // Hard failure: remove the attempt's staging directory so no

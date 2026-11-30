@@ -436,6 +436,10 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
             if shouldPlay && webView == nil && reloadWebContentOnResume {
                 configureWebPlayback()
             }
+            webView?.evaluateJavaScript(
+                WallpaperPropertyScript.pausedCommand(isPaused: !shouldPlay),
+                completionHandler: nil
+            )
             // Public WebKit API: unlike a one-time DOM pause(), this also
             // blocks later play() calls and newly inserted media.
             webView?.setAllMediaPlaybackSuspended(!shouldPlay, completionHandler: nil)
@@ -470,8 +474,9 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         isMuted = muted
         player?.isMuted = muted
         if item.type == .web {
+            let function = WebWallpaperAudioScript.nativeMuteFunctionName
             let value = muted ? "true" : "false"
-            webView?.evaluateJavaScript("document.querySelectorAll('video,audio').forEach(function(media){ media.muted = \(value); media.volume = \(muted ? 0 : 1); });", completionHandler: nil)
+            webView?.evaluateJavaScript("window.\(function) && window.\(function)(\(value));", completionHandler: nil)
         }
     }
 
@@ -562,23 +567,75 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private func configureWebPlayback() {
         webContentReady = false
         guard webView == nil else { return }
+        let entryURL = item.entryURL ?? item.sourceURL
+        let sourceIsDirectory: Bool = {
+            guard item.sourceURL.isFileURL else { return false }
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: item.sourceURL.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+        }()
+        let servedEntryURL = entryURL.isFileURL
+            ? LocalWallpaperServer.shared.url(forItem: item)
+            : nil
         let configuration = WKWebViewConfiguration()
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                source: WebWallpaperAudioScript.source(
+                    initiallyMuted: isMuted,
+                    messageToken: UUID().uuidString
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+        )
+        let projectRoot: URL? = {
+            guard item.sourceURL.isFileURL else { return nil }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: item.sourceURL.path, isDirectory: &isDirectory) else {
+                return nil
+            }
+            return (sourceIsDirectory ? item.sourceURL : item.sourceURL.deletingLastPathComponent())
+                .standardizedFileURL.resolvingSymlinksInPath()
+        }()
+        let manifestURL = projectRoot?.appendingPathComponent("project.json")
+        let manifest = manifestURL.flatMap { try? WorkshopProjectManifest.parse(at: $0) }
+        let definitions = manifest?.propertyDefinitions ?? []
+        let properties = WorkshopPropertyValues.merging(
+            manifestValues: manifest?.propertyValues ?? [:],
+            storedDefaults: item.workshopPropertyDefaults ?? [:],
+            userValues: item.workshopProperties ?? [:],
+            definitions: definitions
+        )
+        if !properties.isEmpty || !definitions.isEmpty {
+            let servedBaseURL: URL? = servedEntryURL.flatMap { entry in
+                guard var components = URLComponents(url: entry, resolvingAgainstBaseURL: false) else { return nil }
+                components.path = "/w/\(item.id.uuidString)/"
+                components.query = nil
+                components.fragment = nil
+                return components.url
+            }
+            configuration.userContentController.addUserScript(
+                WKUserScript(
+                    source: WallpaperPropertyScript.source(
+                        values: properties,
+                        definitions: definitions,
+                        projectRoot: projectRoot,
+                        servedBaseURL: servedBaseURL,
+                        initiallyPaused: !isPlaying || isSystemSuspended
+                    ),
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true
+                )
+            )
+        }
         let webView = WKWebView(frame: bounds, configuration: configuration)
         webView.autoresizingMask = [.width, .height]
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
-        let entryURL = item.entryURL ?? item.sourceURL
-        if entryURL.isFileURL {
-            // A single file is authorized only for itself. A directory
-            // project is authorized for the directory explicitly imported.
-            let readRoot = item.sourceURL
-            webView.loadFileURL(entryURL, allowingReadAccessTo: readRoot)
-        } else if WebWallpaperURL.isValid(entryURL) {
-            webView.load(URLRequest(url: entryURL))
-        } else {
+        guard entryURL.isFileURL || WebWallpaperURL.isValid(entryURL) else {
             return
         }
         addSubview(webView)
@@ -592,6 +649,24 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         errorLabel.isHidden = true
         addSubview(errorLabel)
         self.webErrorLabel = errorLabel
+
+        if entryURL.isFileURL {
+            // Directory projects need a real origin for project.json XHR,
+            // relative resources and WebGL. Do not silently load them as
+            // file:// when their loopback mount could not be registered.
+            if let servedEntryURL {
+                webView.load(URLRequest(url: servedEntryURL))
+            } else if sourceIsDirectory {
+                NSLog("WallpaperMac could not mount web project for HTTP loading: %@", entryURL.path)
+                setWebError("本地网页服务未就绪，无法加载此项目。请重启应用后重新加载。")
+                return
+            } else {
+                // A single HTML file is authorized only for itself.
+                webView.loadFileURL(entryURL, allowingReadAccessTo: item.sourceURL)
+            }
+        } else {
+            webView.load(URLRequest(url: entryURL))
+        }
         applyPlaybackState()
         startWebLoadWatchdog()
     }

@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。开始改动前请阅读 [README](README.md)、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
+感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。当前发布版本为 **0.3.0**。开始改动前请阅读 [README](README.md)、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
 
 本项目采用 [GPL-3.0-or-later](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
 
@@ -9,7 +9,7 @@
 - 先阅读现有 Issue，避免重复工作；新功能先描述具体的本地壁纸工作流、边界和失败行为。
 - 涉及 UI、队列、导入格式、持久化、系统设置或锁屏同步的改动，先写简短设计说明。
 - 不要提交私人壁纸、用户资源索引、日志、Cookie、证书、密钥、签名身份或完整用户目录。
-- 不引入账号体系、云同步或在线素材市场。HTTP/HTTPS 网页壁纸自 0.2.8 起已支持，新增远程来源仍需先说明隐私与失败策略。
+- 不引入账号体系或云同步。Wallpaper Engine Steam 工坊接入自 0.3.0 起提供视频项目浏览与导入；工坊界面仅显示视频项目。网页项目、Scene、Application、预设和未知类型不属于当前工坊导入范围。本地网页壁纸仍支持 Wallpaper Engine 属性配置与运行时兼容。
 - 不为了简单需求引入第三方依赖。扩展 JSON 数据模型时，必须为旧记录提供可预测的默认值、迁移路径和回归测试。
 - 发布、打标签、上传 Release 只在维护者明确要求时进行；普通功能提交不自动发版。
 
@@ -60,14 +60,22 @@ open dist/WallpaperMac.app
 
 ## 4. 测试要求
 
-提交前至少运行：
+按改动范围运行验证，日常迭代优先使用筛选后的核心测试；准备发布时再运行完整闸门：
 
 ```bash
-./scripts/validate-web-wallpaper-template.sh
-swift build
-swift run WallpaperMacCoreTests
+# 定向核心测试
+./scripts/test.sh core "browse query"
+
+# 模板校验、Debug 构建和定向核心测试
+./scripts/test.sh quick "web wallpaper"
+
+# 完整发布验证（已包含上面的构建与核心测试）
+./scripts/test.sh release
+
 git diff --check
 ```
+
+`WallpaperMacCoreTests` 支持 `--filter <名称片段>` 和 `--list`。筛选不跳过发布闸门中的覆盖；它让开发时能快速反馈相关领域测试，最终仍需按改动风险运行完整回归。
 
 核心测试只依赖 `WallpaperMacCore`，适合覆盖：
 
@@ -80,7 +88,7 @@ git diff --check
 真实 AppKit、Carbon、AVPlayer、WKWebView、菜单栏、DMG、签名和更新安装依赖本地 macOS 图形会话。准备发布时运行：
 
 ```bash
-./scripts/test-release.sh   # 已包含内存回归与版本一致性校验
+./scripts/test.sh release   # 已包含内存回归与版本一致性校验
 ./scripts/build-release.sh
 ```
 

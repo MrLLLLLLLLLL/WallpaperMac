@@ -152,9 +152,25 @@ public actor WallpaperStoreWorker {
         assigning itemIDs: Set<UUID>
     ) throws -> WallpaperLibrarySnapshot {
         var groups = try store.groups()
+        if !itemIDs.isEmpty {
+            let availableIDs = Set(try store.items().map(\.id))
+            guard itemIDs.isSubset(of: availableIDs) else {
+                throw WallpaperStoreError.itemNotFound(itemIDs.subtracting(availableIDs).first ?? UUID())
+            }
+        }
+        let originalGroups = groups
         groups.append(group)
         try store.save(groups: groups)
-        _ = try store.assign(itemsWithIDs: itemIDs, to: group.id)
+        do {
+            _ = try store.assign(itemsWithIDs: itemIDs, to: group.id)
+        } catch {
+            do {
+                try store.save(groups: originalGroups)
+            } catch {
+                NSLog("WallpaperMac: failed to roll back group creation: \(error.localizedDescription)")
+            }
+            throw error
+        }
         return try snapshot()
     }
 
@@ -200,8 +216,26 @@ public actor WallpaperStoreWorker {
         try store.updateLockScreenOverride(id: id, imageURL: imageURL)
     }
 
+    public func updateWorkshopProperties(
+        id: UUID,
+        workshopItemID: String? = nil,
+        properties: [String: WorkshopJSONValue],
+        defaults: [String: WorkshopJSONValue]
+    ) throws -> WallpaperItem {
+        try store.updateWorkshopProperties(
+            id: id,
+            workshopItemID: workshopItemID,
+            properties: properties,
+            defaults: defaults
+        )
+    }
+
     public func updateHidden(id: UUID, isHidden: Bool) throws -> WallpaperItem {
         try store.updateHidden(id: id, isHidden: isHidden)
+    }
+
+    public func updateHidden(ids: Set<UUID>, isHidden: Bool) throws -> [WallpaperItem] {
+        try store.updateHidden(ids: ids, isHidden: isHidden)
     }
 
     public func hiddenWallpaperLock() throws -> HiddenWallpaperLock? {
@@ -236,8 +270,7 @@ public actor WallpaperStoreWorker {
 
     private func preferredEntryURL(for url: URL) -> URL? {
         guard WallpaperType.detect(from: url) == .web else { return nil }
-        let candidates = store.webEntryCandidates(at: url)
-        return candidates.first(where: { $0.lastPathComponent.lowercased() == "index.html" }) ?? candidates.first
+        return store.webEntryCandidates(at: url).first
     }
 
     private func importScope(for url: URL) -> (count: Int, bytes: Int64) {

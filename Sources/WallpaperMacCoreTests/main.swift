@@ -2,6 +2,8 @@ import AppKit
 import AVFoundation
 import CryptoKit
 import Foundation
+import ImageIO
+import JavaScriptCore
 import QuartzCore
 import WallpaperMacCore
 
@@ -431,6 +433,23 @@ func testHTMLProjectImportPersistsSelectedEntry() throws {
     try expect(FileManager.default.fileExists(atPath: item.sourceURL.appendingPathComponent(alternate.lastPathComponent).path), "managed HTML project should copy directory")
 }
 
+func testHTMLProjectManifestEntryWinsOverErrorPage() throws {
+    let fixture = try Fixture()
+    let project = fixture.root.appendingPathComponent("manifest-entry-site", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    try Data("<html>error</html>".utf8).write(to: project.appendingPathComponent("error.html"))
+    try Data("<html>wallpaper</html>".utf8).write(to: project.appendingPathComponent("wallpaper.html"))
+    try Data(#"{"type":"web","file":"wallpaper.html"}"#.utf8)
+        .write(to: project.appendingPathComponent("project.json"))
+
+    let candidates = fixture.store.webEntryCandidates(at: project)
+    try expect(candidates.first?.lastPathComponent, equals: "wallpaper.html", "manifest entry should be the import default")
+    try expect(candidates.dropFirst().first?.lastPathComponent, equals: "error.html", "other HTML choices remain available")
+
+    let item = try fixture.store.importItem(at: project, storageMode: .managedCopy)
+    try expect(item.relativeEntryPath, equals: Optional("wallpaper.html"), "managed import follows the declared project entry")
+}
+
 func testUnsupportedAndMissingSourcesFailClearly() throws {
     let fixture = try Fixture()
     let unsupported = fixture.root.appendingPathComponent("notes.pdf")
@@ -555,7 +574,16 @@ func testRelocationRejectsMissingOriginalEntry() throws {
     try FileManager.default.createDirectory(at: oldPages, withIntermediateDirectories: true)
     let oldEntry = oldPages.appendingPathComponent("home.html")
     try Data("home".utf8).write(to: oldEntry)
-    let item = try fixture.store.importItem(at: oldProject, storageMode: .externalReference, entryURL: oldEntry)
+    var item = try fixture.store.importItem(at: oldProject, storageMode: .externalReference, entryURL: oldEntry)
+    let thumbnail = fixture.library.appendingPathComponent("Thumbnails/\(item.id.uuidString).jpg")
+    let override = fixture.library.appendingPathComponent("LockScreen/\(item.id.uuidString).png")
+    try FileManager.default.createDirectory(at: thumbnail.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: override.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("thumbnail".utf8).write(to: thumbnail)
+    try Data("lock screen".utf8).write(to: override)
+    item.thumbnailURL = thumbnail
+    item.lockScreenOverrideURL = override
+    item = try fixture.store.update(item: item)
     try FileManager.default.removeItem(at: oldProject)
 
     let replacement = fixture.root.appendingPathComponent("replacement", isDirectory: true)
@@ -570,6 +598,8 @@ func testRelocationRejectsMissingOriginalEntry() throws {
     }
     try expect(didReject, "relocation must not silently switch to index.html")
     try expect(try fixture.store.items().first?.entryURL, equals: item.entryURL, "failed relocation must not persist a different entry")
+    try expect(FileManager.default.fileExists(atPath: thumbnail.path), "failed relocation must preserve the thumbnail")
+    try expect(FileManager.default.fileExists(atPath: override.path), "failed relocation must preserve the lock-screen override")
 }
 
 func testRemovesManagedWallpaperAndAsset() throws {
@@ -923,6 +953,86 @@ func testWebMouseEventScriptActivatesClickOnce() throws {
     )
 }
 
+func testWebWallpaperAudioScriptEnforcesMuteForMediaAndWebAudio() throws {
+    guard let context = JSContext() else {
+        throw TestFailure(message: "JavaScriptCore context should be available")
+    }
+    var scriptException: String?
+    context.exceptionHandler = { _, exception in
+        scriptException = exception?.toString()
+    }
+
+    let harness = """
+    globalThis.window = globalThis;
+    window.parent = window;
+    window.addEventListener = function() {};
+    window.postMessage = function() {};
+    class HTMLMediaElement {
+      constructor() { this._muted = false; this.volume = 0.37; this.playCount = 0; }
+      play() { this.playCount += 1; return this.playCount; }
+    }
+    Object.defineProperty(HTMLMediaElement.prototype, "muted", {
+      configurable: true,
+      get() { return this._muted; },
+      set(value) { this._muted = Boolean(value); }
+    });
+    window.HTMLMediaElement = HTMLMediaElement;
+    const document = {
+      media: [],
+      querySelectorAll(selector) {
+        if (selector === "audio,video") return this.media;
+        return [];
+      },
+      addEventListener() {}
+    };
+    window.document = document;
+    window.MutationObserver = class { constructor(callback) { this.callback = callback; } observe() {} };
+    window.Element = class {};
+    window.Element.prototype.attachShadow = function() { return { querySelectorAll() { return []; } }; };
+    class AudioNode {
+      constructor(context) { this.context = context; this.connections = []; }
+      connect(destination) { this.connections.push(destination); return destination; }
+    }
+    window.AudioNode = AudioNode;
+    class AudioContext {
+      constructor() { this.destination = new AudioNode(this); this.gains = []; }
+      createGain() {
+        const node = new AudioNode(this);
+        node.gain = { value: 1 };
+        this.gains.push(node);
+        return node;
+      }
+    }
+    window.AudioContext = AudioContext;
+    const existingMedia = new HTMLMediaElement();
+    document.media.push(existingMedia);
+    """
+    context.evaluateScript(harness)
+    try expect(scriptException == nil, "the Web Audio test harness should evaluate")
+
+    context.evaluateScript(WebWallpaperAudioScript.source(initiallyMuted: true, messageToken: "test-token"))
+    try expect(scriptException == nil, "the mute bridge should install without a JavaScript exception")
+    try expect(context.evaluateScript("existingMedia.muted")?.toBool(), equals: true, "existing media should start muted")
+    try expect(context.evaluateScript("existingMedia.volume = 0.37; existingMedia.muted = false; existingMedia.muted")?.toBool(), equals: true, "page code must not unmute media while the app is muted")
+
+    try expect(context.evaluateScript("const audioContext = new AudioContext(); const audioSource = new AudioNode(audioContext); const returnedDestination = audioSource.connect(audioContext.destination); returnedDestination === audioContext.destination")?.toBool(), equals: true, "AudioNode.connect should preserve its destination return value")
+    try expect(context.evaluateScript("audioSource.connections[0] === audioContext.gains[0] && audioContext.gains[0].connections[0] === audioContext.destination")?.toBool(), equals: true, "Web Audio output should pass through the app gain node")
+    try expect(context.evaluateScript("audioContext.gains[0].gain.value")?.toNumber(), equals: 0, "Web Audio output should be silent initially")
+
+    context.evaluateScript("window.__wallpaperMacSetAudioMuted(false)")
+    try expect(context.evaluateScript("existingMedia.muted")?.toBool(), equals: false, "unmuting should restore the page's media preference")
+    try expect(context.evaluateScript("existingMedia.volume")?.toNumber(), equals: 0.37, "app mute changes must preserve the page's volume setting")
+    try expect(context.evaluateScript("audioContext.gains[0].gain.value")?.toNumber(), equals: 1, "unmuting should restore Web Audio output")
+
+    context.evaluateScript("window.__wallpaperMacSetAudioMuted(true)")
+    try expect(context.evaluateScript("audioContext.gains[0].gain.value")?.toNumber(), equals: 0, "muting should silence an already-running Web Audio context")
+    try expect(context.evaluateScript("const lateMedia = new HTMLMediaElement(); lateMedia.play(); lateMedia.muted")?.toBool(), equals: true, "media created later should be muted before play")
+    context.evaluateScript("window.__wallpaperMacSetAudioMuted(false)")
+    try expect(context.evaluateScript("lateMedia.muted")?.toBool(), equals: false, "later media should also restore its requested mute state")
+
+    try expect(scriptException == nil, "mute, unmute, media playback, and Web Audio routing should complete without JavaScript exceptions")
+}
+
 func testPlaybackPolicySupportsWebWallpaperClickEffect() throws {
     let enabledJSON = """
     {"isPlaying":true,"isMuted":true,"loops":true,"pauseOnBattery":false,
@@ -1154,8 +1264,15 @@ func testWorkshopMetadataTypeTagsAndAvailability() throws {
         equals: .scene,
         "Application/Scene win over Video when both present"
     )
+    try expect(
+        make(tags: ["Video", "Web"]).kindFromTags,
+        equals: .web,
+        "conflicting Web tag prevents a Video classification"
+    )
     try expect(make(tags: ["Video"]).unsupportedReason, equals: nil, "video is supported")
     try expect(make(tags: ["Video"]).unsupportedReason == nil, equals: true, "video has no reason")
+    try expect(make(tags: ["Web"]).unsupportedReason, equals: .videoProjectsOnly, "Web is outside the current Workshop scope")
+    try expect(make(tags: ["Anime"]).unsupportedReason, equals: .videoProjectsOnly, "unknown type fails closed")
     try expect(make(tags: [], result: 0).unsupportedReason, equals: .unavailable, "result != 1")
     try expect(make(tags: ["Video"], app: 730).unsupportedReason, equals: .wrongApp(730), "wrong appid")
 }
@@ -1235,6 +1352,417 @@ func testWorkshopManifestToleratesAuthoringQuirks() throws {
     }
 }
 
+func testWorkshopPresetManifestResolvesDependencyAndProperties() throws {
+    let json = #"{"title":"Sample preset","dependency":"884307090","preset":{"showSakura":true,"musicVolume":0,"customdirectory":"directories/customdirectory","unused":null},"general":{"properties":{"showSakura":{"type":"bool","value":false},"musicVolume":{"type":"slider","value":50},"customdirectory":{"type":"directory"}}}}"#
+    let manifest = try WorkshopProjectManifest.parse(data: Data(json.utf8))
+    try expect(manifest.kind, equals: .unknown, "preset may omit the type field")
+    try expect(manifest.dependencyID, equals: "884307090", "top-level dependency id")
+    try expect(manifest.propertyTypes["customdirectory"], equals: "directory", "base property type")
+    try expect(manifest.propertyValues["showSakura"], equals: .bool(true), "preset overrides base default")
+    try expect(manifest.propertyValues["musicVolume"], equals: .number(0), "zero is a meaningful preset value")
+    try expect(manifest.propertyValues["customdirectory"], equals: .string("directories/customdirectory"), "preset directory path")
+    try expect(manifest.propertyValues["unused"], equals: nil, "null preset values do not override defaults")
+
+    let plan = WorkshopImportPlanner.plan(
+        directory: FileManager.default.temporaryDirectory,
+        manifest: manifest
+    )
+    try expect(
+        plan,
+        equals: .unsupported(.presetRequiresDependency("884307090")),
+        "planner requires the coordinator to resolve the dependency first"
+    )
+
+    for dependency in ["1e100", "-1e100", "12.5"] {
+        let malformed = try WorkshopProjectManifest.parse(data: Data("{\"dependency\":\(dependency)}".utf8))
+        try expect(malformed.dependencyID, equals: nil, "out-of-range or fractional dependency \(dependency) is ignored safely")
+    }
+}
+
+func testWorkshopPropertyDefinitionsParseForNativeControls() throws {
+    let json = #"{"type":"web","general":{"properties":{"info":{"type":"text","text":"<br/>Theme &amp; color","value":null},"enabled":{"type":"bool","text":"Enabled","value":true},"size":{"type":"slider","text":"Size","value":3.5,"min":0,"max":10,"step":0.5,"fraction":true,"precision":1,"order":34.1},"mode":{"type":"combo","text":"Mode","value":"calm","options":[{"label":"Calm","value":"calm","condition":"enabled.value == true"}]},"quality":{"type":"combo","text":"Quality","value":"high","options":{"low":"Low","high":"High"}},"background":{"type":"file","text":"Background","fileType":"image","value":""},"assets":{"type":"directory","mode":"fetchall","fileType":"image","text":"Assets","value":"data"},"city":{"type":"textinput","text":"City","condition":"weather_show.value == true","value":"Tokyo"}}}}"#
+    let manifest = try WorkshopProjectManifest.parse(data: Data(json.utf8))
+    let byKey = Dictionary(uniqueKeysWithValues: manifest.propertyDefinitions.map { ($0.key, $0) })
+    try expect(manifest.propertyDefinitions.first?.key, equals: "size", "properties sort by author order")
+    try expect(byKey["enabled"]?.normalizedType, equals: "bool", "boolean definition retained")
+    try expect(byKey["size"]?.minimum, equals: 0, "slider minimum retained")
+    try expect(byKey["size"]?.maximum, equals: 10, "slider maximum retained")
+    try expect(byKey["size"]?.step, equals: 0.5, "slider step retained")
+    try expect(byKey["size"]?.precision, equals: 1, "slider precision retained")
+    try expect(byKey["size"]?.order, equals: 34.1, "fractional order values are retained")
+    try expect(byKey["mode"]?.options.map(\.value), equals: [.string("calm")], "array options retained")
+    try expect(byKey["mode"]?.options.first?.condition, equals: "enabled.value == true", "combo option condition retained")
+    try expect(byKey["quality"]?.options.map(\.value), equals: [.string("high"), .string("low")], "object options normalize")
+    try expect(byKey["background"]?.fileType, equals: "image", "file chooser type retained")
+    try expect(byKey["assets"]?.isEditable, equals: true, "directory configuration is editable")
+    try expect(byKey["assets"]?.directoryMode, equals: "fetchall", "directory mode retained")
+    try expect(byKey["assets"]?.fileType, equals: "image", "directory file type retained")
+    try expect(byKey["city"]?.isEditable, equals: true, "textinput configuration is editable")
+    try expect(byKey["city"]?.condition, equals: "weather_show.value == true", "display condition retained")
+    try expect(byKey["info"]?.displayName, equals: "Theme & color", "HTML labels become readable text")
+    try expect(
+        WorkshopPropertyText.plainText("ui_browse_properties_scheme_color", language: .simplifiedChinese),
+        equals: "主题色",
+        "Wallpaper Engine's shared color label follows Chinese UI language"
+    )
+    try expect(
+        WorkshopPropertyText.plainText("ui_browse_properties_scheme_color", language: .english),
+        equals: "Scheme color",
+        "Wallpaper Engine's shared color label follows English UI language"
+    )
+
+}
+
+func testWorkshopPropertyParserToleratesMalformedOptionalFields() throws {
+    let json = #"{"type":"web","general":{"properties":{"good":{"type":"bool","value":true,"order":34.1},"badMetadata":{"type":"slider","text":42,"min":"0","max":{},"order":"later","value":3},"badProperty":{"type":false,"value":null}}}}"#
+    let manifest = try WorkshopProjectManifest.parse(data: Data(json.utf8))
+    let byKey = Dictionary(uniqueKeysWithValues: manifest.propertyDefinitions.map { ($0.key, $0) })
+    try expect(manifest.propertyDefinitions.count, equals: 2, "a malformed property does not discard valid definitions")
+    try expect(byKey["good"]?.order, equals: 34.1, "fractional author order parses as numeric")
+    try expect(byKey["badMetadata"]?.minimum, equals: nil, "invalid optional numeric metadata is ignored")
+    try expect(manifest.propertyTypes["badProperty"], equals: nil, "invalid property types are skipped")
+}
+
+func testWorkshopPropertyConditionsEvaluateSafely() throws {
+    let values: [String: WorkshopJSONValue] = [
+        "showTime": .bool(true),
+        "volume": .number(0),
+        "mode": .number(2),
+        "city": .string(""),
+        "musicModel": .number(0),
+        "musicFile": .string("")
+    ]
+    try expect(
+        WorkshopPropertyCondition.matches(
+            "showTime.value == true && (volume.value == 0 || mode.value == 3)",
+            values: values
+        ),
+        "conditions support parentheses and logical operators"
+    )
+    try expect(
+        WorkshopPropertyCondition.matches(
+            "(mode.value != 1 && showTime.value) || city.value != ''",
+            values: values
+        ),
+        "conditions support numeric, boolean, and string comparisons"
+    )
+    try expect(
+        WorkshopPropertyCondition.matches("showTime.value == false", values: values),
+        equals: false,
+        "false display condition hides a property"
+    )
+    try expect(
+        WorkshopPropertyCondition.matches("unsupported expression", values: values),
+        equals: true,
+        "invalid conditions fail open so properties remain reachable"
+    )
+    try expect(
+        WorkshopPropertyCondition.matches("musicModel.value != 0 || musicFile.value != ''", values: values),
+        equals: false,
+        "empty file values follow the condition semantics used by real Workshop projects"
+    )
+    try expect(
+        WorkshopPropertyCondition.matches(
+            "(visual_audio_model.value == 2 && (PWLineColorMode.value == 1 || PWLineColorMode.value == 3))||(PWLineColorMode.value == 2 && PWLineBlurColorGradient.value == false)",
+            values: [
+                "visual_audio_model": .number(2),
+                "PWLineColorMode": .number(2),
+                "PWLineBlurColorGradient": .bool(false)
+            ]
+        ),
+        "conditions from Workshop item 884307090 evaluate against current property values"
+    )
+
+    let tooManyUnaryOperators = String(repeating: "!", count: 65) + "true"
+    try expect(
+        WorkshopPropertyCondition.matches(tooManyUnaryOperators, values: values),
+        equals: true,
+        "excessive unary depth fails open instead of recursing without a bound"
+    )
+    let tooManyParentheses = String(repeating: "(", count: 65) + "false" + String(repeating: ")", count: 65)
+    try expect(
+        WorkshopPropertyCondition.matches(tooManyParentheses, values: values),
+        equals: true,
+        "excessive parenthesis depth fails open"
+    )
+    let tooManyTokens = Array(repeating: "false", count: 513).joined(separator: " || ")
+    try expect(
+        WorkshopPropertyCondition.matches(tooManyTokens, values: values),
+        equals: true,
+        "excessive token count fails open"
+    )
+    let tooLong = String(repeating: " ", count: 16 * 1024) + "false"
+    try expect(
+        WorkshopPropertyCondition.matches(tooLong, values: values),
+        equals: true,
+        "excessive expression length fails open before tokenization"
+    )
+}
+
+func testWorkshopPropertyFileTypesCoverEngineAndWebKitMedia() throws {
+    try expect(
+        WorkshopPropertyFileTypes.supports(extension: "pnga", fileType: "image"),
+        "Wallpaper Engine alpha PNG extension is selectable"
+    )
+    try expect(
+        WorkshopPropertyFileTypes.supports(extension: "ogg", fileType: "video"),
+        "OGG remains selectable even though macOS classifies it as audio"
+    )
+    try expect(
+        WorkshopPropertyFileTypes.supports(extension: "mp3", fileType: "video"),
+        "custom music properties can select audio files"
+    )
+    try expect(
+        WorkshopPropertyFileTypes.supports(extension: "ogv", fileType: "video"),
+        "Wallpaper Engine video extension is selectable"
+    )
+    try expect(
+        WorkshopPropertyFileTypes.supports(extension: "svg", fileType: nil),
+        "unspecified file type accepts supported project media"
+    )
+    try expect(
+        WorkshopPropertyFileTypes.supports(extension: "mp4", fileType: "video"),
+        "common WebKit video formats remain selectable"
+    )
+}
+
+func testWorkshopPropertyValuesMergeAndFillDefaults() throws {
+    let definitions = [
+        WorkshopPropertyDefinition(key: "enabled", type: "bool", defaultValue: .bool(true)),
+        WorkshopPropertyDefinition(key: "mode", type: "combo", options: [
+            WorkshopPropertyOption(label: "First", value: .number(1)),
+            WorkshopPropertyOption(label: "Second", value: .number(2))
+        ]),
+        WorkshopPropertyDefinition(key: "musicFile", type: "file"),
+        WorkshopPropertyDefinition(key: "city", type: "textinput"),
+        WorkshopPropertyDefinition(key: "size", type: "slider", minimum: 10, maximum: 20)
+    ]
+    let values = WorkshopPropertyValues.merging(
+        manifestValues: ["enabled": .bool(true), "musicFile": .null, "city": .null],
+        storedDefaults: ["mode": .number(1)],
+        userValues: ["enabled": .bool(false), "mode": .number(2)],
+        definitions: definitions
+    )
+    try expect(values["enabled"], equals: .bool(false), "user setting takes precedence over defaults")
+    try expect(values["mode"], equals: .number(2), "numeric combo selection is retained")
+    try expect(values["musicFile"], equals: .string(""), "unset file fields use an empty runtime value")
+    try expect(values["city"], equals: .string(""), "unset text input uses an empty runtime value")
+    try expect(values["size"], equals: .number(10), "missing slider value starts at its minimum")
+}
+
+func testWorkshopExistingDependencyPlanRequiresContainedReadableEntry() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-existing-workshop-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try Data("<html>ok</html>".utf8).write(to: root.appendingPathComponent("index.html"))
+    let existing = WorkshopExistingProject(
+        itemID: "884307090",
+        title: "Base wallpaper",
+        directory: root,
+        entryFile: ".\\index.html",
+        properties: ["motion": .bool(true)]
+    )
+    guard case .webProject(_, let entry, let title)? = existing.validatedPlan() else {
+        throw TestFailure(message: "a readable project-local dependency entry should be reusable")
+    }
+    try expect(entry, equals: "./index.html", "Windows paths normalize before reuse")
+    try expect(title, equals: "Base wallpaper", "reuse retains the library title")
+
+    let outside = root.deletingLastPathComponent().appendingPathComponent("outside-\(UUID().uuidString).html")
+    try Data("<html>outside</html>".utf8).write(to: outside)
+    defer { try? FileManager.default.removeItem(at: outside) }
+    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("escape.html"), withDestinationURL: outside)
+    let escaped = WorkshopExistingProject(
+        itemID: "884307090",
+        title: "Base wallpaper",
+        directory: root,
+        entryFile: "escape.html"
+    )
+    try expect(escaped.validatedPlan(), equals: nil, "symlink entries cannot widen a reused dependency")
+}
+
+func testWorkshopExistingDependencyPrefersManifestEntry() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-existing-workshop-manifest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try Data(#"{"type":"web","file":"index.html"}"#.utf8)
+        .write(to: root.appendingPathComponent("project.json"))
+    try Data("<html>wallpaper</html>".utf8).write(to: root.appendingPathComponent("index.html"))
+    try Data("<html>error page</html>".utf8).write(to: root.appendingPathComponent("error.html"))
+
+    let existing = WorkshopExistingProject(
+        itemID: "884307090",
+        title: "Base wallpaper",
+        directory: root,
+        entryFile: "error.html"
+    )
+    guard case .webProject(_, let entry, _)? = existing.validatedPlan() else {
+        throw TestFailure(message: "a manifest-backed web dependency should be reusable")
+    }
+    try expect(
+        entry,
+        equals: "index.html",
+        "a stale stored entry must not override the project's declared wallpaper page"
+    )
+}
+
+func testWorkshopPropertyScriptAppliesAfterListenerRegistration() throws {
+    try expect(
+        WallpaperPropertyScript.pausedCommand(isPaused: true),
+        equals: "window.__wallpaperMacSetPaused && window.__wallpaperMacSetPaused(true);",
+        "native pause command must interpolate the callback and boolean"
+    )
+    try expect(
+        WallpaperPropertyScript.pausedCommand(isPaused: false),
+        equals: "window.__wallpaperMacSetPaused && window.__wallpaperMacSetPaused(false);",
+        "native resume command must carry false to the page"
+    )
+
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-property-script-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let propertyDirectory = root.appendingPathComponent("wallpapermac-properties", isDirectory: true)
+    let slides = propertyDirectory.appendingPathComponent("slides", isDirectory: true)
+    try FileManager.default.createDirectory(at: slides, withIntermediateDirectories: true)
+    try Data([0x89, 0x50, 0x4e, 0x47]).write(to: propertyDirectory.appendingPathComponent("banner.png"))
+    try Data([0x89, 0x50, 0x4e, 0x47]).write(to: slides.appendingPathComponent("one.png"))
+    try Data("skip".utf8).write(to: slides.appendingPathComponent("notes.txt"))
+
+    let definitions = [
+        WorkshopPropertyDefinition(
+            key: "mode",
+            type: "combo",
+            options: [WorkshopPropertyOption(label: "Night", value: .string("night"))]
+        ),
+        WorkshopPropertyDefinition(key: "customfile", type: "file", fileType: "image"),
+        WorkshopPropertyDefinition(
+            key: "fetchall",
+            type: "directory",
+            fileType: "image",
+            directoryMode: "fetchall"
+        ),
+        WorkshopPropertyDefinition(
+            key: "ondemand",
+            type: "directory",
+            fileType: "image",
+            directoryMode: "ondemand"
+        )
+    ]
+    let values: [String: WorkshopJSONValue] = [
+        "enabled": .bool(false),
+        "volume": .number(0),
+        "mode": .string("night"),
+        "customfile": .string("wallpapermac-properties/banner.png"),
+        "fetchall": .string("wallpapermac-properties/slides"),
+        "ondemand": .string("wallpapermac-properties/slides")
+    ]
+    let source = WallpaperPropertyScript.source(
+        values: values,
+        definitions: definitions,
+        projectRoot: root,
+        servedBaseURL: URL(string: "http://wallpaper.local/w/TEST/"),
+        initiallyPaused: true
+    )
+
+    let context = try require(JSContext(), "JavaScriptCore context should initialize")
+    context.evaluateScript(#"""
+        var window = this;
+        var document = {
+          readyState: "loading",
+          handlers: {},
+          addEventListener: function(name, callback) { this.handlers[name] = callback; }
+        };
+        window.addEventListener = function() {};
+        function Image() { this._src = ""; }
+        Object.defineProperty(Image.prototype, "src", {
+          configurable: true,
+          get: function() { return this._src; },
+          set: function(value) { this._src = value; }
+        });
+        window.HTMLImageElement = Image;
+        function Media(source) { this._src = ""; if (arguments.length) this.src = source; }
+        Object.defineProperty(Media.prototype, "src", {
+          configurable: true,
+          get: function() { return this._src; },
+          set: function(value) { this._src = value; }
+        });
+        window.HTMLMediaElement = Media;
+        window.Audio = Media;
+        function Style() { this._backgroundImage = ""; }
+        Object.defineProperty(Style.prototype, "backgroundImage", {
+          configurable: true,
+          get: function() { return this._backgroundImage; },
+          set: function(value) { this._backgroundImage = value; }
+        });
+        window.CSSStyleDeclaration = Style;
+    """#)
+    context.evaluateScript(source)
+    context.evaluateScript(#"""
+        window.__received = null;
+        window.__addedFiles = null;
+        window.__randomFile = null;
+        window.__pauseStates = [];
+        window.wallpaperPropertyListener = {
+          applyUserProperties: function(properties) { window.__received = properties; },
+          userDirectoryFilesAddedOrChanged: function(key, files) {
+            window.__addedFiles = { key: key, files: files };
+          },
+          setPaused: function(isPaused) { window.__pauseStates.push(isPaused); }
+        };
+        window.__receivedBeforeReady = window.__received;
+        document.readyState = "interactive";
+        document.handlers.DOMContentLoaded();
+        var image = new window.HTMLImageElement();
+        image.src = "file:///" + window.__received.customfile.value;
+        window.__rewrittenURL = image.src;
+        var audio = new window.Audio("file:///" + window.__received.customfile.value);
+        window.__audioURL = audio.src;
+        var style = new window.CSSStyleDeclaration();
+        style.backgroundImage = "url('file:///" + window.__received.customfile.value + "')";
+        window.__cssURL = style.backgroundImage;
+        window.wallpaperRequestRandomFileForProperty("ondemand", function(key, path) {
+          window.__randomFile = { key: key, path: path };
+        });
+        window.__wallpaperMacSetPaused(false);
+        window.__wallpaperMacSetPaused(false);
+        window.__wallpaperMacSetPaused(true);
+    """#)
+    if let exception = context.exception?.toString() {
+        throw TestFailure(message: "property compatibility script raised: \(exception)")
+    }
+    let serialized = try require(
+        context.evaluateScript("JSON.stringify({before:window.__receivedBeforeReady, received:window.__received, added:window.__addedFiles, random:window.__randomFile, paused:window.wallpaperEngine_paused, pauseStates:window.__pauseStates, url:window.__rewrittenURL, audio:window.__audioURL, css:window.__cssURL})")?.toString(),
+        "property runtime should return observable values"
+    )
+    let output = try JSONSerialization.jsonObject(with: Data(serialized.utf8)) as? [String: Any]
+    try expect(output?["before"] is NSNull, "listener waits for the page DOM before applying values")
+    let received = try require(output?["received"] as? [String: Any], "listener should receive values")
+    let enabled = try require(received["enabled"] as? [String: Any], "false bool should be present")
+    let volume = try require(received["volume"] as? [String: Any], "zero slider value should be present")
+    let combo = try require(received["mode"] as? [String: Any], "combo value should be present")
+    try expect(enabled["value"] as? Bool, equals: false, "false remains a configured value")
+    try expect(volume["value"] as? Int, equals: 0, "zero remains a configured value")
+    try expect(combo["text"] as? String, equals: "Night", "combo label is exposed as text")
+    try expect(output?["paused"] as? Bool, equals: true, "runtime exposes the current pause state")
+    try expect(output?["pauseStates"] as? [Bool], equals: [true, false, true], "pause callbacks run once per state transition")
+
+    let added = try require(output?["added"] as? [String: Any], "fetchall directory callback should run")
+    try expect(added["key"] as? String, equals: "fetchall", "fetchall callback identifies its property")
+    let addedFiles = try require(added["files"] as? [String], "fetchall callback should include files")
+    try expect(addedFiles.count, equals: 1, "fetchall returns supported image files only")
+    try expect(addedFiles[0].hasSuffix("wallpapermac-properties/slides/one.png"), equals: true, "fetchall returns an absolute engine path")
+
+    let random = try require(output?["random"] as? [String: Any], "ondemand API should return a file")
+    try expect(random["key"] as? String, equals: "ondemand", "ondemand callback identifies its property")
+    try expect((random["path"] as? String)?.hasSuffix("slides/one.png") == true, "ondemand chooses a supported file")
+    let rewrittenURL = try require(output?["url"] as? String, "local file URL should be rewritten")
+    try expect(rewrittenURL.hasPrefix("http://wallpaper.local/w/TEST/"), equals: true, "local file access is bridged to the project HTTP mount")
+    try expect((output?["audio"] as? String)?.hasPrefix("http://wallpaper.local/w/TEST/") == true, "Audio constructor file URLs are bridged")
+    try expect((output?["css"] as? String)?.contains("http://wallpaper.local/w/TEST/") == true, "CSS background file URLs are bridged")
+}
+
 func testWorkshopPlannerFallsBackWhenEntryDeclaredButMissing() throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("wm-fallback-\(UUID().uuidString)", isDirectory: true)
@@ -1278,6 +1806,136 @@ func testWorkshopPlannerFallsBackWhenEntryDeclaredButMissing() throws {
     guard case .webProject(_, _, _) = casePlan else {
         throw TestFailure(message: "case-mismatched entry should still import, got \(casePlan)")
     }
+}
+
+func testWorkshopPlannerResolvesPreviewImagesSafely() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-preview-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let nested = root.appendingPathComponent("images", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    let declared = nested.appendingPathComponent("cover.PNG")
+    let fallback = root.appendingPathComponent("preview.jpg")
+    let previewData = try tinyPreviewPNGData()
+    try previewData.write(to: declared)
+    try previewData.write(to: fallback)
+    try Data(#"{"type":"web","file":"index.html","preview":"images/cover.PNG"}"#.utf8)
+        .write(to: root.appendingPathComponent("project.json"))
+
+    try expect(
+        WorkshopImportPlanner.previewImageURL(in: root),
+        equals: declared,
+        "manifest preview path is preferred and case is preserved"
+    )
+
+    try FileManager.default.removeItem(at: declared)
+    try expect(
+        WorkshopImportPlanner.previewImageURL(in: root),
+        equals: fallback,
+        "missing declared preview falls back to root preview image"
+    )
+
+    let outside = root.deletingLastPathComponent().appendingPathComponent("wm-outside-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(at: outside) }
+    try Data("outside".utf8).write(to: outside)
+    try FileManager.default.createSymbolicLink(
+        at: root.appendingPathComponent("preview.png"),
+        withDestinationURL: outside
+    )
+    try Data(#"{"type":"web","file":"index.html","preview":"preview.png"}"#.utf8)
+        .write(to: root.appendingPathComponent("project.json"), options: .atomic)
+
+    try expect(
+        WorkshopImportPlanner.previewImageURL(in: root),
+        equals: fallback,
+        "preview symlink escaping the project is ignored"
+    )
+}
+
+func testWebProjectImportCopiesPreviewIntoLibrary() throws {
+    let fixture = try Fixture()
+    let project = fixture.root.appendingPathComponent("web-project", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    let entry = project.appendingPathComponent("index.html")
+    let preview = project.appendingPathComponent("preview.PNG")
+    try Data("<html><body>web wallpaper</body></html>".utf8).write(to: entry)
+    let previewData = try tinyPreviewPNGData()
+    try previewData.write(to: preview)
+    try Data(#"{"type":"web","file":"index.html","preview":"missing.jpg"}"#.utf8)
+        .write(to: project.appendingPathComponent("project.json"))
+
+    let item = try fixture.store.importItem(at: project, storageMode: .managedCopy, entryURL: entry)
+    let thumbnail = try require(item.thumbnailURL, "web project should store a thumbnail URL")
+    try expect(thumbnail.deletingLastPathComponent(), equals: fixture.library.appendingPathComponent("Thumbnails"), "thumbnail is library-owned")
+    try expect(try Data(contentsOf: thumbnail), equals: previewData, "fallback preview is copied without changing its image data")
+
+    let persisted = try require(
+        fixture.store.items().first(where: { $0.id == item.id }),
+        "imported web project should be indexed"
+    )
+    try expect(persisted.thumbnailURL, equals: thumbnail, "thumbnail URL survives index reload")
+    try expect(FileManager.default.fileExists(atPath: persisted.sourceURL.appendingPathComponent("preview.PNG").path), "managed project retains its source preview")
+}
+
+func tinyPreviewPNGData() throws -> Data {
+    guard let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: 2,
+        pixelsHigh: 2,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ), let data = bitmap.representation(using: .png, properties: [:]) else {
+        throw TestFailure(message: "could not create tiny PNG fixture")
+    }
+    return data
+}
+
+func tinyAnimatedPreviewGIFData() throws -> Data {
+    let output = NSMutableData()
+    let frameColors: [(CGFloat, CGFloat, CGFloat)] = [(0, 0, 0), (0, 0.2, 1)]
+    guard let destination = CGImageDestinationCreateWithData(
+        output as CFMutableData,
+        "com.compuserve.gif" as CFString,
+        frameColors.count,
+        nil
+    ) else {
+        throw TestFailure(message: "could not create animated GIF fixture")
+    }
+
+    for (red, green, blue) in frameColors {
+        var pixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        let image = pixels.withUnsafeMutableBytes { buffer -> CGImage? in
+            guard let context = CGContext(
+                data: buffer.baseAddress,
+                width: 8,
+                height: 8,
+                bitsPerComponent: 8,
+                bytesPerRow: 8 * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            context.setFillColor(red: red, green: green, blue: blue, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            return context.makeImage()
+        }
+        guard let image else {
+            throw TestFailure(message: "could not encode animated GIF frame")
+        }
+        let frameProperties: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1] as CFDictionary
+        ]
+        CGImageDestinationAddImage(destination, image, frameProperties as CFDictionary)
+    }
+
+    guard CGImageDestinationFinalize(destination) else {
+        throw TestFailure(message: "could not finalize animated GIF fixture")
+    }
+    return output as Data
 }
 
 func testWorkshopImportPlannerRoutesSupportedTypes() throws {
@@ -1564,6 +2222,29 @@ func testSteamCMDOutputParserDetectsSteamGuardPrompt() throws {
     try expect(tfEvents.contains(.prompt(.steamGuard)), equals: true, "two-factor prompt")
 }
 
+func testWorkshopDownloadProgressUsesOnlyValidProgressValues() throws {
+    let byteProgress = WorkshopDownloadProgress(
+        stage: .installingSteamCMD,
+        receivedBytes: 75,
+        expectedBytes: 100,
+        fraction: 0.1
+    )
+    try expect(byteProgress.fraction, equals: 0.75, "known byte totals should be the authoritative progress")
+
+    let reported = WorkshopDownloadProgress(stage: .downloading, fraction: 1.5)
+    try expect(reported.fraction, equals: 1.0, "reported progress must be clamped to 100 percent")
+
+    let invalid = WorkshopDownloadProgress(stage: .downloading, fraction: .infinity)
+    try expect(invalid.fraction == nil, "non-finite progress must remain indeterminate")
+
+    let unknownTotal = WorkshopDownloadProgress(
+        stage: .installingSteamCMD,
+        receivedBytes: 75,
+        expectedBytes: 0
+    )
+    try expect(unknownTotal.fraction == nil, "unknown totals must not imply a percentage")
+}
+
 func testSteamCMDInstallerParsesValveManifest() throws {
     let manifestText = """
     "osx"
@@ -1751,7 +2432,7 @@ func testWorkshopDownloadCoordinatorResolveRejectsNonLinks() async throws {
 
 func testWorkshopUnsupportedReasonUserMessagesAreActionable() throws {
     let reasons: [WorkshopUnsupportedReason] = [
-        .unavailable, .scene, .application, .wrongApp(730),
+        .unavailable, .videoProjectsOnly, .scene, .application, .wrongApp(730),
         .unknownType("preset"), .missingEntryFile("a"), .entryFileMissingOnDisk("b")
     ]
     for reason in reasons {
@@ -1822,6 +2503,101 @@ func testWorkshopDownloadCoordinatorRejectsTraversalItemID() async throws {
     }
 }
 
+func testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-video-only-coordinator-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let steamCMDDirectory = root.appendingPathComponent("SteamCMD", isDirectory: true)
+    try FileManager.default.createDirectory(at: steamCMDDirectory, withIntermediateDirectories: true)
+    let script = steamCMDDirectory.appendingPathComponent("steamcmd")
+    let scriptBody = #"""
+    #!/bin/bash
+    set -e
+    INSTALL_DIR=""
+    ITEM_ID=""
+    previous=""
+    for arg in "$@"; do
+      if [ "$previous" = "+force_install_dir" ]; then INSTALL_DIR="$arg"; fi
+      if [ "$previous" = "431960" ]; then
+        ITEM_ID="$arg"
+        break
+      fi
+      previous="$arg"
+    done
+    echo "Cached credentials not found."
+    printf "password: "
+    read -r PASSWORD
+    echo "Logging in user 'tester' to Steam Public...OK"
+    echo "Waiting for user info...OK"
+    OUT="$INSTALL_DIR/steamapps/workshop/content/431960/$ITEM_ID"
+    mkdir -p "$OUT"
+    case "$ITEM_ID" in
+      1111111111)
+        echo '{"type":"video","file":"clip.mp4","title":"Video"}' > "$OUT/project.json"
+        echo 'video-bytes' > "$OUT/clip.mp4"
+        ;;
+      2222222222)
+        echo '{"type":"web","file":"index.html","title":"Web"}' > "$OUT/project.json"
+        echo '<html></html>' > "$OUT/index.html"
+        echo 'video-bytes' > "$OUT/clip.mp4"
+        ;;
+      3333333333)
+        echo '{"type":"web","file":"index.html","dependency":"4444444444"}' > "$OUT/project.json"
+        echo '<html></html>' > "$OUT/index.html"
+        ;;
+      5555555555)
+        echo '{ invalid project manifest' > "$OUT/project.json"
+        echo '<html></html>' > "$OUT/index.html"
+        echo 'video-bytes' > "$OUT/clip.mp4"
+        ;;
+    esac
+    echo "Success. Downloaded item $ITEM_ID to \"$OUT\""
+    """#
+    try scriptBody.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+    let coordinator = WorkshopDownloadCoordinator()
+    let context = WorkshopDownloadCoordinator.Context(
+        rootDirectory: root,
+        credentials: .init(username: "tester", password: "test-password")
+    )
+
+    let video = try await coordinator.downloadAndPlan(itemID: "1111111111", context: context)
+    guard case .video = video else {
+        throw TestFailure(message: "video Workshop project should remain importable, got \(video)")
+    }
+    await coordinator.cleanupStaging(itemID: "1111111111", context: context)
+
+    for (itemID, kind) in [("2222222222", "Web"), ("3333333333", "preset")] {
+        let plan = try await coordinator.downloadAndPlan(itemID: itemID, context: context)
+        try expect(
+            plan,
+            equals: .unsupported(.videoProjectsOnly),
+            "\(kind) Workshop project is rejected at the final import boundary"
+        )
+        let staging = context.stagingDirectory.appendingPathComponent(itemID, isDirectory: true)
+        try expect(
+            FileManager.default.fileExists(atPath: staging.path),
+            equals: false,
+            "rejected \(kind) staging is removed"
+        )
+    }
+
+    let malformed = try await coordinator.downloadAndPlan(itemID: "5555555555", context: context)
+    try expect(
+        malformed,
+        equals: .unsupported(.unknownType(nil)),
+        "a malformed project manifest cannot fall back to an unrelated video file"
+    )
+    let malformedStaging = context.stagingDirectory.appendingPathComponent("5555555555", isDirectory: true)
+    try expect(
+        FileManager.default.fileExists(atPath: malformedStaging.path),
+        equals: false,
+        "malformed manifest staging is removed"
+    )
+}
+
 func testWorkshopPlanTitleOverride() throws {
     let video = WorkshopImportPlan.video(
         sourceURL: URL(fileURLWithPath: "/tmp/a.mp4"),
@@ -1875,13 +2651,58 @@ func testWorkshopBrowseURLBuildsFiltersAndPaging() throws {
     try expect(allString.contains("appid=431960"), equals: true, "app id")
     try expect(allString.contains("searchtext=rain"), equals: true, "search")
     try expect(allString.contains("p=2"), equals: true, "page")
-    try expect(allString.contains("requiredtags"), equals: false, "no tag filter for nil")
+    try expect(
+        allString.contains("requiredtags%5B%5D=Video") || allString.contains("requiredtags[]=Video"),
+        equals: true,
+        "even an unfiltered browse request is constrained to Video projects"
+    )
+    try expect(allString.contains("requiredtags%5B%5D=Web") || allString.contains("requiredtags[]=Web"), equals: false, "Web is never requested")
 
     let video = WorkshopBrowseClient.browseURL(search: "", page: 1, kindFilter: .video)
     try expect(
         video.absoluteString.contains("requiredtags%5B%5D=Video") || video.absoluteString.contains("requiredtags[]=Video"),
         equals: true,
         "video tag filter"
+    )
+
+    let forcedVideo = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(kindFilter: .scene))
+    try expect(
+        forcedVideo.absoluteString.contains("requiredtags%5B%5D=Video") || forcedVideo.absoluteString.contains("requiredtags[]=Video"),
+        equals: true,
+        "request builder ignores attempts to select a non-video type"
+    )
+    try expect(
+        forcedVideo.absoluteString.contains("requiredtags%5B%5D=Scene") || forcedVideo.absoluteString.contains("requiredtags[]=Scene"),
+        equals: false,
+        "request builder never asks Steam for Scene projects"
+    )
+}
+
+func testWorkshopBrowsePaginationUsesFullPageFallback() throws {
+    try expect(
+        WorkshopBrowseClient.hasNextPage(html: "<div class='items'></div>", currentPage: 1, resultCount: 30),
+        equals: true,
+        "a complete Workshop page should offer the next page when Steam omits its pager"
+    )
+    try expect(
+        WorkshopBrowseClient.hasNextPage(html: "<div>p=1</div>", currentPage: 1, resultCount: 7),
+        equals: true,
+        "a non-empty page without a pager should allow probing the next page"
+    )
+    try expect(
+        WorkshopBrowseClient.hasNextPage(html: "<a href='?p=2'>next pagebtn</a>", currentPage: 1, resultCount: 7),
+        equals: true,
+        "an explicit next-page control should enable pagination"
+    )
+    try expect(
+        WorkshopBrowseClient.hasNextPage(html: "<a href='?p=20'>page 20</a>", currentPage: 1, resultCount: 0),
+        equals: false,
+        "page 20 must not be mistaken for an exact page 2 link"
+    )
+    try expect(
+        WorkshopBrowseClient.hasNextPage(html: "<button data-page=\"2\">Next</button>", currentPage: 1),
+        equals: true,
+        "an explicit data-page control should enable pagination"
     )
 }
 
@@ -1898,6 +2719,24 @@ func testWorkshopBrowseItemIDsFromHTMLMarkers() throws {
     try expect(ids, equals: ["111111111", "222222222", "333333333", "444444444"], "document order unique ids")
 }
 
+func testWorkshopBrowseSummariesReadTitlesBeforeDetails() throws {
+    let html = #"""
+    <div>
+      <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=123456789"><img src="https://images.steamusercontent.com/a.jpg?x=1&amp;y=2" alt="A &amp; B &quot;wallpaper&quot;"/></a>
+      <a href="/sharedfiles/filedetails/?id=987654321"><img alt="第二张壁纸" src="https://images.steamusercontent.com/b.jpg"/></a>
+      <a href="/sharedfiles/filedetails/?id=123456788"><img data-src="https://images.steamusercontent.com/c.jpg"/><span>Lazy title</span></a>
+      <a href="/sharedfiles/filedetails/?id=123456787"><span>Text-only title</span></a>
+    </div>
+    """#
+    let summaries = WorkshopBrowseClient.itemSummaries(in: html)
+    try expect(summaries["123456789"]?.title, equals: "A & B \"wallpaper\"", "SSR title decoded")
+    try expect(summaries["123456789"]?.previewURL?.absoluteString, equals: "https://images.steamusercontent.com/a.jpg?x=1&y=2", "preview query decoded")
+    try expect(summaries["987654321"]?.title, equals: "第二张壁纸", "unicode title retained")
+    try expect(summaries["123456788"]?.title, equals: "Lazy title", "relative-link title text fallback")
+    try expect(summaries["123456788"]?.previewURL?.absoluteString, equals: "https://images.steamusercontent.com/c.jpg", "lazy preview source")
+    try expect(summaries["123456787"]?.title, equals: "Text-only title", "summary without a preview image")
+}
+
 func testWorkshopBrowseItemKindFromTags() throws {
     let video = WorkshopBrowseItem(
         id: "1", title: "v", previewURL: nil, tags: ["Video", "Anime"],
@@ -1905,6 +2744,13 @@ func testWorkshopBrowseItemKindFromTags() throws {
     )
     try expect(video.kind, equals: .video, "video kind")
     try expect(video.isImportable, equals: true, "video importable")
+
+    let conflicting = WorkshopBrowseItem(
+        id: "9", title: "Conflicting tags", previewURL: nil, tags: ["Video", "Web"],
+        fileSizeBytes: nil, itemDescription: ""
+    )
+    try expect(conflicting.kind, equals: .web, "a conflicting Web type tag wins over Video")
+    try expect(conflicting.isImportable, equals: false, "conflicting type tags fail closed")
 
     let scene = WorkshopBrowseItem(
         id: "2", title: "s", previewURL: nil, tags: ["Scene"],
@@ -1918,6 +2764,63 @@ func testWorkshopBrowseItemKindFromTags() throws {
         fileSizeBytes: nil, itemDescription: ""
     )
     try expect(app.isImportable, equals: false, "application not importable")
+
+    let preset = WorkshopBrowseItem(
+        id: "4", title: "Preset", previewURL: nil, tags: ["Web", "Preset"],
+        fileSizeBytes: nil, itemDescription: ""
+    )
+    try expect(preset.kind, equals: .web, "preset keeps its web wallpaper kind")
+    try expect(preset.isPreset, equals: true, "preset is separate metadata from the web kind")
+    try expect(preset.isImportable, equals: false, "Workshop web presets are not downloadable in the video-only browser")
+}
+
+func testWorkshopDownloadMatcherAndPersistentIdentity() throws {
+    let browseItem = WorkshopBrowseItem(
+        id: "2893014892", title: "A preset wallpaper", previewURL: nil,
+        tags: ["Web"], fileSizeBytes: nil, itemDescription: ""
+    )
+    let identified = WallpaperItem(
+        name: browseItem.title,
+        type: .web,
+        sourceURL: URL(fileURLWithPath: "/tmp/Assets/one/index.html"),
+        storageMode: .managedCopy,
+        workshopItemID: browseItem.id,
+        workshopProperties: ["volume": .number(0), "style": .string("night")]
+    )
+    try expect(
+        WorkshopDownloadMatcher.isDownloaded(browseItem, in: [identified]),
+        equals: true,
+        "persisted Workshop id marks an imported item"
+    )
+
+    let legacyPath = WallpaperItem(
+        name: browseItem.title,
+        type: .web,
+        sourceURL: URL(fileURLWithPath: "/tmp/Library/Assets/two/2893014892/index.html"),
+        storageMode: .managedCopy
+    )
+    try expect(
+        WorkshopDownloadMatcher.isDownloaded(browseItem, in: [legacyPath]),
+        equals: true,
+        "legacy project path matches its Workshop id"
+    )
+
+    let legacyTitle = WallpaperItem(
+        name: browseItem.title,
+        type: .web,
+        sourceURL: URL(fileURLWithPath: "/tmp/Assets/three/index.html"),
+        storageMode: .managedCopy
+    )
+    try expect(
+        WorkshopDownloadMatcher.isDownloaded(browseItem, in: [legacyTitle]),
+        equals: true,
+        "legacy import falls back to exact title and kind"
+    )
+
+    let data = try JSONEncoder().encode(identified)
+    let decoded = try JSONDecoder().decode(WallpaperItem.self, from: data)
+    try expect(decoded.workshopItemID, equals: browseItem.id, "Workshop id round trips in the library index")
+    try expect(decoded.workshopProperties, equals: identified.workshopProperties, "preset properties round trip in the library index")
 }
 
 func testSteamSessionStoreLoginStateAndLogout() throws {
@@ -2090,10 +2993,45 @@ func testRenameUpdateKeepsOtherWallpapers() throws {
     )
 }
 
+func testWorkshopPropertyUpdatePreservesUnrelatedWallpaperState() throws {
+    let fixture = try Fixture()
+    let groupID = UUID()
+    let target = WallpaperItem(
+        id: UUID(), name: "Preset", type: .web,
+        sourceURL: fixture.root.appendingPathComponent("preset"),
+        storageMode: .externalReference,
+        isFavorite: true,
+        groupID: groupID
+    )
+    let other = WallpaperItem(
+        id: UUID(), name: "Keep me", type: .image,
+        sourceURL: fixture.root.appendingPathComponent("other.jpg"),
+        storageMode: .externalReference
+    )
+    try fixture.store.save(items: [target, other])
+    let defaults: [String: WorkshopJSONValue] = ["volume": .number(50)]
+    let values: [String: WorkshopJSONValue] = ["volume": .number(0)]
+    _ = try fixture.store.updateWorkshopProperties(
+        id: target.id,
+        workshopItemID: "2893014892",
+        properties: values,
+        defaults: defaults
+    )
+    let loaded = try fixture.store.items()
+    try expect(loaded.count, equals: 2, "field update does not replace the library index")
+    let updated = try require(loaded.first(where: { $0.id == target.id }), "updated target remains present")
+    try expect(updated.isFavorite, equals: true, "favorite state survives property update")
+    try expect(updated.groupID, equals: groupID, "group assignment survives property update")
+    try expect(updated.workshopItemID, equals: "2893014892", "Workshop identity persists")
+    try expect(updated.workshopProperties, equals: values, "custom values persist")
+    try expect(updated.workshopPropertyDefaults, equals: defaults, "reset values persist")
+    try expect(loaded.first(where: { $0.id == other.id })?.name, equals: "Keep me", "unrelated row survives")
+}
+
 func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     let base = WorkshopBrowseQuery()
     try expect(base.kindTag, equals: nil, "no type filter by default")
-    try expect(base.excludedKindTags, equals: ["Application", "Scene"], "hides Application and Scene by default")
+    try expect(base.excludedKindTags, equals: ["Application", "Scene", "Web"], "limits default Workshop results to videos")
     try expect(base.sort, equals: .trending, "default sort trending")
 
     // Type filter pins the type and suppresses sibling exclusions.
@@ -2131,9 +3069,274 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
         equals: true,
         "Scene excluded alongside rating"
     )
+    try expect(
+        ratedString.contains("excludedtags%5B%5D=Web") || ratedString.contains("excludedtags[]=Web"),
+        equals: true,
+        "Web excluded alongside rating"
+    )
+
+    let multiKind = WorkshopBrowseQuery(kindFilters: [.video, .web])
+    try expect(multiKind.kindTag, equals: nil, "multiple types use OR exclusions")
+    try expect(multiKind.excludedKindTags, equals: ["Application", "Scene"], "unselected types excluded")
+    let multiKindURL = WorkshopBrowseClient.browseURL(for: multiKind).absoluteString
+    try expect(multiKindURL.contains("requiredtags%5B%5D=Video"), equals: true, "Workshop requests always require Video")
+    try expect(multiKindURL.contains("excludedtags%5B%5D=Scene"), equals: true, "multi-type query excludes unsupported sibling")
+
+    let multiFacet = WorkshopBrowseQuery(
+        ageRatings: [.everyone, .mature],
+        requiredTags: ["Preset", "Audio responsive"]
+    )
+    try expect(multiFacet.excludedAgeRatingTags, equals: ["Questionable"], "multi-rating selection uses OR exclusions")
+    let multiFacetURL = WorkshopBrowseClient.browseURL(for: multiFacet).absoluteString
+    try expect(multiFacetURL.contains("excludedtags%5B%5D=Questionable"), equals: true, "unselected age rating excluded")
+    try expect(multiFacetURL.contains("requiredtags%5B%5D=Preset"), equals: false, "Preset is not a regular tag filter")
+    try expect(multiFacetURL.contains("requiredtags%5B%5D=Audio%20responsive"), equals: true, "second Workshop tag required")
+
+    let presets = WorkshopBrowseQuery(
+        presetFilter: .presets,
+        requiredTags: ["Preset", "Audio responsive"]
+    )
+    try expect(presets.requiredTagList, equals: ["Preset"], "preset mode excludes regular tags")
+    try expect(presets.excludedPresetTags, equals: [], "preset mode does not exclude presets")
+    let presetsURL = WorkshopBrowseClient.browseURL(for: presets).absoluteString
+    try expect(presetsURL.contains("requiredtags%5B%5D=Preset"), equals: true, "preset mode requires the Preset tag")
+    try expect(presetsURL.contains("Audio%20responsive"), equals: false, "preset mode cannot combine ordinary tags")
+
+    let nonPresets = WorkshopBrowseQuery(
+        presetFilter: .nonPresets,
+        requiredTags: ["Audio responsive"]
+    )
+    try expect(nonPresets.requiredTagList, equals: [], "non-preset mode excludes regular tags")
+    try expect(nonPresets.excludedPresetTags, equals: ["Preset"], "non-preset mode excludes the Preset tag")
+    let nonPresetsURL = WorkshopBrowseClient.browseURL(for: nonPresets).absoluteString
+    try expect(nonPresetsURL.contains("excludedtags%5B%5D=Preset"), equals: true, "non-preset mode excludes Preset")
+    try expect(nonPresetsURL.contains("Audio%20responsive"), equals: false, "non-preset mode cannot combine ordinary tags")
+
+    let allPresetTags = WorkshopBrowseQuery(requiredTags: ["preset", "Audio responsive"])
+    try expect(allPresetTags.requiredTagList, equals: ["Audio responsive"], "Preset never enters the ordinary tag list")
 
     // Page clamps to 1.
     try expect(WorkshopBrowseQuery(page: 0).page, equals: 1, "page clamped")
+}
+
+func testWorkshopBrowseLanguageAndTagLabels() throws {
+    let chineseLocale = Locale(identifier: "zh-Hans-CN")
+    let englishLocale = Locale(identifier: "en-US")
+    try expect(
+        WorkshopBrowseLanguage.system.resolved(using: chineseLocale),
+        equals: .simplifiedChinese,
+        "system language follows Chinese locale"
+    )
+    try expect(
+        WorkshopBrowseLanguage.system.resolved(using: englishLocale),
+        equals: .english,
+        "non-Chinese system language falls back to English"
+    )
+    try expect(
+        WorkshopBrowseLanguage.english.resolved(using: chineseLocale),
+        equals: .english,
+        "explicit language overrides system locale"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("Audio responsive", using: englishLocale),
+        equals: "音频响应",
+        "Chinese tag labels do not change Steam query values"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("PRESET", using: chineseLocale),
+        equals: "预设",
+        "preset label is localized case-insensitively"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.kindTitle(.scene, unsupported: "暂不支持", using: englishLocale),
+        equals: "场景（暂不支持）",
+        "explicit Chinese selection localizes unsupported type labels"
+    )
+    try expect(
+        WorkshopBrowseLanguage.english.ageRatingTitle(.questionable, using: chineseLocale),
+        equals: "Parental guidance",
+        "explicit English selection localizes rating labels"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.ageRatingTitle(.everyone, using: chineseLocale),
+        equals: "大众级",
+        "Everyone uses the requested Chinese age-rating label"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.ageRatingTitle(.mature, using: chineseLocale),
+        equals: "限制级",
+        "Mature uses the requested Chinese age-rating label"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.resolutionGroupTitle(.other, using: chineseLocale),
+        equals: "其他分辨率",
+        "Other resolution is localized in the resolution facet"
+    )
+    try expect(
+        WorkshopBrowseLanguage.english.sortTitle(.mostSubscribed, using: chineseLocale),
+        equals: "Most subscribed",
+        "explicit English selection localizes sort labels"
+    )
+    try expect(
+        WorkshopBrowseLanguage.english.localizedTagTitle("Dynamic resolution", using: chineseLocale),
+        equals: "Dynamic resolution",
+        "English selection keeps Workshop's source label"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("New community tag", using: chineseLocale),
+        equals: "New community tag",
+        "unknown tags remain usable in the source language"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("1920x1080", using: chineseLocale),
+        equals: "1920 × 1080",
+        "numeric resolution labels are normalized for display"
+    )
+}
+
+func testWorkshopBrowseTaxonomyGroupsResolutionAndSemanticTags() throws {
+    try expect(WorkshopResolutionGroup.classify("SD"), equals: .standardDefinition, "SD resolution")
+    try expect(WorkshopResolutionGroup.classify("Portrait"), equals: .portrait, "portrait resolution")
+    try expect(WorkshopResolutionGroup.classify("Ultra-wide"), equals: .ultrawide, "ultrawide resolution")
+    try expect(WorkshopResolutionGroup.classify("Dual monitor"), equals: .dualMonitor, "dual-monitor resolution")
+    try expect(WorkshopResolutionGroup.classify("Triple screen"), equals: .tripleMonitor, "triple-monitor resolution")
+    try expect(WorkshopResolutionGroup.classify("Portrait monitor"), equals: .portraitMonitor, "portrait monitor resolution")
+    try expect(WorkshopResolutionGroup.classify("1920 × 1080"), equals: .exactDimensions, "numeric dimensions")
+    try expect(WorkshopResolutionGroup.classify("Portrait 1080 x 1920"), equals: .portrait, "portrait dimensions stay in the resolution filter")
+    try expect(WorkshopResolutionGroup.classify("Dual monitor 3840 x 1080"), equals: .dualMonitor, "dual-monitor dimensions keep their semantic resolution group")
+    try expect(WorkshopResolutionGroup.classify("Other resolution"), equals: .other, "other resolution stays out of ordinary tags")
+
+    try expect(WorkshopTagGroup.classify("Anime"), equals: .subject, "anime is a subject tag")
+    try expect(WorkshopTagGroup.classify("Cyberpunk"), equals: .styleAndMood, "cyberpunk is a style tag")
+    try expect(WorkshopTagGroup.classify("CGI"), equals: .visualAndProduction, "CGI is a production tag")
+    try expect(WorkshopTagGroup.classify("Winter"), equals: .scenesAndSeasons, "winter is a scene tag")
+    try expect(WorkshopTagGroup.classify("Audio responsive"), equals: .interactionAndPlayback, "audio responsive is an interaction tag")
+    try expect(WorkshopTagGroup.classify("Unfamiliar community term"), equals: .other, "unknown tags remain under Other")
+}
+
+func testWorkshopBrowseTagDirectoryUsesSteamQueryNames() throws {
+    let tags = WorkshopBrowseTaxonomy.knownFilterTags
+    try expect(tags.count > 50, "the tag sidebar starts with the full known catalog")
+    try expect(tags.contains("Anime"), "catalog keeps Steam's canonical Anime query value")
+    try expect(tags.contains("CGI"), "catalog preserves acronym capitalization")
+    try expect(tags.contains("Cyberpunk"), "catalog includes common style tags")
+    try expect(tags.contains("Preset"), equals: false, "preset remains its own property filter")
+    try expect(tags.contains("Video"), equals: false, "type remains its own filter")
+    try expect(tags.contains("Everyone"), equals: false, "age rating remains its own filter")
+    try expect(tags.contains("1920x1080"), equals: false, "resolution is not mixed into ordinary tags")
+    try expect(tags.contains("Other resolution"), equals: false, "other resolution is not mixed into ordinary tags")
+
+    let merged = WorkshopBrowseTaxonomy.filterableTags(
+        discoveredTags: ["Wallpaper", "Other resolution", "Anime", "New community tag"]
+    )
+    try expect(merged.contains("Wallpaper"), equals: false, "generic Wallpaper tag is omitted from the tag filter")
+    try expect(merged.contains("Other resolution"), equals: false, "resolution tags stay in their own filter")
+    try expect(merged.contains("Anime"), equals: true, "known tags remain available")
+    try expect(merged.contains("New community tag"), equals: true, "newly discovered tags are added to the flat list")
+
+    let url = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(requiredTags: ["Anime"]))
+    try expect(
+        url.absoluteString.contains("requiredtags%5B%5D=Anime") || url.absoluteString.contains("requiredtags[]=Anime"),
+        equals: true,
+        "selecting a catalog label sends Steam's canonical tag value"
+    )
+}
+
+func testWorkshopBrowseRetriesTemporaryListingFailureAndCachesNames() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [WorkshopBrowseMockURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+
+    let html = """
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1234567890"><img alt="Retry wallpaper" src="https://example.com/preview.jpg"></a>
+    """
+    WorkshopBrowseMockURLProtocol.install { requestCount, _ in
+        if requestCount == 1 {
+            return WorkshopBrowseMockURLProtocol.Stub(statusCode: 503, body: Data())
+        }
+        return WorkshopBrowseMockURLProtocol.Stub(statusCode: 200, body: Data(html.utf8))
+    }
+
+    let metadataClient = WorkshopMetadataClient(session: session)
+    let client = WorkshopBrowseClient(session: session, metadataClient: metadataClient)
+    let query = WorkshopBrowseQuery()
+    let listing = try await client.browseListing(for: query)
+    try expect(listing.items.first?.title, equals: "Retry wallpaper", "server-rendered title is available after retry")
+    try expect(WorkshopBrowseMockURLProtocol.requestCount, equals: 2, "one transient 503 retries once before success")
+
+    let cached = try await client.browseListing(for: query)
+    try expect(cached, equals: listing, "the listing cache serves names without another request")
+    try expect(WorkshopBrowseMockURLProtocol.requestCount, equals: 2, "cached listing avoids duplicate network traffic")
+}
+
+func testWorkshopBrowseExposesOnlyVideoProjects() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [WorkshopBrowseMockURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+
+    let html = """
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1111111111"><img alt="Video"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2222222222"><img alt="Web"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3333333333"><img alt="Scene"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=4444444444"><img alt="Conflicting tags"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=5555555555"><img alt="Unknown"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=6666666666"><img alt="Video preset"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=7777777777"><img alt="Other app"/></a>
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=8888888888"><img alt="Unavailable"/></a>
+    """
+    let details = """
+    {"response":{"result":1,"resultcount":8,"publishedfiledetails":[
+      {"publishedfileid":"1111111111","result":1,"title":"Video","consumer_app_id":431960,"tags":[{"tag":"Video"}]},
+      {"publishedfileid":"2222222222","result":1,"title":"Web","consumer_app_id":431960,"tags":[{"tag":"Web"}]},
+      {"publishedfileid":"3333333333","result":1,"title":"Scene","consumer_app_id":431960,"tags":[{"tag":"Scene"}]},
+      {"publishedfileid":"4444444444","result":1,"title":"Conflicting tags","consumer_app_id":431960,"tags":[{"tag":"Video"},{"tag":"Web"}]},
+      {"publishedfileid":"5555555555","result":1,"title":"Unknown","consumer_app_id":431960,"tags":[{"tag":"Anime"}]},
+      {"publishedfileid":"6666666666","result":1,"title":"Video preset","consumer_app_id":431960,"tags":[{"tag":"Video"},{"tag":"Preset"}]},
+      {"publishedfileid":"7777777777","result":1,"title":"Other app","consumer_app_id":730,"tags":[{"tag":"Video"}]},
+      {"publishedfileid":"8888888888","result":9,"title":"Unavailable","consumer_app_id":431960,"tags":[{"tag":"Video"}]}
+    ]}}
+    """
+    let webOnly = """
+    {"response":{"result":1,"resultcount":1,"publishedfiledetails":[
+      {"publishedfileid":"2222222222","result":1,"title":"Web","consumer_app_id":431960,"tags":[{"tag":"Web"}]}
+    ]}}
+    """
+    WorkshopBrowseMockURLProtocol.install { _, request in
+        if request.url?.host == "steamcommunity.com" {
+            return WorkshopBrowseMockURLProtocol.Stub(statusCode: 200, body: Data(html.utf8))
+        }
+        let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+        let response = body.contains("publishedfileids[0]=2222222222") && !body.contains("publishedfileids[1]")
+            ? webOnly
+            : details
+        return WorkshopBrowseMockURLProtocol.Stub(statusCode: 200, body: Data(response.utf8))
+    }
+
+    let metadataClient = WorkshopMetadataClient(session: session)
+    let client = WorkshopBrowseClient(session: session, metadataClient: metadataClient)
+    let results = try await client.browse(for: WorkshopBrowseQuery(kindFilter: .web))
+    try expect(results.items.map(\.id), equals: ["1111111111"], "only a Video-tagged project reaches browse results")
+    try expect(results.items.first?.kind, equals: .video, "all displayed projects have the video kind")
+
+    for unsupportedID in [
+        "2222222222", "3333333333", "4444444444", "5555555555",
+        "6666666666", "7777777777"
+    ] {
+        do {
+            _ = try await client.lookup(itemID: unsupportedID)
+            throw TestFailure(message: "direct lookup must reject non-video Workshop project \(unsupportedID)")
+        } catch let error as WorkshopBrowseClient.BrowseError {
+            try expect(error, equals: .videoProjectsOnly, "direct lookup rejects unsupported project \(unsupportedID)")
+        }
+    }
+    do {
+        _ = try await client.lookup(itemID: "8888888888")
+        throw TestFailure(message: "direct lookup must reject an unavailable item")
+    } catch let error as WorkshopMetadataError {
+        try expect(error, equals: .unavailable, "direct lookup rejects unavailable items")
+    }
 }
 
 func testWorkshopBrowseItemAgeRatingFromTags() throws {
@@ -2155,6 +3358,748 @@ func testWorkshopBrowseItemAgeRatingFromTags() throws {
     try expect(none.ageRating, equals: nil, "missing rating tag is nil")
 }
 
+func testWorkshopDownloadQueuePreservesFIFOAndDeduplicates() throws {
+    func item(_ id: String) -> WorkshopBrowseItem {
+        WorkshopBrowseItem(
+            id: id,
+            title: id,
+            previewURL: nil,
+            tags: ["Web"],
+            fileSizeBytes: nil,
+            itemDescription: ""
+        )
+    }
+
+    let first = item("100001")
+    let second = item("100002")
+    let retry = item("100003")
+    var queue = WorkshopDownloadQueue()
+    try expect(queue.enqueue(first), equals: true, "first item joins queue")
+    try expect(queue.enqueue(second), equals: true, "second item joins queue")
+    try expect(queue.enqueue(first), equals: false, "duplicate item is ignored")
+    try expect(queue.position(of: second.id), equals: 2, "positions are one-based")
+    try expect(queue.dequeueFirst()?.id, equals: first.id, "oldest item starts first")
+    queue.enqueueFirst(retry)
+    try expect(queue.items.map(\.id), equals: [retry.id, second.id], "retry returns to the front")
+    try expect(queue.remove(second.id)?.id, equals: second.id, "queued item can be removed")
+    try expect(queue.items.map(\.id), equals: [retry.id], "removal preserves remaining order")
+}
+
+func testWorkshopDownloadBatchKeepsPrerequisiteOrderAndDeduplicates() throws {
+    let base = WorkshopDownloadPrerequisite(
+        itemID: "884307090",
+        plan: .webProject(
+            directory: URL(fileURLWithPath: "/tmp/base"),
+            entryFile: "index.html",
+            title: "Base"
+        )
+    )
+    let middle = WorkshopDownloadPrerequisite(
+        itemID: "884307091",
+        plan: .webPreset(
+            directory: URL(fileURLWithPath: "/tmp/middle"),
+            entryFile: "index.html",
+            title: "Middle preset",
+            properties: [:],
+            dependencyItemID: base.itemID,
+            stagingItemIDs: [base.itemID, "884307091"]
+        )
+    )
+    let requestedPlan = WorkshopImportPlan.webPreset(
+        directory: URL(fileURLWithPath: "/tmp/requested"),
+        entryFile: "index.html",
+        title: "Requested preset",
+        properties: [:],
+        dependencyItemID: middle.itemID,
+        stagingItemIDs: [base.itemID, middle.itemID, "884307092"]
+    )
+    let result = WorkshopDownloadResult(
+        prerequisites: [base, middle, base],
+        requestedPlan: requestedPlan,
+        stagingItemIDs: ["884307092", middle.itemID, base.itemID, base.itemID]
+    )
+    try expect(result.prerequisites.map(\.itemID), equals: [base.itemID, middle.itemID], "dependencies keep topological order and unique IDs")
+    try expect(result.stagingItemIDs, equals: [base.itemID, middle.itemID, "884307092"], "each staging directory is cleaned once")
+}
+
+func testWorkshopPreviewCachePersistsAndEvictsLeastRecentlyUsed() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WallpaperMacPreviewCacheTests", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let firstBody = try tinyPreviewPNGData()
+    let secondBody = firstBody
+    UpdateDownloadMockURLProtocol.install { request in
+        let body = request.url?.path == "/first.jpg" ? firstBody : secondBody
+        return UpdateDownloadMockURLProtocol.Stub(statusCode: 200, headers: [:], body: body)
+    }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [UpdateDownloadMockURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+
+    let firstURL = URL(string: "https://preview.test/first.jpg")!
+    let secondURL = URL(string: "https://preview.test/second.jpg")!
+    let cacheLimit = Int64(firstBody.count + firstBody.count / 2)
+    let cache = WorkshopPreviewCache(directory: root, maximumBytes: cacheLimit, session: session)
+    let fetchedFirst = try await cache.imageData(for: firstURL)
+    try expect(fetchedFirst, equals: firstBody, "first preview fetched")
+    try await Task.sleep(for: .milliseconds(20))
+    let fetchedSecond = try await cache.imageData(for: secondURL)
+    try expect(fetchedSecond, equals: secondBody, "second preview fetched")
+
+    let afterEviction = await cache.snapshot()
+    try expect(afterEviction.usedBytes, equals: Int64(secondBody.count), "cache stays below configured limit")
+    try expect(afterEviction.itemCount, equals: 1, "least recently used preview is evicted")
+
+    let reopenedCache = WorkshopPreviewCache(directory: root, maximumBytes: cacheLimit, session: session)
+    let persistedData = try await reopenedCache.imageData(for: secondURL)
+    try expect(persistedData, equals: secondBody, "preview remains cached across cache instances")
+    try expect(UpdateDownloadMockURLProtocol.requests().count, equals: 2, "persistent hit avoids another network request")
+
+    await reopenedCache.setMaximumBytes(2)
+    let afterLimitReduction = await reopenedCache.snapshot()
+    try expect(afterLimitReduction.usedBytes, equals: 0, "lowering the limit immediately evicts cached data")
+    try expect(afterLimitReduction.maximumBytes, equals: 2, "snapshot reports the configured limit")
+}
+
+func testWorkshopPreviewCacheRetriesAndReplacesCorruptEntry() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WallpaperMacPreviewRetryTests", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let previewURL = URL(string: "https://preview.test/recover.gif")!
+    let cacheKey = SHA256.hash(data: Data(previewURL.absoluteString.utf8))
+        .map { String(format: "%02x", $0) }
+        .joined()
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try Data("truncated response".utf8).write(to: root.appendingPathComponent(cacheKey))
+
+    let validImage = try tinyPreviewPNGData()
+    UpdateDownloadMockURLProtocol.install { _ in
+        if UpdateDownloadMockURLProtocol.requests().count == 1 {
+            return UpdateDownloadMockURLProtocol.Stub(statusCode: 503, headers: [:], body: Data())
+        }
+        return UpdateDownloadMockURLProtocol.Stub(statusCode: 200, headers: [:], body: validImage)
+    }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [UpdateDownloadMockURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+
+    let cache = WorkshopPreviewCache(directory: root, session: session)
+    let refreshed = try await cache.imageData(for: previewURL)
+    try expect(refreshed, equals: validImage, "corrupt disk entry is removed and a transient server error retries")
+    try expect(UpdateDownloadMockURLProtocol.requests().count, equals: 2, "503 is retried once before success")
+
+    let cached = try await cache.imageData(for: previewURL)
+    try expect(cached, equals: validImage, "the validated image replaces the corrupt disk entry")
+    try expect(UpdateDownloadMockURLProtocol.requests().count, equals: 2, "validated cache hit avoids another request")
+}
+
+func testWorkshopPreviewCacheRejectsOversizedResponseFromHeaders() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WallpaperMacPreviewLimitTests", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let previewURL = URL(string: "https://preview.test/oversized.png")!
+    UpdateDownloadMockURLProtocol.install { _ in
+        UpdateDownloadMockURLProtocol.Stub(
+            statusCode: 200,
+            headers: ["Content-Length": "33554433"],
+            body: Data([0x89, 0x50, 0x4e, 0x47])
+        )
+    }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [UpdateDownloadMockURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+
+    let cache = WorkshopPreviewCache(directory: root, session: session)
+    do {
+        _ = try await cache.imageData(for: previewURL)
+        throw TestFailure(message: "oversized preview response should be rejected")
+    } catch let error as WorkshopPreviewCache.CacheError {
+        guard case .responseTooLarge = error else {
+            throw TestFailure(message: "unexpected Workshop preview error: \(error)")
+        }
+    }
+}
+
+func testWorkshopPreviewDecoderSkipsBlackOpeningFrame() throws {
+    let animated = try tinyAnimatedPreviewGIFData()
+    guard let source = CGImageSourceCreateWithData(animated as CFData, nil) else {
+        throw TestFailure(message: "animated preview fixture should be readable")
+    }
+    try expect(CGImageSourceGetCount(source), equals: 2, "fixture contains an opening and artwork frame")
+
+    let posterData = try require(
+        WorkshopPreviewImageDecoder.posterData(from: animated),
+        "animated Workshop preview should produce a poster"
+    )
+    let poster = try require(NSBitmapImageRep(data: posterData), "poster PNG should decode")
+    let centerColor = try require(
+        poster.colorAt(x: 4, y: 4)?.usingColorSpace(.deviceRGB),
+        "poster pixel should be readable"
+    )
+    try expect(
+        centerColor.blueComponent > 0.6,
+        "poster should use the visible blue frame instead of the black opener (r=\(centerColor.redComponent), g=\(centerColor.greenComponent), b=\(centerColor.blueComponent))"
+    )
+}
+
+// MARK: - LocalWallpaperServer
+
+/// Synchronous HTTP helper: URLSession per-request with semaphore wait.
+/// The test runner is the main thread; completions arrive on URLSession's
+/// own queue, so waiting here cannot deadlock.
+private func serverRequest(
+    _ url: URL,
+    method: String = "GET",
+    timeout: TimeInterval = 10
+) -> (status: Int, contentType: String?, contentLength: Int64, body: Data) {
+    var request = URLRequest(url: url)
+    request.httpMethod = method
+    request.timeoutInterval = timeout
+    let semaphore = DispatchSemaphore(value: 0)
+    var status = 0
+    var contentType: String?
+    var contentLength: Int64 = -1
+    var body = Data()
+    var lastError: String?
+    URLSession.shared.dataTask(with: request) { data, response, error in
+        if let http = response as? HTTPURLResponse {
+            status = http.statusCode
+            contentType = http.value(forHTTPHeaderField: "Content-Type")
+            contentLength = http.expectedContentLength
+        }
+        if let error { lastError = error.localizedDescription }
+        body = data ?? Data()
+        semaphore.signal()
+    }.resume()
+    if semaphore.wait(timeout: .now() + timeout + 5) == .timedOut {
+        lastError = "semaphore timed out"
+    }
+    _ = lastError // surfaced only through status == 0 for callers to assert on
+    return (status, contentType, contentLength, body)
+}
+
+func testLocalWallpaperServerResolverSecurity() throws {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory
+        .appendingPathComponent("wm-lws-resolver-\(UUID().uuidString)", isDirectory: true)
+    let root = base.appendingPathComponent("root", isDirectory: true)
+    let outside = base.appendingPathComponent("outside", isDirectory: true)
+    defer { try? fm.removeItem(at: base) }
+    try fm.createDirectory(at: root.appendingPathComponent("pages"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: root.appendingPathComponent("emptydir"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    try Data("<html>home</html>".utf8).write(to: root.appendingPathComponent("index.html"))
+    try Data("<html>page</html>".utf8).write(to: root.appendingPathComponent("pages/home.html"))
+    try Data("secret".utf8).write(to: outside.appendingPathComponent("secret.txt"))
+    // Symlink inside the mount pointing outside it.
+    try fm.createSymbolicLink(
+        at: root.appendingPathComponent("evil"),
+        withDestinationURL: outside
+    )
+
+    func resolve(_ raw: String) -> StaticFileResolver.Resolution {
+        StaticFileResolver.resolve(rawPath: raw, mountRoot: root)
+    }
+
+    // Traversal family → forbidden, never served.
+    try expect(resolve("../etc/passwd"), equals: .forbidden, "plain .. is rejected")
+    try expect(resolve("%2e%2e/etc/passwd"), equals: .forbidden, "encoded .. is rejected")
+    try expect(resolve("..%2Fetc%2Fpasswd"), equals: .forbidden, "encoded slash traversal rejected")
+    try expect(resolve("pages/../../etc/passwd"), equals: .forbidden, "mid-path .. rejected")
+    try expect(resolve("/etc/passwd"), equals: .forbidden, "absolute path rejected")
+    try expect(resolve("a\\b"), equals: .forbidden, "backslash rejected")
+    try expect(resolve("C:/Windows/system32"), equals: .forbidden, "drive letter rejected")
+    // Symlink escape → forbidden, not merely notFound.
+    try expect(resolve("evil/secret.txt"), equals: .forbidden, "symlink escape rejected")
+    // Undecodable percent sequence / NUL → badRequest.
+    try expect(resolve("%zz"), equals: .badRequest, "malformed percent sequence rejected")
+    try expect(resolve("a%00b"), equals: .badRequest, "NUL byte rejected")
+    // Legitimate paths resolve to real files.
+    guard case .file(let indexURL) = resolve("") else {
+        throw TestFailure(message: "empty path should serve root index.html")
+    }
+    try expect(indexURL.lastPathComponent, equals: "index.html", "root directory uses index.html")
+    guard case .file(let pageURL) = resolve("pages/home.html") else {
+        throw TestFailure(message: "nested page should resolve")
+    }
+    try expect(pageURL.path.hasSuffix("pages/home.html"), equals: true, "nested page path")
+    guard case .file = resolve("./pages/home.html") else {
+        throw TestFailure(message: "leading ./ should be dropped")
+    }
+    guard case .file = resolve("pages//home.html") else {
+        throw TestFailure(message: "duplicate slashes should collapse")
+    }
+    // Directory without index.html → notFound (never a listing).
+    try expect(resolve("emptydir"), equals: .notFound, "directory without index is 404")
+    try expect(resolve("missing.txt"), equals: .notFound, "missing file is 404")
+    // Directory with index.html → its index.
+    try fm.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    try Data("<html>sub</html>".utf8).write(to: root.appendingPathComponent("sub/index.html"))
+    guard case .file(let subIndex) = resolve("sub") else {
+        throw TestFailure(message: "subdirectory with index should resolve")
+    }
+    try expect(subIndex.lastPathComponent, equals: "index.html", "subdirectory index")
+}
+
+func testLocalWallpaperServerRequestParser() throws {
+    let port: UInt16 = 43196
+    func parse(_ text: String) -> HTTPRequestParser.ParseResult {
+        HTTPRequestParser.parse(Data(text.utf8), expectedPort: port)
+    }
+
+    try expect(
+        parse("GET /w/id/index.html HTTP/1.1\r\nHost: id.localhost:\(port)\r\n\r\n"),
+        equals: .ok(method: .get, rawPath: "/w/id/index.html"),
+        "valid GET parses"
+    )
+    try expect(
+        parse("HEAD /w/id/ HTTP/1.1\r\nHost: ID.LOCALHOST:\(port)\r\n\r\n"),
+        equals: .ok(method: .head, rawPath: "/w/id/"),
+        "valid scoped localhost parses case-insensitively"
+    )
+    try expect(
+        parse("GET /w/id/a.html?v=2 HTTP/1.1\r\nHost: id.localhost:\(port)\r\n\r\n"),
+        equals: .ok(method: .get, rawPath: "/w/id/a.html"),
+        "query string is stripped"
+    )
+    // Method / version / request-line errors.
+    try expect(
+        parse("POST /w/id/ HTTP/1.1\r\nHost: id.localhost:\(port)\r\n\r\n"),
+        equals: .failure(status: 405, reason: "Method Not Allowed"),
+        "POST is 405"
+    )
+    try expect(
+        parse("GARBAGE\r\n\r\n"),
+        equals: .failure(status: 400, reason: "Bad Request"),
+        "malformed request line is 400"
+    )
+    try expect(
+        parse("GET /w/id/x HTTP/9.9\r\nHost: id.localhost:\(port)\r\n\r\n"),
+        equals: .failure(status: 400, reason: "Bad Request"),
+        "unknown version is 400"
+    )
+    // Host / DNS-rebinding defense.
+    try expect(
+        parse("GET /w/id/ HTTP/1.1\r\n\r\n"),
+        equals: .failure(status: 400, reason: "Bad Request"),
+        "missing Host is 400"
+    )
+    try expect(
+        parse("GET /w/id/ HTTP/1.1\r\nHost: evil.com:\(port)\r\n\r\n"),
+        equals: .failure(status: 403, reason: "Forbidden"),
+        "rebound hostname is 403"
+    )
+    try expect(
+        parse("GET /w/id/ HTTP/1.1\r\nHost: id.localhost:1\r\n\r\n"),
+        equals: .failure(status: 403, reason: "Forbidden"),
+        "wrong port is 403"
+    )
+    try expect(
+        parse("GET /w/id/ HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        equals: .failure(status: 403, reason: "Forbidden"),
+        "host without our port is 403"
+    )
+    // Incomplete vs oversized.
+    try expect(
+        parse("GET /w/id/ HTTP/1.1\r\nHost: id.localhost:\(port)"),
+        equals: .incomplete,
+        "headers without terminator are incomplete"
+    )
+    try expect(
+        parse("GET /w/id/ HTTP/1.1\r\nHost: id.localhost:\(port)\r\nHost: id.localhost:\(port)\r\n\r\n"),
+        equals: .failure(status: 400, reason: "Bad Request"),
+        "duplicate Host headers are rejected"
+    )
+    try expect(
+        parse("GET /w/other/ HTTP/1.1\r\nHost: id.localhost:\(port)\r\n\r\n"),
+        equals: .failure(status: 403, reason: "Forbidden"),
+        "origin host must match the wallpaper ID"
+    )
+    let flood = Data(repeating: UInt8(ascii: "a"), count: HTTPRequestParser.maxHeaderBytes + 1)
+    try expect(
+        HTTPRequestParser.parse(flood, expectedPort: port),
+        equals: .failure(status: 431, reason: "Request Header Fields Too Large"),
+        "oversized header is 431"
+    )
+}
+
+func testLocalWallpaperServerMIME() throws {
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "HTML"),
+        equals: "text/html; charset=utf-8",
+        "html is case-insensitive"
+    )
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "css"),
+        equals: "text/css; charset=utf-8",
+        "css"
+    )
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "js"),
+        equals: "text/javascript; charset=utf-8",
+        "js"
+    )
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "png"),
+        equals: "image/png",
+        "png"
+    )
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "woff2"),
+        equals: "font/woff2",
+        "woff2"
+    )
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "mp4"),
+        equals: "video/mp4",
+        "mp4"
+    )
+    try expect(
+        MIMETypeTable.contentType(forPathExtension: "unknownext"),
+        equals: "application/octet-stream",
+        "unknown falls back to octet-stream"
+    )
+}
+
+func testLocalWallpaperServerReusesPreferredPortAcrossRestart() throws {
+    let suiteName = "WallpaperMacTests.LocalWallpaperServer.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        throw TestFailure(message: "isolated user defaults suite should initialize")
+    }
+    defaults.removePersistentDomain(forName: suiteName)
+    let server = LocalWallpaperServer(defaults: defaults)
+    defer {
+        server.stop()
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    try server.start()
+    let firstPort = try require(server.baseURL?.port, "server should publish its first port")
+    try expect(
+        defaults.integer(forKey: LocalWallpaperServer.preferredPortDefaultsKey),
+        equals: firstPort,
+        "a successful bind should persist its port"
+    )
+
+    server.stop()
+    Thread.sleep(forTimeInterval: 0.2)
+    try server.start()
+    try expect(
+        server.baseURL?.port,
+        equals: firstPort,
+        "restarting the service should preserve the web wallpaper origin"
+    )
+}
+
+func testLocalWallpaperServerFallsBackWhenPreferredPortIsOccupied() throws {
+    let blockerSuite = "WallpaperMacTests.LocalWallpaperServer.Blocker.\(UUID().uuidString)"
+    let fallbackSuite = "WallpaperMacTests.LocalWallpaperServer.Fallback.\(UUID().uuidString)"
+    guard let blockerDefaults = UserDefaults(suiteName: blockerSuite),
+          let fallbackDefaults = UserDefaults(suiteName: fallbackSuite) else {
+        throw TestFailure(message: "isolated user defaults suites should initialize")
+    }
+    blockerDefaults.removePersistentDomain(forName: blockerSuite)
+    fallbackDefaults.removePersistentDomain(forName: fallbackSuite)
+    let blocker = LocalWallpaperServer(defaults: blockerDefaults)
+    let server = LocalWallpaperServer(defaults: fallbackDefaults)
+    defer {
+        blocker.stop()
+        server.stop()
+        blockerDefaults.removePersistentDomain(forName: blockerSuite)
+        fallbackDefaults.removePersistentDomain(forName: fallbackSuite)
+    }
+
+    try blocker.start()
+    let occupiedPort = try require(blocker.baseURL?.port, "blocker should publish its port")
+    fallbackDefaults.set(occupiedPort, forKey: LocalWallpaperServer.preferredPortDefaultsKey)
+
+    try server.start()
+    let fallbackPort = try require(server.baseURL?.port, "server should bind an alternate port")
+    try expect(fallbackPort != occupiedPort, "an occupied preferred port must not be shared")
+    try expect(
+        fallbackDefaults.integer(forKey: LocalWallpaperServer.preferredPortDefaultsKey),
+        equals: fallbackPort,
+        "the fallback port should become the next preferred port"
+    )
+}
+
+func testLocalWallpaperServerServesFilesEndToEnd() throws {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory
+        .appendingPathComponent("wm-lws-e2e-\(UUID().uuidString)", isDirectory: true)
+    let root = base.appendingPathComponent("root", isDirectory: true)
+    let outside = base.appendingPathComponent("outside", isDirectory: true)
+    defer { try? fm.removeItem(at: base) }
+    try fm.createDirectory(at: root.appendingPathComponent("pages"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: root.appendingPathComponent("emptydir"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    let indexHTML = "<html><body>home</body></html>"
+    try Data(indexHTML.utf8).write(to: root.appendingPathComponent("index.html"))
+    try fm.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    try Data("<html>sub</html>".utf8).write(to: root.appendingPathComponent("sub/index.html"))
+    try Data("<html>page</html>".utf8).write(to: root.appendingPathComponent("pages/home.html"))
+    try fm.createDirectory(at: root.appendingPathComponent("data"), withIntermediateDirectories: true)
+    var assetBytes = Data(count: 256 * 1024)
+    for i in assetBytes.indices { assetBytes[i] = UInt8(truncatingIfNeeded: i &* 31 &+ 7) }
+    try assetBytes.write(to: root.appendingPathComponent("data/asset.bin"),
+                         options: .atomic)
+    try Data("secret".utf8).write(to: outside.appendingPathComponent("secret.txt"))
+    try fm.createSymbolicLink(at: root.appendingPathComponent("evil"),
+                              withDestinationURL: outside)
+
+    let server = LocalWallpaperServer.shared
+    try server.start()
+    defer { server.stop() }
+    try expect(server.isRunning, "server running after start")
+    let base1 = try require(server.baseURL, "baseURL after start")
+    try expect(base1.host, equals: "127.0.0.1", "loopback host")
+    try expect((base1.port ?? 0) > 0, "dynamic port assigned")
+
+    // Idempotent restart keeps the same port.
+    try server.start()
+    try expect(server.baseURL?.port, equals: base1.port, "second start is idempotent")
+
+    guard let indexURL = server.url(
+        for: "t-index", root: root, entry: root.appendingPathComponent("index.html")
+    ) else {
+        throw TestFailure(message: "url(for:) should build an entry URL")
+    }
+    try expect(
+        indexURL.absoluteString.contains("/w/t-index/index.html"),
+        equals: true,
+        "URL shape is /w/{id}/{entry}"
+    )
+    try expect(indexURL.host, equals: "t-index.localhost", "wallpaper-scoped origin")
+    guard let secondOriginURL = server.url(
+        for: "t-second", root: root, entry: root.appendingPathComponent("index.html")
+    ) else {
+        throw TestFailure(message: "second wallpaper URL should build")
+    }
+    try expect(secondOriginURL.host != indexURL.host, "different wallpapers use different origins")
+
+    let homeLink = base.appendingPathComponent("home-link", isDirectory: true)
+    try fm.createSymbolicLink(at: homeLink, withDestinationURL: fm.homeDirectoryForCurrentUser)
+    try expect(
+        server.url(
+            for: "home-link",
+            root: homeLink,
+            entry: homeLink.appendingPathComponent("missing.html")
+        ),
+        equals: nil,
+        "symlinked home directory cannot be mounted"
+    )
+    try expect(
+        server.url(
+            for: "users-root",
+            root: URL(fileURLWithPath: "/Users", isDirectory: true),
+            entry: URL(fileURLWithPath: "/Users/missing.html")
+        ),
+        equals: nil,
+        "ancestor of the user home cannot be mounted"
+    )
+
+    // GET entry.
+    let indexResponse = serverRequest(indexURL)
+    try expect(indexResponse.status, equals: 200, "GET entry is 200")
+    try expect(
+        String(data: indexResponse.body, encoding: .utf8),
+        equals: indexHTML,
+        "entry body intact"
+    )
+    try expect(
+        indexResponse.contentType?.contains("text/html") ?? false,
+        equals: true,
+        "entry content-type is html"
+    )
+
+    // GET asset: byte-for-byte integrity (SHA-256 compare).
+    guard let assetURL = server.url(
+        for: "t-index", root: root, entry: root.appendingPathComponent("data/asset.bin")
+    ) else {
+        throw TestFailure(message: "asset URL should build")
+    }
+    let assetResponse = serverRequest(assetURL)
+    try expect(assetResponse.status, equals: 200, "GET asset is 200")
+    let expectedHash = SHA256.hash(data: assetBytes)
+    let actualHash = SHA256.hash(data: assetResponse.body)
+    try expect(actualHash == expectedHash, "asset bytes match (SHA-256)")
+
+    // HEAD: headers without body.
+    let headResponse = serverRequest(assetURL, method: "HEAD")
+    try expect(headResponse.status, equals: 200, "HEAD is 200")
+    try expect(headResponse.body.isEmpty, "HEAD has no body")
+    try expect(headResponse.contentLength, equals: Int64(assetBytes.count), "HEAD Content-Length")
+
+    // POST → 405.
+    try expect(serverRequest(indexURL, method: "POST").status, equals: 405, "POST is 405")
+
+    // Query string does not break lookup.
+    guard var queryComponents = URLComponents(url: indexURL, resolvingAgainstBaseURL: false) else {
+        throw TestFailure(message: "components for query URL")
+    }
+    queryComponents.query = "v=2"
+    guard let queryURL = queryComponents.url else {
+        throw TestFailure(message: "query URL")
+    }
+    try expect(serverRequest(queryURL).status, equals: 200, "query string is ignored")
+
+    // Directory routing: root → index, sub → index, empty → 404.
+    guard let dirURL = server.url(
+        for: "t-index", root: root, entry: root.appendingPathComponent("index.html")
+    )?.deletingLastPathComponent() else {
+        throw TestFailure(message: "directory URL")
+    }
+    try expect(serverRequest(dirURL).status, equals: 200, "root directory serves index.html")
+    guard let subURL = URL(string: dirURL.absoluteString + "sub") else {
+        throw TestFailure(message: "sub URL")
+    }
+    try expect(serverRequest(subURL).status, equals: 200, "subdirectory serves its index")
+    guard let emptyURL = URL(string: dirURL.absoluteString + "emptydir") else {
+        throw TestFailure(message: "emptydir URL")
+    }
+    try expect(serverRequest(emptyURL).status, equals: 404, "directory without index is 404")
+
+    // 404s: unknown mount, missing file, non-/w/ path.
+    var unknownComponents = URLComponents(url: base1, resolvingAgainstBaseURL: false)!
+    unknownComponents.host = "unknown-id.localhost"
+    unknownComponents.path = "/w/unknown-id/x.html"
+    try expect(serverRequest(unknownComponents.url!).status, equals: 404, "unknown mount is 404")
+    unknownComponents.path = "/nope"
+    try expect(serverRequest(unknownComponents.url!).status, equals: 403, "unscoped paths are rejected")
+
+    // Traversal: literal dot-segments are normalized away by the client
+    // stack (still not served); encoded traversal hits the resolver → 403.
+    if let literal = URL(string: base1.absoluteString + "/w/t-index/../../secret.txt") {
+        // Either the client stack normalizes the dot-segments away (404) or
+        // the resolver rejects them outright (403); the invariant is that
+        // traversal never serves content.
+        let literalStatus = serverRequest(literal).status
+        try expect(literalStatus != 200, equals: true,
+                   "literal traversal is not served (got \(literalStatus))")
+    }
+    guard let encoded = URL(string: base1.absoluteString + "/w/t-index/%2e%2e/%2e%2e/outside/secret.txt") else {
+        throw TestFailure(message: "encoded traversal URL")
+    }
+    try expect(serverRequest(encoded).status, equals: 403, "encoded traversal is 403")
+    // Symlink escape over the wire → 403.
+    guard let symlinkURL = URL(string: dirURL.absoluteString + "evil/secret.txt") else {
+        throw TestFailure(message: "symlink URL")
+    }
+    try expect(serverRequest(symlinkURL).status, equals: 403, "symlink escape is 403")
+
+    let standaloneHTML = root.appendingPathComponent("standalone.html")
+    let siblingSecret = root.appendingPathComponent("private.txt")
+    try Data("<html>standalone</html>".utf8).write(to: standaloneHTML)
+    try Data("private".utf8).write(to: siblingSecret)
+    let singleFileItem = WallpaperItem(
+        id: UUID(),
+        name: "standalone",
+        type: .web,
+        sourceURL: standaloneHTML,
+        entryURL: standaloneHTML,
+        storageMode: .externalReference
+    )
+    guard let singleFileURL = server.url(forItem: singleFileItem) else {
+        throw TestFailure(message: "single-file web item URL should build")
+    }
+    try expect(serverRequest(singleFileURL).status, equals: 200, "single-file entry remains available")
+    let privateSiblingURL = singleFileURL.deletingLastPathComponent().appendingPathComponent("private.txt")
+    try expect(serverRequest(privateSiblingURL).status, equals: 404, "single-file mount cannot read siblings")
+    server.unregister(wallpaperIDs: [singleFileItem.id.uuidString])
+    try expect(serverRequest(singleFileURL).status, equals: 404, "unregister revokes its route")
+
+    // Concurrent fetches all succeed (URLSession's per-host pool keeps the
+    // in-flight count under the server's 16-connection shed limit).
+    let concurrentFailures = Counter()
+    DispatchQueue.concurrentPerform(iterations: 32) { _ in
+        if serverRequest(assetURL).status != 200 {
+            concurrentFailures.increment()
+        }
+    }
+    try expect(concurrentFailures.value, equals: 0, "32 concurrent GETs all succeed")
+
+    // Registration guards.
+    try expect(
+        server.url(for: "t-index", root: base.appendingPathComponent("missing"),
+                   entry: root.appendingPathComponent("index.html")) == nil,
+        equals: true,
+        "non-existent root registers nothing"
+    )
+    try expect(
+        server.url(for: "t-index", root: root,
+                   entry: outside.appendingPathComponent("secret.txt")) == nil,
+        equals: true,
+        "entry outside root registers nothing"
+    )
+    try expect(
+        server.url(for: "bad/id", root: root,
+                   entry: root.appendingPathComponent("index.html")) == nil,
+        equals: true,
+        "id with separator registers nothing"
+    )
+
+    // url(forItem:) convenience: web item → /w/{uuid}/..., others → nil.
+    let webItem = WallpaperItem(
+        name: "web", type: .web, sourceURL: root,
+        entryURL: root.appendingPathComponent("index.html"),
+        storageMode: .managedCopy
+    )
+    let itemURL = try require(server.url(forItem: webItem), "web item URL")
+    try expect(
+        itemURL.absoluteString.contains("/w/\(webItem.id.uuidString)/index.html"),
+        equals: true,
+        "web item maps to its UUID mount"
+    )
+    let imageItem = WallpaperItem(
+        name: "img", type: .image,
+        sourceURL: root.appendingPathComponent("index.html"),
+        storageMode: .managedCopy
+    )
+    try expect(
+        server.url(forItem: imageItem) == nil,
+        equals: true,
+        "non-web item has no http URL"
+    )
+
+    // Stop: connections refused, url() degrades to nil.
+    server.stop()
+    try expect(server.isRunning == false, "server stopped")
+    let afterStop = serverRequest(indexURL, timeout: 3)
+    try expect(afterStop.status, equals: 0, "connections refused after stop")
+    try expect(
+        server.url(for: "t-index", root: root,
+                   entry: root.appendingPathComponent("index.html")) == nil,
+        equals: true,
+        "url() is nil while stopped"
+    )
+    server.stop() // idempotent
+    try expect(server.isRunning == false, "second stop is a no-op")
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
 let tests: [(String, () throws -> Void)] = [
     ("wallpaper metadata round trips", testWallpaperMetadataRoundTrips),
     ("legacy wallpaper JSON without metadata decodes", testLegacyWallpaperJSONWithoutMetadataDecodes),
@@ -2169,6 +4114,7 @@ let tests: [(String, () throws -> Void)] = [
     ("reports missing HTML entry", testMissingHTMLEntryIsReported),
     ("persists display assignments", testDisplayAssignmentsPersist),
     ("imports HTML project with selected entry", testHTMLProjectImportPersistsSelectedEntry),
+    ("prefers declared HTML project entry over error page", testHTMLProjectManifestEntryWinsOverErrorPage),
     ("managed copy preserves nested HTML project resources", testManagedCopyOfNestedHTMLEntryPreservesProjectResources),
     ("single HTML import copies only the selected file", testSingleHTMLImportOnlyCopiesSelectedFile),
     ("rejects unsupported and missing sources", testUnsupportedAndMissingSourcesFailClearly),
@@ -2181,6 +4127,7 @@ let tests: [(String, () throws -> Void)] = [
     ("cleans invalid managed HTML imports", testInvalidHTMLImportCleansManagedAsset),
     ("rejects mismatched managed relocation", testRelocateManagedWallpaperCleansCopyOnFailure),
     ("activates web click once", testWebMouseEventScriptActivatesClickOnce),
+    ("mutes DOM and Web Audio wallpaper playback", testWebWallpaperAudioScriptEnforcesMuteForMediaAndWebAudio),
     ("supports wallpaper click effect", testPlaybackPolicySupportsWebWallpaperClickEffect),
     ("encodes playback and display defaults", testPlaybackDefaultsAndDisplayAssignmentCoding),
     ("persists custom library configuration", testLibraryConfigurationRoundTripsCustomPath),
@@ -2240,6 +4187,7 @@ let tests: [(String, () throws -> Void)] = [
     ("round trips display profiles through the store", testDisplayProfilesRoundTripThroughStore),
     ("defaults legacy wallpapers to visible", testHiddenFlagDefaultsAndRoundTrips),
     ("updates hidden flag without clobbering edits", testUpdateHiddenPreservesOtherFields),
+    ("updates hidden selections transactionally", testBatchHiddenUpdateValidatesBeforeSaving),
     ("derives PBKDF2-HMAC-SHA256 vectors", testPBKDF2KnownVectors),
     ("verifies hidden wallpaper passwords", testHiddenWallpaperLockVerification),
     ("filters hidden wallpapers from queues", testWallpaperVisibilityFiltersQueues),
@@ -2258,6 +4206,7 @@ let tests: [(String, () throws -> Void)] = [
     ("parses newer GitHub release", testUpdateCheckerParsesNewerRelease),
     ("reports up to date releases", testUpdateCheckerReportsUpToDate),
     ("rejects malformed update payloads", testUpdateCheckerRejectsMalformedPayloads),
+    ("rejects untrusted update asset URLs", testUpdateCheckerRejectsUntrustedAssetURLs),
     ("allows missing checksums asset", testUpdateCheckerAllowsMissingChecksumsAsset),
     ("matches update asset names", testUpdateCheckerAssetNameMatching),
     ("accepts live GitHub release payload shape", testUpdateCheckerAcceptsLiveReleasePayloadShape),
@@ -2315,6 +4264,7 @@ let tests: [(String, () throws -> Void)] = [
     ("blocks queue persistence after a load failure", testLibraryPersistenceGateBlocksAfterLoadFailure),
     ("load failure blocks writes and preserves bytes", testQueueLoadFailureBlocksWritesAndPreservesBytes),
     ("missing queue files allow writes", testMissingQueueFilesAllowWrites),
+    ("recovers interrupted queue configuration save", testInterruptedQueueConfigurationSaveRecoversAsPair),
     ("queue load recovers after repair", testQueueLoadRecoversAfterRepair),
     ("decodes legacy items with safe fallbacks", testWallpaperItemLegacyDecodeUsesSafeFallbacks),
     ("aggregates drop URLs in drag order", testDropURLCollectorPreservesOrderAndDrainsOnce),
@@ -2332,14 +4282,32 @@ let tests: [(String, () throws -> Void)] = [
     ("maps workshop type tags and availability", testWorkshopMetadataTypeTagsAndAvailability),
     ("parses unavailable workshop response", testWorkshopMetadataUnavailableResponse),
     ("parses workshop project manifest", testWorkshopProjectManifestParsesVideoAndWeb),
+    ("local server resolver rejects traversal", testLocalWallpaperServerResolverSecurity),
+    ("local server request parser validates host", testLocalWallpaperServerRequestParser),
+    ("local server mime table", testLocalWallpaperServerMIME),
+    ("local server preserves its origin port across restarts", testLocalWallpaperServerReusesPreferredPortAcrossRestart),
+    ("local server recovers from an occupied preferred port", testLocalWallpaperServerFallsBackWhenPreferredPortIsOccupied),
+    ("local server serves files end to end", testLocalWallpaperServerServesFilesEndToEnd),
     ("tolerates workshop manifest authoring quirks", testWorkshopManifestToleratesAuthoringQuirks),
+    ("resolves Workshop preset dependency and properties", testWorkshopPresetManifestResolvesDependencyAndProperties),
+    ("parses Wallpaper Engine property schemas for controls", testWorkshopPropertyDefinitionsParseForNativeControls),
+    ("tolerates malformed optional Workshop property fields", testWorkshopPropertyParserToleratesMalformedOptionalFields),
+    ("evaluates Wallpaper Engine display conditions", testWorkshopPropertyConditionsEvaluateSafely),
+    ("maps Wallpaper Engine property file types", testWorkshopPropertyFileTypesCoverEngineAndWebKitMedia),
+    ("merges Workshop property defaults and user values", testWorkshopPropertyValuesMergeAndFillDefaults),
+    ("reuses only contained Workshop dependency projects", testWorkshopExistingDependencyPlanRequiresContainedReadableEntry),
+    ("prefers the manifest entry when reusing a Workshop dependency", testWorkshopExistingDependencyPrefersManifestEntry),
+    ("applies Workshop properties at page startup", testWorkshopPropertyScriptAppliesAfterListenerRegistration),
     ("falls back when workshop entry is stale", testWorkshopPlannerFallsBackWhenEntryDeclaredButMissing),
+    ("resolves web project preview images safely", testWorkshopPlannerResolvesPreviewImagesSafely),
+    ("copies web project preview into library", testWebProjectImportCopiesPreviewIntoLibrary),
     ("routes workshop import plans by type", testWorkshopImportPlannerRoutesSupportedTypes),
     ("hardens workshop entry paths", testWorkshopImportPlannerHandlesBackslashAndTraversalEntries),
     ("builds steamcmd command without password", testSteamCMDCommandBuildsLoginWithoutPassword),
     ("parses steamcmd password prompt and success", testSteamCMDOutputParserDetectsPasswordPromptAndSuccess),
     ("classifies steamcmd failures", testSteamCMDOutputParserClassifiesFailures),
     ("detects steam guard prompts", testSteamCMDOutputParserDetectsSteamGuardPrompt),
+    ("normalizes Workshop download progress", testWorkshopDownloadProgressUsesOnlyValidProgressValues),
     ("parses valve steamcmd manifest", testSteamCMDInstallerParsesValveManifest),
     ("runs fake steamcmd download end to end", { try runAsyncTest { try await testSteamCMDSessionRunsFakeDownloaderEndToEnd() } }),
     ("coordinator rejects non-links without network", { try runAsyncTest { try await testWorkshopDownloadCoordinatorResolveRejectsNonLinks() } }),
@@ -2347,14 +4315,30 @@ let tests: [(String, () throws -> Void)] = [
     ("steamcmd failures use Chinese localized text", testSteamCMDFailureSurfacesChineseLocalizedText),
     ("workshop metadata rejects non-numeric ids", testWorkshopMetadataRejectsNonNumericItemID),
     ("coordinator rejects traversal item ids", { try runAsyncTest { try await testWorkshopDownloadCoordinatorRejectsTraversalItemID() } }),
+    ("coordinator only plans video Workshop projects", { try runAsyncTest { try await testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() } }),
     ("workshop plan exposes title override", testWorkshopPlanTitleOverride),
     ("rename update keeps other wallpapers", testRenameUpdateKeepsOtherWallpapers),
+    ("Workshop property update preserves unrelated wallpaper state", testWorkshopPropertyUpdatePreservesUnrelatedWallpaperState),
     ("resolve entry blocks symlink escape", testResolveEntryBlocksSymlinkEscape),
     ("builds workshop browse urls", testWorkshopBrowseURLBuildsFiltersAndPaging),
+    ("enables next page for full workshop results", testWorkshopBrowsePaginationUsesFullPageFallback),
+    ("matches Workshop items to downloaded wallpapers", testWorkshopDownloadMatcherAndPersistentIdentity),
     ("builds browse query sort and rating", testWorkshopBrowseQueryBuildsSortAndRating),
+    ("follows system language and localizes Workshop tag labels", testWorkshopBrowseLanguageAndTagLabels),
+    ("groups Workshop resolution and semantic tags", testWorkshopBrowseTaxonomyGroupsResolutionAndSemanticTags),
+    ("lists known Workshop tags with Steam query names", testWorkshopBrowseTagDirectoryUsesSteamQueryNames),
+    ("retries temporary Workshop listing failures and caches names", { try runAsyncTest { try await testWorkshopBrowseRetriesTemporaryListingFailureAndCachesNames() } }),
+    ("Workshop browser exposes only video projects", { try runAsyncTest { try await testWorkshopBrowseExposesOnlyVideoProjects() } }),
     ("parses age rating from tags", testWorkshopBrowseItemAgeRatingFromTags),
     ("extracts workshop browse ids from html", testWorkshopBrowseItemIDsFromHTMLMarkers),
+    ("reads Workshop names before detail metadata", testWorkshopBrowseSummariesReadTitlesBeforeDetails),
     ("maps browse item kinds from tags", testWorkshopBrowseItemKindFromTags),
+    ("queues workshop downloads in FIFO order", testWorkshopDownloadQueuePreservesFIFOAndDeduplicates),
+    ("orders and deduplicates Workshop prerequisite batches", testWorkshopDownloadBatchKeepsPrerequisiteOrderAndDeduplicates),
+    ("caches Workshop previews with bounded LRU storage", { try runAsyncTest { try await testWorkshopPreviewCachePersistsAndEvictsLeastRecentlyUsed() } }),
+    ("retries Workshop preview errors and replaces corrupt cache entries", { try runAsyncTest { try await testWorkshopPreviewCacheRetriesAndReplacesCorruptEntry() } }),
+    ("rejects oversized Workshop preview responses", { try runAsyncTest { try await testWorkshopPreviewCacheRejectsOversizedResponseFromHeaders() } }),
+    ("chooses a visible frame from animated Workshop previews", testWorkshopPreviewDecoderSkipsBlackOpeningFrame),
     ("steam session store login state and logout", testSteamSessionStoreLoginStateAndLogout),
     ("steam session marker flips login immediately", testSteamSessionMarkerFlipsLoginImmediately),
     ("steam login gate never reprompts after dismiss", testSteamLoginGateNeverRepromptsAfterDismiss),
@@ -2538,9 +4522,10 @@ if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--steamcmd-ins
 // and are never written to disk or argv.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--steam-live-test" {
     let itemID = CommandLine.arguments[2]
-    guard let user = ProcessInfo.processInfo.environment["WALLPAPERMAC_STEAM_USER"],
-          let pass = ProcessInfo.processInfo.environment["WALLPAPERMAC_STEAM_PASS"],
-          !user.isEmpty, !pass.isEmpty else {
+    let environment = ProcessInfo.processInfo.environment
+    let user = environment["WALLPAPERMAC_STEAM_USER"] ?? SteamSessionStore().savedUsername
+    let pass = environment["WALLPAPERMAC_STEAM_PASS"] ?? ""
+    guard let user, !user.isEmpty else {
         FileHandle.standardError.write(Data("STEAM_LIVE_MISSING_CREDENTIALS\n".utf8))
         exit(2)
     }
@@ -2554,20 +4539,23 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--steam-live-t
             )
             print("STEAM_LIVE_ENSURE_STEAMCMD")
             fflush(stdout)
-            let plan = try await coordinator.downloadAndPlan(itemID: itemID, context: context) { phase in
+            let download = try await coordinator.downloadWithDependencies(itemID: itemID, context: context) { phase in
                 switch phase {
-                case .installingSteamCMD(let state):
+                case .installingSteamCMD(_, let state):
                     if case .ready = state { print("STEAM_LIVE_STEAMCMD_READY") }
-                case .downloading(let status, let fraction):
+                case .downloading(_, let status, let fraction):
                     if let status {
                         let pct = fraction.map { String(Int($0 * 100)) + "%" } ?? "-"
                         print("STEAM_LIVE_PROGRESS \(pct) \(status)")
                     }
+                case .resolvingPresetDependency(let dependencyID):
+                    print("STEAM_LIVE_PRESET_DEPENDENCY \(dependencyID)")
                 default:
                     break
                 }
                 fflush(stdout)
             }
+            let plan = download.requestedPlan
             // Import into an isolated temp library (full end-to-end).
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wm-live-e2e-\(UUID().uuidString)", isDirectory: true)
@@ -2578,6 +4566,47 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--steam-live-t
             let worker = WallpaperStoreWorker(
                 libraryURL: tempRoot.appendingPathComponent("Library", isDirectory: true)
             )
+
+            for prerequisite in download.prerequisites {
+                let importResult: WallpaperImportResult
+                switch prerequisite.plan {
+                case .webProject(let directory, let entryFile, _),
+                     .webPreset(let directory, let entryFile, _, _, _, _):
+                    let entry = WorkshopImportPlanner.resolveEntry(entryFile, in: directory)
+                    importResult = try await worker.importItems(
+                        at: [directory], entryURL: entry, storageMode: .managedCopy
+                    )
+                case .video(let source, _):
+                    importResult = try await worker.importItems(
+                        at: [source], entryURL: nil, storageMode: .managedCopy
+                    )
+                case .unsupported(let reason):
+                    throw reason
+                }
+                guard let importedID = importResult.importedIDs.first else {
+                    throw NSError(
+                        domain: "SteamLiveTest",
+                        code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "Prerequisite import returned no item"]
+                    )
+                }
+                let imported = try await worker.snapshot().items.first { $0.id == importedID }!
+                let properties: [String: WorkshopJSONValue]
+                if case .webPreset(_, _, _, let values, _, _) = prerequisite.plan {
+                    properties = values
+                } else {
+                    properties = (try? WorkshopProjectManifest.parse(
+                        at: imported.sourceURL.appendingPathComponent("project.json")
+                    ).propertyValues) ?? [:]
+                }
+                _ = try await worker.updateWorkshopProperties(
+                    id: importedID,
+                    workshopItemID: prerequisite.itemID,
+                    properties: properties,
+                    defaults: properties
+                )
+                print("STEAM_LIVE_PREREQUISITE_IMPORTED id=\(prerequisite.itemID)")
+            }
 
             switch plan {
             case .video(let source, let title):
@@ -2610,13 +4639,91 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--steam-live-t
                     FileHandle.standardError.write(Data("STEAM_LIVE_IMPORT_EMPTY\n".utf8))
                     exit(1)
                 }
+            case .webPreset(let dir, let entry, let title, let properties, let dependencyID, _):
+                print("STEAM_LIVE_PLAN preset title=\(title) dependency=\(dependencyID) properties=\(properties.count)")
+                print("STEAM_LIVE_PRESET_PROPERTY_KEYS \(properties.keys.sorted().joined(separator: ","))")
+                if let capturePath = environment["WALLPAPERMAC_STEAM_CAPTURE_DIR"] {
+                    let captureDirectory = URL(fileURLWithPath: capturePath, isDirectory: true)
+                    try FileManager.default.createDirectory(
+                        at: captureDirectory,
+                        withIntermediateDirectories: true
+                    )
+                    for (name, capturedID) in [("preset", itemID), ("dependency", dependencyID)] {
+                        let source = SteamCMDCommand(
+                            account: user,
+                            itemID: capturedID,
+                            forceInstallDirectory: context.stagingDirectory
+                                .appendingPathComponent(capturedID, isDirectory: true).path
+                        ).expectedContentDirectory.appendingPathComponent("project.json")
+                        guard FileManager.default.fileExists(atPath: source.path) else {
+                            throw NSError(
+                                domain: "SteamLiveTest",
+                                code: 1,
+                                userInfo: [NSLocalizedDescriptionKey: "Missing captured \(name) project.json"]
+                            )
+                        }
+                        try FileManager.default.copyItem(
+                            at: source,
+                            to: captureDirectory.appendingPathComponent("\(name)-project.json")
+                        )
+                    }
+                    print("STEAM_LIVE_MANIFESTS_CAPTURED \(capturePath)")
+                }
+                let entryURL = WorkshopImportPlanner.resolveEntry(entry, in: dir)
+                let result = try await worker.importItems(
+                    at: [dir], entryURL: entryURL, storageMode: .managedCopy
+                )
+                print("STEAM_LIVE_IMPORT ids=\(result.importedIDs.count) failures=\(result.failures)")
+                guard let id = result.importedIDs.first else {
+                    FileHandle.standardError.write(Data("STEAM_LIVE_IMPORT_EMPTY\n".utf8))
+                    exit(1)
+                }
+                var imported = try await worker.snapshot().items.first { $0.id == id }!
+                imported.workshopItemID = itemID
+                imported.workshopProperties = properties
+                _ = try await worker.update(item: imported)
+                let persisted = try await worker.snapshot().items.first { $0.id == id }
+                guard let persisted,
+                      persisted.type == .web,
+                      persisted.workshopItemID == itemID,
+                      persisted.workshopProperties == properties else {
+                    throw NSError(
+                        domain: "SteamLiveTest",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Preset identity or properties did not persist"]
+                    )
+                }
+                let importedEntry = WorkshopImportPlanner.resolveEntry(
+                    persisted.relativeEntryPath ?? entry,
+                    in: persisted.sourceURL
+                )
+                guard FileManager.default.fileExists(atPath: importedEntry.path) else {
+                    throw NSError(
+                        domain: "SteamLiveTest",
+                        code: 3,
+                        userInfo: [NSLocalizedDescriptionKey: "Imported preset entry file is missing"]
+                    )
+                }
+                print("STEAM_LIVE_PRESET_PERSISTED dependency=\(dependencyID) properties=\(properties.count) entry=present")
+                let snapshot = try await worker.snapshot()
+                let dependencyItems = snapshot.items.filter { $0.workshopItemID == dependencyID }
+                guard dependencyItems.count == 1, dependencyItems[0].type == .web else {
+                    throw NSError(
+                        domain: "SteamLiveTest",
+                        code: 5,
+                        userInfo: [NSLocalizedDescriptionKey: "Dependency must be imported as exactly one standalone web wallpaper"]
+                    )
+                }
+                print("STEAM_LIVE_DEPENDENCY_STANDALONE count=\(dependencyItems.count)")
             case .unsupported(let reason):
                 print("STEAM_LIVE_UNSUPPORTED \(reason.userMessage)")
                 print("STEAM_LIVE_DOWNLOAD_FAILED_UNSUPPORTED")
                 exit(1)
             }
             fflush(stdout)
-            try? FileManager.default.removeItem(at: context.stagingDirectory.appendingPathComponent(itemID))
+            for stagingID in Set([itemID] + download.stagingItemIDs) {
+                try? FileManager.default.removeItem(at: context.stagingDirectory.appendingPathComponent(stagingID))
+            }
             try? FileManager.default.removeItem(at: tempRoot)
             print("STEAM_LIVE_DOWNLOAD_PASSED")
             exit(0)
@@ -2632,8 +4739,38 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--steam-live-t
     exit(0)
 }
 
+let runnerArguments = Array(CommandLine.arguments.dropFirst())
+if runnerArguments == ["--list"] {
+    for (name, _) in tests {
+        print(name)
+    }
+    exit(0)
+}
+
+let testFilter: String?
+if runnerArguments.isEmpty {
+    testFilter = nil
+} else if runnerArguments.count == 2, runnerArguments[0] == "--filter", !runnerArguments[1].isEmpty {
+    testFilter = runnerArguments[1].lowercased()
+} else {
+    FileHandle.standardError.write(Data("Usage: WallpaperMacCoreTests [--list | --filter <name fragment>]\n".utf8))
+    exit(2)
+}
+
+let selectedTests = tests.filter { name, _ in
+    guard let testFilter else { return true }
+    return name.lowercased().contains(testFilter)
+}
+guard !selectedTests.isEmpty else {
+    FileHandle.standardError.write(Data("No core tests matched filter: \(testFilter ?? "")\n".utf8))
+    exit(2)
+}
+if let testFilter {
+    print("Running \(selectedTests.count) of \(tests.count) core tests matching \"\(testFilter)\"\n")
+}
+
 var failures = 0
-for (name, test) in tests {
+for (name, test) in selectedTests {
     do {
         try test()
         print("PASS: \(name)")
@@ -2644,10 +4781,14 @@ for (name, test) in tests {
 }
 
 if failures > 0 {
-    print("\n\(failures) test(s) failed")
+    print("\n\(failures) of \(selectedTests.count) selected test(s) failed")
     exit(1)
 }
-print("\nAll \(tests.count) tests passed")
+if testFilter != nil {
+    print("\nAll \(selectedTests.count) selected tests passed (\(tests.count) available)")
+} else {
+    print("\nAll \(selectedTests.count) tests passed")
+}
 
 func testPlaybackQueueDeduplicatesAndAutoSorts() throws {
     let first = UUID()
@@ -2895,11 +5036,11 @@ func makeReleaseJSON(
     assets: [[String: Any]] = [
         [
             "name": "WallpaperMac-v0.2.6-macOS.zip",
-            "browser_download_url": "https://example.com/WallpaperMac-v0.2.6-macOS.zip"
+            "browser_download_url": "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-macOS.zip"
         ],
         [
             "name": "WallpaperMac-v0.2.6-SHA256SUMS.txt",
-            "browser_download_url": "https://example.com/WallpaperMac-v0.2.6-SHA256SUMS.txt"
+            "browser_download_url": "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-SHA256SUMS.txt"
         ]
     ]
 ) -> Data {
@@ -2946,10 +5087,23 @@ func testUpdateCheckerParsesNewerRelease() throws {
     }
     try expect(update.version, equals: "0.2.6", "remote version should be normalized without v prefix")
     try expect(update.releaseNotes, equals: "notes", "release notes should pass through")
-    try expect(update.zipURL.absoluteString, equals: "https://example.com/WallpaperMac-v0.2.6-macOS.zip", "zip asset should resolve")
-    try expect(update.checksumsURL?.absoluteString, equals: "https://example.com/WallpaperMac-v0.2.6-SHA256SUMS.txt", "checksum asset should resolve")
+    try expect(update.zipURL.absoluteString, equals: "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-macOS.zip", "zip asset should resolve")
+    try expect(update.checksumsURL?.absoluteString, equals: "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-SHA256SUMS.txt", "checksum asset should resolve")
     try expect(update.releasePageURL.absoluteString, equals: "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.2.6", "release page should resolve")
     try expect(update.publishedAt != nil, "published date should parse")
+
+    let untrustedPage = try UpdateChecker.parseLatestRelease(
+        data: makeReleaseJSON(htmlURL: "https://example.com/update"),
+        currentVersion: "0.2.5"
+    )
+    guard case .updateAvailable(let fallbackUpdate) = untrustedPage else {
+        throw TestFailure(message: "valid assets should still produce an update")
+    }
+    try expect(
+        fallbackUpdate.releasePageURL.absoluteString,
+        equals: "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.2.6",
+        "untrusted release page should fall back to the project release page"
+    )
 }
 
 func testUpdateCheckerReportsUpToDate() throws {
@@ -2996,11 +5150,59 @@ func testUpdateCheckerRejectsMalformedPayloads() throws {
     }
 }
 
+func testUpdateCheckerRejectsUntrustedAssetURLs() throws {
+    let name = "WallpaperMac-v0.2.6-macOS.zip"
+    let invalidURLs = [
+        "http://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/\(name)",
+        "https://example.com/\(name)",
+        "https://github.com.example.com/\(name)",
+        "https://github.com:444/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/\(name)",
+        "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/\(name)?mirror=1",
+        "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/\(name)#fragment",
+        "file:///tmp/\(name)",
+        "https://user@github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/\(name)",
+        "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/other.zip"
+    ]
+
+    for url in invalidURLs {
+        let data = makeReleaseJSON(assets: [
+            ["name": name, "browser_download_url": url]
+        ])
+        do {
+            _ = try UpdateChecker.parseLatestRelease(data: data, currentVersion: "0.2.5")
+            throw TestFailure(message: "untrusted asset URL should be rejected: \(url)")
+        } catch let error as UpdateCheckError {
+            try expect(error, equals: .invalidAssetURL(name), "untrusted asset URL should fail closed")
+        }
+    }
+
+    let invalidChecksums = makeReleaseJSON(assets: [
+        [
+            "name": name,
+            "browser_download_url": "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/\(name)"
+        ],
+        [
+            "name": "WallpaperMac-v0.2.6-SHA256SUMS.txt",
+            "browser_download_url": "http://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-SHA256SUMS.txt"
+        ]
+    ])
+    do {
+        _ = try UpdateChecker.parseLatestRelease(data: invalidChecksums, currentVersion: "0.2.5")
+        throw TestFailure(message: "insecure checksum URL should be rejected")
+    } catch let error as UpdateCheckError {
+        try expect(
+            error,
+            equals: .invalidAssetURL("WallpaperMac-v0.2.6-SHA256SUMS.txt"),
+            "checksum URL should use the same HTTPS policy"
+        )
+    }
+}
+
 func testUpdateCheckerAllowsMissingChecksumsAsset() throws {
     let data = makeReleaseJSON(assets: [
         [
             "name": "WallpaperMac-v0.2.6-macOS.zip",
-            "browser_download_url": "https://example.com/WallpaperMac-v0.2.6-macOS.zip"
+            "browser_download_url": "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-macOS.zip"
         ]
     ])
     let result = try UpdateChecker.parseLatestRelease(data: data, currentVersion: "0.2.5")
@@ -3226,9 +5428,65 @@ func runAsyncTest(_ body: @escaping () async throws -> Void) throws {
     }
 }
 
-/// In-process HTTP stand-in. Serves a release zip (with Range support), the
-/// checksum manifest and the signature, and can go silent mid-transfer so the
-/// downloader's stall watchdog has to cancel and resume it.
+/// In-process HTTP stand-in for Workshop browse retry and listing-cache tests.
+final class WorkshopBrowseMockURLProtocol: URLProtocol {
+    struct Stub {
+        let statusCode: Int
+        let body: Data
+    }
+
+    private static let stateLock = NSLock()
+    private static var stubProvider: ((Int, URLRequest) -> Stub)?
+    private static var recordedCount = 0
+
+    static func install(_ provider: @escaping (Int, URLRequest) -> Stub) {
+        stateLock.lock()
+        stubProvider = provider
+        recordedCount = 0
+        stateLock.unlock()
+    }
+
+    static var requestCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return recordedCount
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.stateLock.lock()
+        Self.recordedCount += 1
+        let count = Self.recordedCount
+        let provider = Self.stubProvider
+        Self.stateLock.unlock()
+
+        guard let provider, let url = request.url,
+              let client else {
+            self.client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let stub = provider(count, request)
+        guard let response = HTTPURLResponse(
+            url: url,
+            statusCode: stub.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html; charset=utf-8"]
+        ) else {
+            client.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client.urlProtocol(self, didLoad: stub.body)
+        client.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Serves release archives and manifests with Range support, and can stall a
+/// transfer so the downloader's retry and resume behavior can be verified.
 final class UpdateDownloadMockURLProtocol: URLProtocol {
     struct Stub {
         var statusCode: Int
@@ -3602,12 +5860,12 @@ func testUpdateCheckerParsesAssetSize() throws {
     let data = makeReleaseJSON(assets: [
         [
             "name": "WallpaperMac-v0.2.6-macOS.zip",
-            "browser_download_url": "https://example.com/WallpaperMac-v0.2.6-macOS.zip",
+            "browser_download_url": "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-macOS.zip",
             "size": 48_234_567
         ],
         [
             "name": "WallpaperMac-v0.2.6-SHA256SUMS.txt",
-            "browser_download_url": "https://example.com/WallpaperMac-v0.2.6-SHA256SUMS.txt"
+            "browser_download_url": "https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.2.6/WallpaperMac-v0.2.6-SHA256SUMS.txt"
         ]
     ])
     let result = try UpdateChecker.parseLatestRelease(data: data, currentVersion: "0.2.5")
@@ -4494,9 +6752,13 @@ func testFailedRollbackLaunchesPreservedBackup() throws {
         if launchOutput.contains("launched-backup") { break }
         Thread.sleep(forTimeInterval: 0.05)
     }
+    let installerOutput = (try? String(
+        contentsOf: fixture.root.appendingPathComponent("script-error.log"),
+        encoding: .utf8
+    )) ?? ""
     try expect(
         launchOutput.contains("launched-backup"),
-        "the complete old app must be launched when rollback cannot swap"
+        "the complete old app must be launched when rollback cannot swap; launcher: \(launchOutput); installer: \(installerOutput)"
     )
     try expect(
         UpdateInstaller.installedVersion(at: fixture.targetApp),
@@ -4968,6 +7230,58 @@ func testMissingQueueFilesAllowWrites() throws {
     let reloaded = WallpaperStore(libraryURL: fixture.library).loadPlaybackQueueConfiguration()
     try expect(reloaded.blocksPersistence, equals: false, "saved files should load cleanly")
     try expect(reloaded.queues.count, equals: 1, "default queue should persist")
+}
+
+func testInterruptedQueueConfigurationSaveRecoversAsPair() throws {
+    let fixture = try Fixture()
+    let fileManager = FileManager.default
+    let oldQueue = PlaybackQueue(name: "旧队列", wallpaperIDs: [])
+    let oldBinding = DisplayPlaybackBinding(
+        displayID: "display-1",
+        displayName: "显示器",
+        activeQueueID: oldQueue.id,
+        queueStates: [oldQueue.id: DisplayQueueState(queueID: oldQueue.id)]
+    )
+    try fixture.store.save(
+        playbackQueues: [.defaultQueue, oldQueue],
+        displayPlaybackBindings: [oldBinding]
+    )
+
+    let queuesURL = fixture.library.appendingPathComponent("playback-queues.json")
+    let bindingsURL = fixture.library.appendingPathComponent("display-playback-bindings.json")
+    let transactionURL = fixture.library.appendingPathComponent("playback-queue-configuration.pending.json")
+    try fileManager.removeItem(at: bindingsURL)
+    try fileManager.createDirectory(at: bindingsURL, withIntermediateDirectories: false)
+
+    let newQueue = PlaybackQueue(name: "新队列", wallpaperIDs: [])
+    let newBinding = DisplayPlaybackBinding(
+        displayID: "display-1",
+        displayName: "显示器",
+        activeQueueID: newQueue.id,
+        queueStates: [newQueue.id: DisplayQueueState(queueID: newQueue.id)]
+    )
+    var failedAfterQueueWrite = false
+    do {
+        try fixture.store.save(
+            playbackQueues: [.defaultQueue, newQueue],
+            displayPlaybackBindings: [newBinding]
+        )
+    } catch {
+        failedAfterQueueWrite = true
+    }
+    try expect(failedAfterQueueWrite, "the simulated bindings write failure should escape")
+    try expect(FileManager.default.fileExists(atPath: transactionURL.path), "failed pair save must retain its recovery snapshot")
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let partialQueues = try decoder.decode([PlaybackQueue].self, from: Data(contentsOf: queuesURL))
+    try expect(partialQueues.contains(where: { $0.id == newQueue.id }), "failure should occur after the queue file was replaced")
+
+    try fileManager.removeItem(at: bindingsURL)
+    let recovered = WallpaperStore(libraryURL: fixture.library).loadPlaybackQueueConfiguration()
+    try expect(recovered.blocksPersistence, equals: false, "recovery should restore a readable queue pair")
+    try expect(recovered.queues.contains(where: { $0.id == newQueue.id }), "recovery should keep the committed queue snapshot")
+    try expect(recovered.bindings.first?.activeQueueID, equals: newQueue.id, "recovery should restore matching bindings")
+    try expect(FileManager.default.fileExists(atPath: transactionURL.path), equals: false, "the recovery journal should be removed after replay")
 }
 
 func testQueueLoadRecoversAfterRepair() throws {
@@ -6158,6 +8472,33 @@ func testUpdateHiddenPreservesOtherFields() throws {
     try expect(updated.metadata?.pixelWidth, equals: 1920, "metadata must survive a hidden update")
 }
 
+func testBatchHiddenUpdateValidatesBeforeSaving() throws {
+    let fixture = try Fixture()
+    var ids = Set<UUID>()
+    for name in ["first.png", "second.png"] {
+        let source = fixture.root.appendingPathComponent(name)
+        try Data("image".utf8).write(to: source)
+        ids.insert(try fixture.store.importItem(at: source, storageMode: .externalReference).id)
+    }
+    let missingID = UUID()
+    var rejected = false
+    do {
+        _ = try fixture.store.updateHidden(ids: ids.union([missingID]), isHidden: true)
+    } catch {
+        rejected = true
+    }
+    try expect(rejected, "a batch with a stale ID must fail before writing")
+    let afterRejectedBatch = try fixture.store.items()
+    try expect(
+        afterRejectedBatch.filter { ids.contains($0.id) }.allSatisfy { !$0.isHidden },
+        "failed batch must leave every wallpaper unchanged"
+    )
+
+    let updated = try fixture.store.updateHidden(ids: ids, isHidden: true)
+    try expect(updated.count, equals: 2, "both selected wallpapers should be returned")
+    try expect(updated.allSatisfy(\.isHidden), "a valid batch should update every wallpaper")
+}
+
 func testPBKDF2KnownVectors() throws {
     let salt = Data("salt".utf8)
     let vectors: [(Int, String)] = [
@@ -6535,6 +8876,19 @@ func testLibraryMigrationRejectsUnsafeTargets() throws {
         nonEmptyRejected = true
     } catch {}
     try expect(nonEmptyRejected, "a non-empty destination must be rejected")
+
+    let hiddenOnly = root.appendingPathComponent("HiddenOnly", isDirectory: true)
+    try FileManager.default.createDirectory(at: hiddenOnly, withIntermediateDirectories: true)
+    let sentinel = hiddenOnly.appendingPathComponent(".sentinel")
+    try Data("keep".utf8).write(to: sentinel)
+    var hiddenTargetRejected = false
+    do {
+        _ = try WallpaperLibraryMigrator.migrate(from: source, to: hiddenOnly)
+    } catch WallpaperLibraryMigrationError.destinationNotEmpty {
+        hiddenTargetRejected = true
+    } catch {}
+    try expect(hiddenTargetRejected, "a target with hidden content must be rejected")
+    try expect(FileManager.default.fileExists(atPath: sentinel.path), "hidden target content must remain untouched")
     try expect(FileManager.default.fileExists(atPath: source.path), "failed migrations must leave the source intact")
 }
 

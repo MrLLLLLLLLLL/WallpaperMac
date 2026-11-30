@@ -25,8 +25,14 @@ final class MainWindowController: NSWindowController {
         let initialTheme = ThemeStore.shared.activeTheme
         window.appearance = NSAppearance(named: initialTheme.colorScheme == .light ? .aqua : .darkAqua)
         window.contentView = NSHostingView(rootView: MainView(model: model))
-        window.minSize = NSSize(width: MainWindowMetrics.minimumWindowWidth, height: 640)
-        window.contentMinSize = NSSize(width: MainWindowMetrics.minimumWindowWidth, height: 640)
+        window.minSize = NSSize(
+            width: MainWindowMetrics.minimumWindowWidth,
+            height: MainWindowMetrics.minimumWindowHeight
+        )
+        window.contentMinSize = NSSize(
+            width: MainWindowMetrics.minimumWindowWidth,
+            height: MainWindowMetrics.minimumWindowHeight
+        )
         super.init(window: window)
         window.delegate = self
         applyThemeAppearance(ThemeStore.shared.activeTheme)
@@ -37,11 +43,13 @@ final class MainWindowController: NSWindowController {
             }
     }
 
-    /// Presents the Steam Workshop browse sheet through the owned model.
-    /// Works whether the window is visible, minimized, or being re-shown:
-    /// the Boolean binding reacts immediately or when SwiftUI next renders.
+    /// Opens the Workshop as a primary workspace in the main window.
     func presentSteamWorkshopBrowse() {
-        model.isSteamWorkshopImportPresented = true
+        model.openWorkshopWorkspace()
+    }
+
+    func dismissWorkshopBrowseForTermination() {
+        model.shutdownWorkshopWorkspace()
     }
 
     override func showWindow(_ sender: Any?) {
@@ -70,7 +78,7 @@ extension MainWindowController: NSWindowDelegate {
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         NSSize(
             width: max(frameSize.width, MainWindowMetrics.minimumWindowWidth),
-            height: max(frameSize.height, 640)
+            height: max(frameSize.height, MainWindowMetrics.minimumWindowHeight)
         )
     }
 
@@ -83,7 +91,10 @@ extension MainWindowController: NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         guard !window.styleMask.contains(.fullScreen) else { return }
-        let minimum = NSSize(width: MainWindowMetrics.minimumWindowWidth, height: 640)
+        let minimum = NSSize(
+            width: MainWindowMetrics.minimumWindowWidth,
+            height: MainWindowMetrics.minimumWindowHeight
+        )
         guard window.frame.width < minimum.width
                 || window.frame.height < minimum.height else { return }
         var frame = window.frame
