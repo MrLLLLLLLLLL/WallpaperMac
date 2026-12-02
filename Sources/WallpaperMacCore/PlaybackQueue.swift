@@ -245,6 +245,35 @@ public struct PlaybackQueue: Identifiable, Codable, Equatable, Sendable {
         updatedAt = Date()
     }
 
+    /// Sorts the full membership list using the current automatic sort mode.
+    /// Custom order remains untouched; callers invoke this after changing the
+    /// mode or adding members so the displayed and playback orders agree.
+    public mutating func sortMembers(using items: [UUID: WallpaperItem]) {
+        guard sortMode != .custom else { return }
+        wallpaperIDs.sort { lhs, rhs in
+            let left = items[lhs]
+            let right = items[rhs]
+            switch sortMode {
+            case .custom:
+                return lhs.uuidString < rhs.uuidString
+            case .name:
+                let order = (left?.name ?? "").localizedStandardCompare(right?.name ?? "")
+                return order == .orderedSame ? lhs.uuidString < rhs.uuidString : order == .orderedAscending
+            case .type:
+                let typeOrder = (left?.type.rawValue ?? "").localizedStandardCompare(right?.type.rawValue ?? "")
+                if typeOrder != .orderedSame { return typeOrder == .orderedAscending }
+                let nameOrder = (left?.name ?? "").localizedStandardCompare(right?.name ?? "")
+                return nameOrder == .orderedSame ? lhs.uuidString < rhs.uuidString : nameOrder == .orderedAscending
+            case .addedAt:
+                let leftDate = left?.createdAt ?? .distantPast
+                let rightDate = right?.createdAt ?? .distantPast
+                if leftDate != rightDate { return leftDate < rightDate }
+                return lhs.uuidString < rhs.uuidString
+            }
+        }
+        updatedAt = Date()
+    }
+
     public mutating func moveWallpaper(from sourceIndex: Int, to destinationIndex: Int) {
         guard wallpaperIDs.indices.contains(sourceIndex), destinationIndex >= 0, destinationIndex <= wallpaperIDs.count else { return }
         let item = wallpaperIDs.remove(at: sourceIndex)

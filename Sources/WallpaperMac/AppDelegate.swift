@@ -98,6 +98,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
+
+        // AppKit routes standard text editing key equivalents through the
+        // main menu. Without an Edit menu, ⌘C/⌘V/⌘X/⌘A never reach the
+        // first responder, so every SwiftUI TextField in the app silently
+        // loses clipboard and selection shortcuts.
+        let editMenuItem = NSMenuItem()
+        editMenuItem.title = "编辑"
+        let editMenu = NSMenu(title: "编辑")
+        let editCommands: [(String, String, String)] = [
+            ("撤销", "undo:", "z"),
+            ("重做", "redo:", "Z"),
+            ("剪切", "cut:", "x"),
+            ("复制", "copy:", "c"),
+            ("粘贴", "paste:", "v"),
+            ("全选", "selectAll:", "a")
+        ]
+        for (title, action, keyEquivalent) in editCommands {
+            let item = NSMenuItem(
+                title: title,
+                action: Selector(action),
+                keyEquivalent: keyEquivalent
+            )
+            item.keyEquivalentModifierMask = [.command]
+            editMenu.addItem(item)
+        }
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
         NSApp.mainMenu = mainMenu
     }
 

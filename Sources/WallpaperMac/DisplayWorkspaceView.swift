@@ -128,7 +128,12 @@ struct DisplayWorkspaceView: View {
     @ViewBuilder
     private func controls(_ display: DisplayService.Display, snapshot: DisplaySnapshot) -> some View {
         HStack(spacing: 8) {
-            if snapshot.item == nil {
+            if snapshot.isQueuePending, let queue = snapshot.queue {
+                Button("应用队列") {
+                    _ = model.setActiveQueue(queue, for: display.id)
+                }
+                .buttonStyle(AccentActionButtonStyle(compact: true))
+            } else if snapshot.item == nil {
                 Button("选择壁纸") { isPickerPresented = true }
                     .buttonStyle(AccentActionButtonStyle(compact: true))
             } else {
@@ -139,15 +144,15 @@ struct DisplayWorkspaceView: View {
                         model.wallpaperManager.skipToNextQueueItem(displayID: display.id)
                     }
                 }
-                if isStatic(snapshot) {
+                if isStatic(snapshot) && !snapshot.isQueueActive {
                     Text("静态")
                         .font(AppTheme.Typography.micro)
                         .foregroundStyle(AppTheme.Palette.textTertiary)
                         .frame(width: 24, height: 24)
                 } else {
                     ThemeIconButton(
-                        systemName: snapshot.playback?.isPlaying == true ? "pause.fill" : "play.fill",
-                        help: snapshot.playback?.isPlaying == true ? "暂停" : "播放"
+                        systemName: currentPlaybackIntent(snapshot) ? "pause.fill" : "play.fill",
+                        help: currentPlaybackIntent(snapshot) ? "暂停" : "播放"
                     ) {
                         model.wallpaperManager.togglePlayback(for: display.id)
                     }
@@ -443,6 +448,11 @@ struct DisplayWorkspaceView: View {
     private func isStatic(_ snapshot: DisplaySnapshot) -> Bool {
         if singleStatic(snapshot.playback) { return true }
         return snapshot.item?.type == .image
+    }
+
+    private func currentPlaybackIntent(_ snapshot: DisplaySnapshot) -> Bool {
+        if snapshot.isQueueActive, let state = snapshot.state { return state.isPlaying }
+        return snapshot.playback?.isPlaying == true
     }
 
     private func singleStatic(_ playback: WallpaperManager.PlaybackState?) -> Bool {

@@ -211,6 +211,7 @@ final class WallpaperManager: ObservableObject {
         guard !persistenceGate.blocksPersistence else { return false }
         queueItems = UniquedDictionary.build(items.map { ($0.id, $0) }, label: "queue items")
         playbackPolicy = policy
+        let previousQueueID = bindings[displayID]?.queueID(for: kind)
         if let queueID {
             guard let queue = queueLibrary[queueID], queue.kind(items: queueItems) == kind else {
                 return false
@@ -225,7 +226,7 @@ final class WallpaperManager: ObservableObject {
         publishLegacyQueues()
         persistQueues()
         if kind == currentQueueKind, connectedDisplays[displayID] != nil {
-            activateQueueSlot(for: displayID)
+            activateQueueSlot(for: displayID, startDisabledQueue: previousQueueID != queueID)
         }
         return true
     }
@@ -233,7 +234,7 @@ final class WallpaperManager: ObservableObject {
     /// Switches one display to the slot for the current hidden-wallpaper mode.
     /// The previous queue's state is retained untouched, so switching back
     /// resumes its previous index/intent.
-    private func activateQueueSlot(for displayID: String) {
+    private func activateQueueSlot(for displayID: String, startDisabledQueue: Bool = false) {
         guard let display = connectedDisplays[displayID],
               let binding = bindings[displayID] else { return }
 
@@ -249,18 +250,23 @@ final class WallpaperManager: ObservableObject {
         if let queueID = effectiveQueueID(for: displayID),
            let queue = queueLibrary[queueID],
            !queue.wallpaperIDs.isEmpty {
+            let state = updated.state(for: queueID)
             updated.activeQueueID = queueID
             bindings[displayID] = updated
             publishBindings()
             publishLegacyQueues()
             persistQueues()
-            startQueue(
-                queueID: queueID,
-                on: display,
-                policy: playbackPolicy,
-                items: Array(queueItems.values),
-                resetIndex: false
-            )
+            if state.isEnabled || startDisabledQueue {
+                startQueue(
+                    queueID: queueID,
+                    on: display,
+                    policy: playbackPolicy,
+                    items: Array(queueItems.values),
+                    resetIndex: false
+                )
+            } else {
+                restoreFixedAssignmentIfNeeded(displayID: displayID, allowBoundQueue: true)
+            }
         } else {
             updated.activeQueueID = updated.defaultQueueID
             bindings[displayID] = updated
@@ -305,7 +311,8 @@ final class WallpaperManager: ObservableObject {
         policy: PlaybackPolicy = PlaybackPolicy(),
         transition: WallpaperTransitionEffect = .cut,
         preserveQueue: Bool = false,
-        advanceAfterVideoCompletion: Bool = false
+        advanceAfterVideoCompletion: Bool = false,
+        presentationSource: DisplayPresentationSource = .fixed
     ) throws {
         playbackPolicy = policy
         connectedDisplays[display.id] = display
@@ -353,7 +360,8 @@ final class WallpaperManager: ObservableObject {
             displayName: display.name,
             isConnected: true,
             wallpaperID: item.id,
-            applicationState: .applied
+            applicationState: .applied,
+            presentationSource: presentationSource
         )
         assignments[display.id] = assignment
         publishDisplayAssignments()
@@ -456,8 +464,8 @@ final class WallpaperManager: ObservableObject {
         }
     }
 
-    private func restoreFixedAssignmentIfNeeded(displayID: String) {
-        guard effectiveQueueID(for: displayID) == nil,
+    private func restoreFixedAssignmentIfNeeded(displayID: String, allowBoundQueue: Bool = false) {
+        guard (allowBoundQueue || effectiveQueueID(for: displayID) == nil),
               let display = connectedDisplays[displayID],
               let itemID = assignments[displayID]?.wallpaperID,
               !assignmentIsManagedByQueue(displayID: displayID, itemID: itemID),
@@ -465,15 +473,20 @@ final class WallpaperManager: ObservableObject {
               WallpaperVisibility.isEligible(item, showsHidden: showsHiddenWallpapers) else {
             return
         }
-        try? apply(item: item, to: display, policy: playbackPolicy, preserveQueue: true)
+        try? apply(
+            item: item,
+            to: display,
+            policy: playbackPolicy,
+            preserveQueue: true,
+            presentationSource: .fixed
+        )
     }
 
     /// A fixed assignment must not be mistaken for queue playback when the
     /// current mode slot is intentionally empty.
-    private func assignmentIsManagedByQueue(displayID: String, itemID: UUID) -> Bool {
-        guard let binding = bindings[displayID] else { return false }
-        let queueIDs = [binding.defaultQueueID, binding.hiddenQueueID].compactMap { $0 }
-        return queueIDs.contains { queueLibrary[$0]?.wallpaperIDs.contains(itemID) == true }
+    private func assignmentIsManagedByQueue(displayID: String, itemID _: UUID) -> Bool {
+        guard assignments[displayID]?.presentationSource == .queue else { return false }
+        return true
     }
 
     /// Tears down a display's presentation while keeping its assignment for a
@@ -828,11 +841,15 @@ final class WallpaperManager: ObservableObject {
     }
 
     @discardableResult
-    func updateQueue(_ queue: PlaybackQueue) -> Bool {
+    func updateQueue(_ queue: PlaybackQueue, items: [WallpaperItem]? = nil) -> Bool {
         guard !persistenceGate.blocksPersistence else { return false }
         guard queueLibrary[queue.id] != nil else { return false }
+        if let items {
+            queueItems = UniquedDictionary.build(items.map { ($0.id, $0) }, label: "queue items")
+        }
         var normalized = queue
         normalized.normalize()
+        normalized.sortMembers(using: queueItems)
         if normalized.isDefault {
             normalized = PlaybackQueue(
                 id: normalized.id,
@@ -908,6 +925,7 @@ final class WallpaperManager: ObservableObject {
         guard !persistenceGate.blocksPersistence else { return }
         guard var queue = queueLibrary[queueID] else { return }
         let byID = UniquedDictionary.build(items.map { ($0.id, $0) }, label: "queue items")
+        queueItems = byID
         let allowedIDs: [UUID]
         if showsHiddenWallpapers {
             allowedIDs = itemIDs
@@ -937,6 +955,7 @@ final class WallpaperManager: ObservableObject {
             }
         }
         queue.addWallpaperIDs(orderedIDs)
+        queue.sortMembers(using: byID)
         queueLibrary[queueID] = queue
         invalidateBoundDisplays(for: queueID)
         publishQueueLibrary()
@@ -959,16 +978,25 @@ final class WallpaperManager: ObservableObject {
         persistQueues()
     }
 
+    @discardableResult
     func setActiveQueue(
         _ queueID: UUID,
         for display: DisplayService.Display,
         policy: PlaybackPolicy,
         items: [WallpaperItem]
-    ) {
-        guard !persistenceGate.blocksPersistence else { return }
-        guard let queue = queueLibrary[queueID] else { return }
+    ) -> Bool {
+        guard !persistenceGate.blocksPersistence else { return false }
+        guard let queue = queueLibrary[queueID] else { return false }
         let byID = UniquedDictionary.build(items.map { ($0.id, $0) }, label: "queue items")
-        _ = setQueueSlot(
+        guard var binding = bindings[display.id] else { return false }
+        var state = binding.state(for: queueID)
+        if !state.isEnabled {
+            state.isEnabled = true
+            state.isPlaying = policy.isPlaying
+            binding.queueStates[queueID] = state
+            bindings[display.id] = binding
+        }
+        return setQueueSlot(
             queue.kind(items: byID),
             queueID: queueID,
             for: display.id,
@@ -1068,7 +1096,12 @@ final class WallpaperManager: ObservableObject {
         }
         let index = nextAvailableIndex(in: queue, state: state, preferCurrent: true)
         guard let index, let item = queueItems[queue.wallpaperIDs[index]] else { return }
-        let shouldPlay = state.isPlaying || !state.isEnabled
+        // A queue that is being applied for the first time, or after an edit,
+        // has no active playback state to resume. Respect the app's current
+        // playback intent in that case instead of forcing a paused app to
+        // start playing. An already enabled queue keeps its own per-display
+        // play/pause state.
+        let shouldPlay = state.isEnabled ? state.isPlaying : policy.isPlaying
         var presentationPolicy = policy
         presentationPolicy.isPlaying = shouldPlay
         state.currentIndex = index
@@ -1087,7 +1120,8 @@ final class WallpaperManager: ObservableObject {
                 policy: presentationPolicy,
                 transition: effectiveTransition(queue: queue, state: state),
                 preserveQueue: true,
-                advanceAfterVideoCompletion: shouldAdvanceAfterVideoCompletion(queue: queue, item: item)
+                advanceAfterVideoCompletion: shouldAdvanceAfterVideoCompletion(queue: queue, item: item),
+                presentationSource: .queue
             )
         } catch {
             // Do not leave the display without a timer: a failed apply would
@@ -1114,6 +1148,11 @@ final class WallpaperManager: ObservableObject {
 
     var isAnyDynamicWallpaperPlaying: Bool {
         playbackStates.values.contains { $0.isPlaying }
+            || bindings.contains { entry in
+                guard let queueID = effectiveQueueID(for: entry.key) else { return false }
+                let state = entry.value.state(for: queueID)
+                return state.isEnabled && state.isPlaying
+            }
     }
 
     var areAllDynamicWallpapersMuted: Bool {
@@ -1156,10 +1195,10 @@ final class WallpaperManager: ObservableObject {
 
     func togglePlayback(for displayID: String) {
         guard let controller = controllers[displayID] else { return }
-        if case .staticImage = controller.playbackState { return }
         guard var binding = bindings[displayID],
               let queueID = effectiveQueueID(for: displayID) else { return }
         var state = binding.state(for: queueID)
+        if case .staticImage = controller.playbackState, !state.isEnabled { return }
         // playbackState also contains system suspension. Toggle the saved user
         // intent instead of reading the effective (possibly suspended) state.
         state.isPlaying.toggle()
@@ -1239,7 +1278,8 @@ final class WallpaperManager: ObservableObject {
                 displayName: profile.displayName,
                 isConnected: isConnected,
                 wallpaperID: assignment.wallpaperID,
-                applicationState: isConnected ? assignment.applicationState : .disconnected
+                applicationState: isConnected ? assignment.applicationState : .disconnected,
+                presentationSource: assignment.presentationSource
             )
         }
         assignments = loaded
@@ -1448,7 +1488,8 @@ final class WallpaperManager: ObservableObject {
                     displayName: identity.localizedName,
                     isConnected: true,
                     wallpaperID: assignment.wallpaperID,
-                    applicationState: assignment.applicationState
+                    applicationState: assignment.applicationState,
+                    presentationSource: assignment.presentationSource
                 )
             )
         }
@@ -1664,7 +1705,11 @@ final class WallpaperManager: ObservableObject {
         for displayID in Array(bindings.keys) {
             guard var binding = bindings[displayID],
                   binding.invalidateBoundQueue(ifMatching: queueID) else { continue }
-            invalidateQueueTimers(for: displayID)
+            // A display can have two bound slots. Editing the inactive slot
+            // must not cancel the active queue's timer or frozen deadline.
+            if binding.activeQueueID == queueID {
+                invalidateQueueTimers(for: displayID)
+            }
             bindings[displayID] = binding
             if effectiveQueueID(for: displayID) == nil, connectedDisplays[displayID] != nil {
                 // The bound queue no longer matches its slot's type. Leave the
@@ -1973,7 +2018,8 @@ final class WallpaperManager: ObservableObject {
                 policy: advancePolicy,
                 transition: effectiveTransition(queue: queue, state: nextState),
                 preserveQueue: true,
-                advanceAfterVideoCompletion: shouldAdvanceAfterVideoCompletion(queue: queue, item: item)
+                advanceAfterVideoCompletion: shouldAdvanceAfterVideoCompletion(queue: queue, item: item),
+                presentationSource: .queue
             )
             scheduleQueueTimerIfNeeded(for: displayID, queue: queue, state: nextState, item: item)
         } catch {

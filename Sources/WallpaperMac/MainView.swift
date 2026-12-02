@@ -890,7 +890,7 @@ final class LibraryViewModel: ObservableObject {
         queue.replaceWallpaperIDs(wallpaperIDs, markingSortMode: .custom)
         queue.defaultIntervalSeconds = intervalSeconds
         queue.transition = transition
-        if !wallpaperManager.updateQueue(queue) {
+        if !wallpaperManager.updateQueue(queue, items: wallpapers) {
             lastError = queueOperationBlockedError() ?? "保存队列失败，请重试。"
             return
         }
@@ -2115,7 +2115,7 @@ final class LibraryViewModel: ObservableObject {
         duplicate.sortMode = queue.sortMode
         duplicate.itemIntervalOverrides = queue.itemIntervalOverrides
         duplicate.addWallpaperIDs(queue.wallpaperIDs)
-        _ = wallpaperManager.updateQueue(duplicate)
+        _ = wallpaperManager.updateQueue(duplicate, items: wallpapers)
         return wallpaperManager.queue(with: copy.id)
     }
 
@@ -2146,17 +2146,35 @@ final class LibraryViewModel: ObservableObject {
     func moveWallpaper(in queue: PlaybackQueue, from source: Int, to destination: Int) {
         var updated = queue
         updated.moveWallpaper(from: source, to: destination)
-        if !wallpaperManager.updateQueue(updated) {
+        if !wallpaperManager.updateQueue(updated, items: wallpapers) {
             lastError = queueOperationBlockedError() ?? "调整队列顺序失败，请重试。"
         }
     }
 
-    func setActiveQueue(_ queue: PlaybackQueue, for displayID: String) {
+    @discardableResult
+    func setActiveQueue(_ queue: PlaybackQueue, for displayID: String) -> Bool {
         guard let display = displayService.displays.first(where: { $0.id == displayID }) else {
             lastError = "该显示器当前不可用。"
-            return
+            return false
         }
-        wallpaperManager.setActiveQueue(queue.id, for: display, policy: playbackPolicy, items: wallpapers)
+        let itemsByID = UniquedDictionary.build(wallpapers.map { ($0.id, $0) }, label: "queue items")
+        let hasPlayableItem = queue.wallpaperIDs.contains { itemID in
+            WallpaperVisibility.isEligible(itemsByID[itemID], showsHidden: showsHiddenWallpapers)
+        }
+        guard hasPlayableItem else {
+            lastError = "该队列没有当前可播放的壁纸，请检查隐藏模式或恢复失效资源。"
+            return false
+        }
+        let accepted = wallpaperManager.setActiveQueue(
+            queue.id,
+            for: display,
+            policy: playbackPolicy,
+            items: wallpapers
+        )
+        if !accepted {
+            lastError = queueOperationBlockedError() ?? "应用队列失败，请重试。"
+        }
+        return accepted
     }
 
     func toggleFavorites(for ids: Set<UUID>) {
@@ -4200,15 +4218,10 @@ struct ThumbnailView: View {
     var body: some View {
         ZStack {
             if let image = previewImage {
-                if isPortrait(image) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                } else {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                }
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 LinearGradient(
                     colors: [AppTheme.Palette.raised, AppTheme.Palette.panel],
@@ -4229,10 +4242,6 @@ struct ThumbnailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
         .clipped()
-    }
-
-    private func isPortrait(_ image: NSImage) -> Bool {
-        image.size.height > image.size.width
     }
 
     private var previewImage: NSImage? {

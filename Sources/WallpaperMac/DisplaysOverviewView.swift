@@ -78,6 +78,7 @@ struct DisplaySnapshot {
     let queue: PlaybackQueue?
     let state: DisplayQueueState?
     let playback: WallpaperManager.PlaybackState?
+    let presentationSource: DisplayPresentationSource?
 
     /// Shared assembly used by both the overview grid and the single-display
     /// workspace so the two never drift apart.
@@ -89,14 +90,21 @@ struct DisplaySnapshot {
         self.queue = queue
         state = queue.flatMap { model.wallpaperManager.state(for: display.id, queueID: $0.id) }
         playback = model.wallpaperManager.playbackStates[display.id]
+        presentationSource = model.wallpaperManager.displayAssignments
+            .first(where: { $0.id == display.id })?
+            .presentationSource
     }
 
     var isQueueActive: Bool {
         queue != nil && state?.isEnabled == true
     }
 
+    var isQueuePending: Bool {
+        queue != nil && state?.isEnabled != true && presentationSource == .queue
+    }
+
     var sourceTitle: String {
-        if isQueueActive, let queue { return queue.name }
+        if (isQueueActive || isQueuePending), let queue { return queue.name }
         return item?.name ?? "未分配"
     }
 
@@ -104,6 +112,7 @@ struct DisplaySnapshot {
         if isQueueActive, let queue, let state {
             return "队列 \(state.currentIndex + 1)/\(queue.wallpaperIDs.count)"
         }
+        if isQueuePending { return "队列待应用" }
         if item != nil { return "固定壁纸" }
         return "尚未分配壁纸或队列"
     }
@@ -115,7 +124,10 @@ private struct DisplayStatusCard: View {
     let snapshot: DisplaySnapshot
 
     private var isPlaying: Bool {
-        snapshot.playback?.isPlaying == true
+        if snapshot.isQueueActive, let state = snapshot.state {
+            return state.isPlaying
+        }
+        return snapshot.playback?.isPlaying == true
     }
 
     private var isMuted: Bool {
@@ -242,7 +254,12 @@ private struct DisplayStatusCard: View {
 
     @ViewBuilder
     private var controls: some View {
-        if snapshot.item == nil {
+        if snapshot.isQueuePending, let queue = snapshot.queue {
+            Button("应用队列") {
+                _ = model.setActiveQueue(queue, for: display.id)
+            }
+            .buttonStyle(AccentActionButtonStyle(compact: true))
+        } else if snapshot.item == nil {
             Button("分配") {
                 model.destination = .display(display.id)
             }
@@ -253,7 +270,7 @@ private struct DisplayStatusCard: View {
                     model.wallpaperManager.skipToNextQueueItem(displayID: display.id)
                 }
             }
-            if isStatic {
+            if isStatic && !snapshot.isQueueActive {
                 Text("静态")
                     .font(AppTheme.Typography.micro)
                     .foregroundStyle(AppTheme.Palette.textTertiary)

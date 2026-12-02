@@ -382,7 +382,8 @@ public enum DisplayProfileMigrator {
             displayName: displayName,
             isConnected: true,
             wallpaperID: assignment.wallpaperID,
-            applicationState: assignment.applicationState
+            applicationState: assignment.applicationState,
+            presentationSource: assignment.presentationSource
         )
     }
 

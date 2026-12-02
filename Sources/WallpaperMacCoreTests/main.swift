@@ -352,11 +352,37 @@ func testMissingHTMLEntryIsReported() throws {
 
 func testDisplayAssignmentsPersist() throws {
     let fixture = try Fixture()
-    let assignment = DisplayAssignment(id: "display-1", displayName: "外接显示器", isConnected: true, wallpaperID: UUID(), applicationState: .applied)
+    let assignment = DisplayAssignment(
+        id: "display-1",
+        displayName: "外接显示器",
+        isConnected: true,
+        wallpaperID: UUID(),
+        applicationState: .applied,
+        presentationSource: .queue
+    )
     try fixture.store.save(displayAssignments: [assignment])
     let reloaded = WallpaperStore(libraryURL: fixture.library)
 
     try expect(try reloaded.displayAssignments(), equals: [assignment], "display assignments should persist across store instances")
+}
+
+func testDisplayAssignmentPresentationSourceCompatibility() throws {
+    let legacy = Data("""
+    {"id":"display-1","displayName":"显示器","isConnected":true,"wallpaperID":null,"applicationState":"applied"}
+    """.utf8)
+    let decoded = try JSONDecoder().decode(DisplayAssignment.self, from: legacy)
+    try expect(decoded.presentationSource, equals: .fixed, "legacy assignments should default to fixed presentation")
+
+    let assignment = DisplayAssignment(
+        id: "display-2",
+        displayName: "外接显示器",
+        isConnected: true,
+        wallpaperID: UUID(),
+        applicationState: .applied,
+        presentationSource: .queue
+    )
+    let roundTripped = try JSONDecoder().decode(DisplayAssignment.self, from: JSONEncoder().encode(assignment))
+    try expect(roundTripped, equals: assignment, "presentation source should survive Codable round trips")
 }
 
 func testManagedCopyOfNestedHTMLEntryPreservesProjectResources() throws {
@@ -3156,6 +3182,21 @@ func testWorkshopBrowseLanguageAndTagLabels() throws {
         "preset label is localized case-insensitively"
     )
     try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("Everyone", using: chineseLocale),
+        equals: "大众级",
+        "age-rating tags are localized in the detail tag list"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("Other resolution", using: chineseLocale),
+        equals: "其他分辨率",
+        "resolution tags are localized in the detail tag list"
+    )
+    try expect(
+        WorkshopBrowseLanguage.simplifiedChinese.localizedTagTitle("Scene", using: chineseLocale),
+        equals: "场景",
+        "type tags are localized in the detail tag list"
+    )
+    try expect(
         WorkshopBrowseLanguage.simplifiedChinese.kindTitle(.scene, unsupported: "暂不支持", using: englishLocale),
         equals: "场景（暂不支持）",
         "explicit Chinese selection localizes unsupported type labels"
@@ -3430,6 +3471,77 @@ func testWorkshopDownloadQueuePreservesFIFOAndDeduplicates() throws {
     try expect(queue.items.map(\.id), equals: [retry.id, second.id], "retry returns to the front")
     try expect(queue.remove(second.id)?.id, equals: second.id, "queued item can be removed")
     try expect(queue.items.map(\.id), equals: [retry.id], "removal preserves remaining order")
+}
+
+func testWorkshopDownloadQueueKeepsSkippedItemAndFindsNextPending() throws {
+    func item(_ id: String) -> WorkshopBrowseItem {
+        WorkshopBrowseItem(
+            id: id,
+            title: id,
+            previewURL: nil,
+            tags: ["Video"],
+            fileSizeBytes: nil,
+            itemDescription: ""
+        )
+    }
+
+    let skipped = item("100011")
+    let next = item("100012")
+    var queue = WorkshopDownloadQueue()
+    _ = queue.enqueue(skipped)
+    _ = queue.enqueue(next)
+
+    try expect(
+        queue.firstPending(excluding: [skipped.id])?.id,
+        equals: next.id,
+        "scheduler advances past an automatically skipped item"
+    )
+    try expect(
+        queue.items.map(\.id),
+        equals: [skipped.id, next.id],
+        "skipping for scheduling does not remove the item from the queue"
+    )
+}
+
+func testWorkshopDownloadRetryPolicyAllowsThreeRetriesThenSkips() throws {
+    var policy = WorkshopDownloadRetryPolicy()
+    let itemID = "100021"
+
+    try expect(WorkshopDownloadRetryPolicy.defaultRetryLimit, equals: 3, "default automatic retry limit")
+    for retryNumber in 1...3 {
+        try expect(
+            policy.recordFailure(for: itemID),
+            equals: .retry(number: retryNumber),
+            "failure schedules automatic retry \(retryNumber)"
+        )
+        try expect(policy.isAutomaticallySkipped(itemID), equals: false, "item remains retryable")
+    }
+    try expect(
+        policy.recordFailure(for: itemID),
+        equals: .skipAfterExhaustion(retries: 3),
+        "failure after three retries is automatically skipped"
+    )
+    try expect(policy.isAutomaticallySkipped(itemID), equals: true, "exhausted item is excluded from automatic scheduling")
+
+    policy.reset(for: itemID)
+    try expect(policy.retryCount(for: itemID), equals: 0, "manual retry resets automatic retry count")
+    try expect(policy.isAutomaticallySkipped(itemID), equals: false, "manual retry clears automatic skip state")
+
+    let noRetryItemID = "100022"
+    try expect(
+        policy.recordFailure(for: noRetryItemID, maximumRetries: 0),
+        equals: .skipAfterExhaustion(retries: 0),
+        "a zero retry limit immediately skips a failed item"
+    )
+    try expect(policy.isAutomaticallySkipped(noRetryItemID), equals: true, "zero retry limit retains the item as skipped")
+
+    let independentItemID = "100023"
+    try expect(
+        policy.recordFailure(for: independentItemID),
+        equals: .retry(number: 1),
+        "retry counts are tracked independently for each queue item"
+    )
+    try expect(policy.retryCount(for: itemID), equals: 0, "another item's retry does not change the reset item")
 }
 
 func testWorkshopDownloadBatchKeepsPrerequisiteOrderAndDeduplicates() throws {
@@ -4160,6 +4272,7 @@ let tests: [(String, () throws -> Void)] = [
     ("detects nested HTML project", testNestedHTMLProjectIsDetected),
     ("reports missing HTML entry", testMissingHTMLEntryIsReported),
     ("persists display assignments", testDisplayAssignmentsPersist),
+    ("persists display presentation source with legacy fallback", testDisplayAssignmentPresentationSourceCompatibility),
     ("imports HTML project with selected entry", testHTMLProjectImportPersistsSelectedEntry),
     ("prefers declared HTML project entry over error page", testHTMLProjectManifestEntryWinsOverErrorPage),
     ("managed copy preserves nested HTML project resources", testManagedCopyOfNestedHTMLEntryPreservesProjectResources),
@@ -4194,6 +4307,7 @@ let tests: [(String, () throws -> Void)] = [
     ("recovers index from backup without orphan cleanup", testMissingIndexSkipsOrphanCleanupAndRecoversFromBackup),
     ("stale backup recovery never deletes newer assets", testStaleBackupRecoveryDoesNotDeleteNewerAssets),
     ("deduplicates and auto sorts playback queues", testPlaybackQueueDeduplicatesAndAutoSorts),
+    ("reorders existing queue members when automatic sort changes", testPlaybackQueueSortsExistingMembers),
     ("enforces playback queue defaults and overrides", testPlaybackQueueHasDefaultConstraintsAndPerItemOverrides),
     ("persists queue advance mode", testPlaybackQueueAdvanceModeRoundTrips),
     ("maps legacy advance boolean to completion mode", testLegacyPlaybackQueueAdvanceBooleanDecodes),
@@ -4382,6 +4496,8 @@ let tests: [(String, () throws -> Void)] = [
     ("reads Workshop names before detail metadata", testWorkshopBrowseSummariesReadTitlesBeforeDetails),
     ("maps browse item kinds from tags", testWorkshopBrowseItemKindFromTags),
     ("queues workshop downloads in FIFO order", testWorkshopDownloadQueuePreservesFIFOAndDeduplicates),
+    ("retains auto-skipped Workshop items and advances queue", testWorkshopDownloadQueueKeepsSkippedItemAndFindsNextPending),
+    ("automatically retries Workshop failures three times", testWorkshopDownloadRetryPolicyAllowsThreeRetriesThenSkips),
     ("orders and deduplicates Workshop prerequisite batches", testWorkshopDownloadBatchKeepsPrerequisiteOrderAndDeduplicates),
     ("caches Workshop previews with bounded LRU storage", { try runAsyncTest { try await testWorkshopPreviewCachePersistsAndEvictsLeastRecentlyUsed() } }),
     ("retries Workshop preview errors and replaces corrupt cache entries", { try runAsyncTest { try await testWorkshopPreviewCacheRetriesAndReplacesCorruptEntry() } }),
@@ -4849,6 +4965,31 @@ func testPlaybackQueueDeduplicatesAndAutoSorts() throws {
     try expect(sorted.sortMode, equals: .name, "queue should support automatic name sorting")
     sorted.moveWallpaper(from: 0, to: 1)
     try expect(sorted.sortMode, equals: .custom, "manual drag should switch to custom sorting")
+}
+
+func testPlaybackQueueSortsExistingMembers() throws {
+    let zuluID = UUID()
+    let alphaID = UUID()
+    var queue = PlaybackQueue(name: "排序", wallpaperIDs: [zuluID, alphaID])
+    let items = [
+        zuluID: WallpaperItem(
+            id: zuluID,
+            name: "Zulu",
+            type: .image,
+            sourceURL: URL(fileURLWithPath: "/tmp/zulu.png"),
+            storageMode: .externalReference
+        ),
+        alphaID: WallpaperItem(
+            id: alphaID,
+            name: "Alpha",
+            type: .image,
+            sourceURL: URL(fileURLWithPath: "/tmp/alpha.png"),
+            storageMode: .externalReference
+        )
+    ]
+    queue.setSortMode(.name)
+    queue.sortMembers(using: items)
+    try expect(queue.wallpaperIDs, equals: [alphaID, zuluID], "changing automatic sort should reorder the existing full queue")
 }
 
 func testPlaybackQueueHasDefaultConstraintsAndPerItemOverrides() throws {

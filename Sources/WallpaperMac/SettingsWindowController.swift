@@ -73,6 +73,8 @@ private struct SettingsView: View {
     @AppStorage(SettingsKey.lockScreenSyncEnabled) private var lockScreenSyncEnabled = false
     @AppStorage(SettingsKey.workshopBrowseLanguage)
     private var workshopBrowseLanguage = WorkshopBrowseLanguage.system.rawValue
+    @AppStorage(SettingsKey.workshopDownloadRetryLimit)
+    private var workshopDownloadRetryLimit = WorkshopDownloadRetryPolicy.defaultRetryLimit
     @AppStorage(WorkshopPreviewCache.limitMegabytesDefaultsKey)
     private var workshopPreviewCacheLimitMB = WorkshopPreviewCache.defaultLimitMegabytes
     @ObservedObject private var lockScreenService = LockScreenWallpaperService.shared
@@ -473,6 +475,22 @@ private struct SettingsView: View {
                 SteamLoginSheet {}
             }
             .onAppear { Task { await refreshSteamLoginState() } }
+
+            settingsSection("下载队列") {
+                settingsPickerRow(
+                    "最大自动重试次数",
+                    description: "重试次数不含首次下载，默认 3 次。达到上限后跳过并保留该项，可手动重试或取消；设为 0 可关闭自动重试。"
+                ) {
+                    Picker("最大自动重试次数", selection: $workshopDownloadRetryLimit) {
+                        ForEach(0...10, id: \.self) { retries in
+                            Text(retries == 0 ? "不自动重试" : "\(retries) 次")
+                                .tag(retries)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+            }
 
             settingsSection("浏览语言") {
                 settingsPickerRow(
@@ -1162,6 +1180,7 @@ enum SettingsKey {
     static let steamWorkshopAccount = "WallpaperMac.steamWorkshopAccount"
     static let workshopBrowseLanguage = "WallpaperMac.workshopBrowseLanguage"
     static let workshopBrowseCardSize = "WallpaperMac.workshopBrowseCardSize"
+    static let workshopDownloadRetryLimit = "WallpaperMac.workshopDownloadRetryLimit"
 }
 
 extension Notification.Name {

@@ -11,6 +11,12 @@ public struct WorkshopDownloadQueue: Equatable, Sendable {
     public var count: Int { items.count }
     public var first: WorkshopBrowseItem? { items.first }
 
+    /// Returns the first item that is still eligible to start. Automatically
+    /// skipped failures remain in `items` for manual retry or removal.
+    public func firstPending(excluding itemIDs: Set<String> = []) -> WorkshopBrowseItem? {
+        items.first { !itemIDs.contains($0.id) }
+    }
+
     /// Adds an item once, preserving the order in which distinct items arrive.
     @discardableResult
     public mutating func enqueue(_ item: WorkshopBrowseItem) -> Bool {

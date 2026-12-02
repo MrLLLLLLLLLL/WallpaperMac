@@ -348,6 +348,8 @@ struct QueueWorkspaceView: View {
                 VStack(spacing: 0) {
                     ForEach(model.displayService.displays) { display in
                         let isBound = model.queueSlotID(for: display.id, kind: kind) == queue.id
+                        let isCurrentMode = (kind == .hidden) == model.showsHiddenWallpapers
+                        let isActive = model.wallpaperManager.activeQueue(for: display.id)?.id == queue.id
                         HStack(spacing: 8) {
                             Image(systemName: "display")
                                 .font(.system(size: 11, weight: .medium))
@@ -368,8 +370,23 @@ struct QueueWorkspaceView: View {
                                     _ = model.setQueueSlot(kind, queue: queue, for: display.id)
                                 }
                                 .buttonStyle(QuietButtonStyle(compact: true))
+                            } else if isCurrentMode && !isActive && !queue.wallpaperIDs.isEmpty {
+                                Button("应用队列") {
+                                    _ = model.setActiveQueue(queue, for: display.id)
+                                }
+                                .buttonStyle(AccentActionButtonStyle(compact: true))
                             } else {
-                                ThemeStatusDot(color: AppTheme.Palette.applied, size: 4)
+                                if isActive {
+                                    ThemeStatusDot(color: AppTheme.Palette.applied, size: 4)
+                                } else if queue.wallpaperIDs.isEmpty {
+                                    Text("队列为空")
+                                        .font(AppTheme.Typography.micro)
+                                        .foregroundStyle(AppTheme.Palette.textTertiary)
+                                } else {
+                                    Text(isCurrentMode ? "已停止" : "已绑定")
+                                        .font(AppTheme.Typography.micro)
+                                        .foregroundStyle(AppTheme.Palette.textTertiary)
+                                }
                             }
                         }
                         .padding(.horizontal, 10)
@@ -396,7 +413,7 @@ struct QueueWorkspaceView: View {
     private func update(_ queue: PlaybackQueue, _ change: (inout PlaybackQueue) -> Void) {
         var updated = queue
         change(&updated)
-        if !model.wallpaperManager.updateQueue(updated) {
+        if !model.wallpaperManager.updateQueue(updated, items: model.wallpapers) {
             // Surface that the edit did not persist instead of silently doing
             // nothing when queue persistence is blocked or the queue vanished.
             if model.wallpaperManager.isQueuePersistenceBlocked {

@@ -124,6 +124,17 @@ public enum ApplicationState: String, Codable, CaseIterable, Equatable, Sendable
     case disconnected
 }
 
+/// Identifies why a display is showing its current wallpaper.
+///
+/// The wallpaper ID alone is ambiguous: a queue presentation also writes its
+/// current member into the display assignment so the UI can show a preview.
+/// Persisting the source keeps a fixed wallpaper from being mistaken for a
+/// stale queue member after a queue is stopped, edited, or a display reconnects.
+public enum DisplayPresentationSource: String, Codable, CaseIterable, Equatable, Sendable {
+    case fixed
+    case queue
+}
+
 /// Geometry helpers for deciding whether a window rect (Quartz global
 /// coordinates, origin at the main screen's top-left) represents a fullscreen
 /// window on a screen (Cocoa frame, origin at bottom-left). Kept as pure
@@ -162,18 +173,51 @@ public struct DisplayAssignment: Identifiable, Codable, Equatable, Sendable {
     public var isConnected: Bool
     public var wallpaperID: UUID?
     public var applicationState: ApplicationState
+    public var presentationSource: DisplayPresentationSource
+
+    private enum CodingKeys: String, CodingKey {
+        case id, displayName, isConnected, wallpaperID, applicationState, presentationSource
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        isConnected = try container.decode(Bool.self, forKey: .isConnected)
+        wallpaperID = try container.decodeIfPresent(UUID.self, forKey: .wallpaperID)
+        applicationState = try container.decode(ApplicationState.self, forKey: .applicationState)
+        // Older assignment files did not record the presentation source.
+        // Fixed is the safe fallback; an enabled queue still takes precedence
+        // during display reconciliation.
+        presentationSource = try container.decodeIfPresent(
+            DisplayPresentationSource.self,
+            forKey: .presentationSource
+        ) ?? .fixed
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(displayName, forKey: .displayName)
+        try container.encode(isConnected, forKey: .isConnected)
+        try container.encodeIfPresent(wallpaperID, forKey: .wallpaperID)
+        try container.encode(applicationState, forKey: .applicationState)
+        try container.encode(presentationSource, forKey: .presentationSource)
+    }
 
     public init(
         id: String,
         displayName: String,
         isConnected: Bool,
         wallpaperID: UUID? = nil,
-        applicationState: ApplicationState = .idle
+        applicationState: ApplicationState = .idle,
+        presentationSource: DisplayPresentationSource = .fixed
     ) {
         self.id = id
         self.displayName = displayName
         self.isConnected = isConnected
         self.wallpaperID = wallpaperID
         self.applicationState = applicationState
+        self.presentationSource = presentationSource
     }
 }

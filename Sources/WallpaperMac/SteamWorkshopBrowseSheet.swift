@@ -50,8 +50,75 @@ private enum WorkshopBrowseCardSize: String, CaseIterable, Identifiable {
     }
 }
 
+/// Wraps static Workshop tag chips across multiple rows in the narrow detail
+/// inspector without clipping long labels.
+private struct WorkshopTagFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        arrange(width: proposal.width, subviews: subviews).size
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let width = proposal.width ?? bounds.width
+        let result = arrange(width: width, subviews: subviews)
+        for (index, frame) in result.frames.enumerated() {
+            subviews[index].place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    private func arrange(
+        width: CGFloat?,
+        subviews: Subviews
+    ) -> (size: CGSize, frames: [CGRect]) {
+        let limit = width ?? .infinity
+        let measurementWidth = limit.isFinite ? limit : nil
+        var frames: [CGRect] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maximumRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let measured = subview.sizeThatFits(
+                ProposedViewSize(width: measurementWidth, height: nil)
+            )
+            if x > 0 && x + measured.width > limit {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            frames.append(
+                CGRect(x: x, y: y, width: measured.width, height: measured.height)
+            )
+            x += measured.width + spacing
+            rowHeight = max(rowHeight, measured.height)
+            maximumRowWidth = max(maximumRowWidth, x - spacing)
+        }
+
+        let resolvedWidth = limit.isFinite ? limit : maximumRowWidth
+        return (
+            CGSize(width: resolvedWidth, height: y + rowHeight),
+            frames
+        )
+    }
+}
+
 /// Browse the Wallpaper Engine Workshop with preview tiles, then download and
-/// import a selected video/web item. Browsing is anonymous; the login sheet
+/// import a selected video item. Browsing is anonymous; the login sheet
 /// appears only when a download needs a Steam session.
 struct SteamWorkshopBrowseSheet: View {
     @Environment(\.locale) private var systemLocale
@@ -62,6 +129,8 @@ struct SteamWorkshopBrowseSheet: View {
     private var workshopBrowseLanguageRawValue = WorkshopBrowseLanguage.system.rawValue
     @AppStorage(SettingsKey.workshopBrowseCardSize)
     private var workshopCardSizeRawValue = WorkshopBrowseCardSize.small.rawValue
+    @AppStorage(SettingsKey.workshopDownloadRetryLimit)
+    private var workshopDownloadRetryLimit = WorkshopDownloadRetryPolicy.defaultRetryLimit
     @State private var searchText = ""
     @State private var selectedAgeRatings: Set<WorkshopAgeRating> = []
     @State private var selectedPresetFilter: WorkshopPresetFilter = .all
@@ -93,7 +162,6 @@ struct SteamWorkshopBrowseSheet: View {
     /// Set when the login sheet finishes: success continues the pending download;
     /// cancel/close only dismisses the login sheet, leaving browse open.
     @State private var loginSheetCompleted = false
-    @State private var loginSheetCancelled = false
     @State private var pendingDownloadItem: WorkshopBrowseItem?
     /// Recovery retries only after an explicit login success, never a stale session marker.
     @State private var isSessionRecoveryLogin = false
@@ -104,18 +172,21 @@ struct SteamWorkshopBrowseSheet: View {
     @State private var isDownloadCancelling = false
     @State private var downloadFailures: [String: DownloadFailurePresentation] = [:]
     @State private var cancelledDownloadItemIDs: Set<String> = []
+    @State private var downloadRetryPolicy = WorkshopDownloadRetryPolicy()
     @State private var activeDownloadItem: WorkshopBrowseItem?
     @State private var downloadQueue = WorkshopDownloadQueue()
     @State private var pausedDownloadItemID: String?
     @State private var queueNeedsLogin = false
     @State private var isDownloadQueueExpanded = false
     @State private var downloadTask: Task<Void, Never>?
+    @State private var automaticRetryTask: Task<Void, Never>?
+    @State private var automaticRetryItemID: String?
     @State private var isClosing = false
     @State private var searchDebounce: Task<Void, Never>?
     @State private var isCompactDetailPresented = false
     @State private var pendingNavigationDestination: SidebarDestination?
 
-    private enum DownloadRecovery {
+    private enum DownloadRecovery: Equatable {
         case relogin
         case retry
         case networkAndRetry
@@ -133,6 +204,20 @@ struct SteamWorkshopBrowseSheet: View {
 
     private var workshopCardSize: WorkshopBrowseCardSize {
         WorkshopBrowseCardSize(rawValue: workshopCardSizeRawValue) ?? .small
+    }
+
+    private var configuredDownloadRetryLimit: Int {
+        min(10, max(0, workshopDownloadRetryLimit))
+    }
+
+    private var automaticallySkippedDownloadIDs: Set<String> {
+        Set(downloadQueue.items.compactMap { item in
+            downloadRetryPolicy.isAutomaticallySkipped(item.id) ? item.id : nil
+        })
+    }
+
+    private var nextRunnableDownloadItem: WorkshopBrowseItem? {
+        downloadQueue.firstPending(excluding: automaticallySkippedDownloadIDs)
     }
 
     private var activeFilterCount: Int {
@@ -234,10 +319,8 @@ struct SteamWorkshopBrowseSheet: View {
         .sheet(isPresented: $showDownloadLogin, onDismiss: {
             Task { @MainActor in
                 let succeeded = loginSheetCompleted
-                let cancelled = loginSheetCancelled
                 let wasRecovery = isSessionRecoveryLogin
                 loginSheetCompleted = false
-                loginSheetCancelled = false
                 isSessionRecoveryLogin = false
                 if wasRecovery {
                     // Session-expiry recovery: only an explicit login success
@@ -245,40 +328,35 @@ struct SteamWorkshopBrowseSheet: View {
                     // cancel/orphaned dismissal keeps the error view visible.
                     if succeeded, let item = pendingDownloadItem {
                         pendingDownloadItem = nil
-                        downloadQueue.remove(item.id)
-                        downloadFailures[item.id] = nil
-                        pausedDownloadItemID = nil
-                        queueNeedsLogin = false
-                        startDownload(item)
+                        retryDownload(item)
                     } else {
+                        let item = pendingDownloadItem
                         pendingDownloadItem = nil
+                        if let item,
+                           !downloadRetryPolicy.isAutomaticallySkipped(item.id) {
+                            pausedDownloadItemID = item.id
+                        }
                     }
                     return
                 }
                 let loggedIn = await loginService.isLoggedIn
                 if succeeded || loggedIn, let item = pendingDownloadItem {
                     pendingDownloadItem = nil
-                    downloadQueue.remove(item.id)
-                    queueNeedsLogin = false
-                    startDownload(item)
+                    retryDownload(item)
                 } else {
                     // Cancel or failed login: keep the browse sheet open and
                     // clear only the pending download.
                     pendingDownloadItem = nil
-                    if cancelled {
-                        downloadProgress = nil
-                        queueNeedsLogin = !downloadQueue.isEmpty
-                    }
+                    downloadProgress = nil
+                    queueNeedsLogin = nextRunnableDownloadItem != nil
                 }
             }
         }) {
             SteamLoginSheet(
                 onLoggedIn: {
                     loginSheetCompleted = true
-                    loginSheetCancelled = false
                 },
                 onCancelled: {
-                    loginSheetCancelled = true
                     loginSheetCompleted = false
                 }
             )
@@ -862,6 +940,14 @@ struct SteamWorkshopBrowseSheet: View {
                     Text("需要登录")
                         .font(AppTheme.Typography.micro.weight(.semibold))
                         .foregroundStyle(AppTheme.Palette.warning)
+                } else if automaticRetryItemID != nil {
+                    Text("自动重试中")
+                        .font(AppTheme.Typography.micro.weight(.semibold))
+                        .foregroundStyle(AppTheme.Palette.warning)
+                } else if !automaticallySkippedDownloadIDs.isEmpty {
+                    Text("已跳过 \(automaticallySkippedDownloadIDs.count) 项")
+                        .font(AppTheme.Typography.micro.weight(.semibold))
+                        .foregroundStyle(AppTheme.Palette.textSecondary)
                 }
                 Spacer(minLength: 4)
                 if !downloadQueue.isEmpty {
@@ -883,7 +969,7 @@ struct SteamWorkshopBrowseSheet: View {
                 .foregroundStyle(AppTheme.Palette.accent)
                 .accessibilityLabel(isDownloadQueueExpanded ? "收起下载队列" : "展开下载队列")
                 .accessibilityValue(isDownloadQueueExpanded ? "已展开" : "已折叠")
-                .help("队列按加入顺序逐项下载；失败时可重试或跳过后继续。")
+                .help("队列按加入顺序逐项下载；失败后按设置自动重试，达到上限后保留项目并继续。")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -926,6 +1012,8 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func activeDownloadQueueRow(_ item: WorkshopBrowseItem) -> some View {
         let progress = downloadProgress ?? WorkshopDownloadProgress(stage: .preparing, itemID: item.id)
+        let retryCount = downloadRetryPolicy.retryCount(for: item.id)
+        let attemptTitle = retryCount == 0 ? downloadStageTitle(progress) : "自动重试第 \(retryCount) 次 · \(downloadStageTitle(progress))"
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 8) {
                 ProgressView()
@@ -936,7 +1024,7 @@ struct SteamWorkshopBrowseSheet: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(AppTheme.Palette.text)
                         .lineLimit(1)
-                    Text("第 1 / \(downloadQueue.count + 1) 项 · \(downloadStageTitle(progress))")
+                    Text("第 1 / \(downloadQueue.count + 1) 项 · \(attemptTitle)")
                         .font(AppTheme.Typography.micro)
                         .foregroundStyle(AppTheme.Palette.textSecondary)
                         .lineLimit(1)
@@ -967,7 +1055,7 @@ struct SteamWorkshopBrowseSheet: View {
         let failure = downloadFailures[item.id]
         let isPaused = pausedDownloadItemID == item.id
         let isCheckingLogin = isCheckingDownloadLogin && pendingDownloadItem?.id == item.id
-        let needsLogin = queueNeedsLogin && downloadQueue.first?.id == item.id
+        let needsLogin = queueNeedsLogin && nextRunnableDownloadItem?.id == item.id
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {
@@ -991,9 +1079,15 @@ struct SteamWorkshopBrowseSheet: View {
                     .font(AppTheme.Typography.micro)
                     .foregroundStyle(AppTheme.Palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                queueFailureActions(failure, item: item)
+                if needsLogin {
+                    Button("登录并继续队列") { beginQueuedDownloadLogin(for: item) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                } else {
+                    queueFailureActions(failure, item: item)
+                }
             } else if needsLogin {
-                Button("登录并开始队列") { beginQueuedDownloadLogin() }
+                Button("登录并开始队列") { beginQueuedDownloadLogin(for: item) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             } else {
@@ -1017,51 +1111,96 @@ struct SteamWorkshopBrowseSheet: View {
         isCheckingLogin: Bool,
         isPaused: Bool
     ) -> String {
-        if let failure { return "\(failure.title) · 队列已暂停" }
+        if downloadRetryPolicy.isAutomaticallySkipped(item.id) {
+            return "已跳过 · 保留在队列中"
+        }
+        if automaticRetryItemID == item.id {
+            return "自动重试第 \(downloadRetryPolicy.retryCount(for: item.id))/\(configuredDownloadRetryLimit) 次即将开始"
+        }
         if isCheckingLogin { return "正在检查 Steam 登录状态…" }
+        if queueNeedsLogin && nextRunnableDownloadItem?.id == item.id { return "等待 Steam 登录" }
+        if let failure { return "\(failure.title) · 队列已暂停" }
         if isPaused { return "队列已暂停" }
-        if queueNeedsLogin && downloadQueue.first?.id == item.id { return "等待 Steam 登录" }
         if pausedDownloadItemID != nil { return "等待前项重试或跳过后继续" }
+        if automaticRetryItemID != nil { return "等待自动重试完成后继续" }
         return "排队第 \(position) / \(downloadQueue.count + (isDownloading ? 1 : 0)) 项 · 依次下载"
     }
 
     @ViewBuilder
     private func queueFailureActions(_ failure: DownloadFailurePresentation, item: WorkshopBrowseItem) -> some View {
-        switch failure.recovery {
-        case .relogin:
+        if automaticRetryItemID == item.id {
             HStack(spacing: 6) {
-                Button("重新登录并重试") { beginDownloadRecoveryLogin(for: item) }
+                Button("立即重试") { retryDownload(item) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                Button("跳过并继续") { skipFailedDownload(item) }
+                if failure.recovery == .networkAndRetry {
+                    Button("网络设置", action: openNetworkSettings)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                Button("取消下载") { removeQueuedDownload(item) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-        case .retry:
+        } else if downloadRetryPolicy.isAutomaticallySkipped(item.id) {
             HStack(spacing: 6) {
-                Button("重试并继续") { retryDownload(item) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                Button("跳过并继续") { skipFailedDownload(item) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-        case .networkAndRetry:
-            HStack(spacing: 6) {
-                Button("重试并继续") { retryDownload(item) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                Button("网络设置", action: openNetworkSettings)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                Button("跳过") { skipFailedDownload(item) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-        case .none:
-            Button("跳过并继续队列") { skipFailedDownload(item) }
-                .buttonStyle(.bordered)
+                Button(failure.recovery == .relogin ? "重新登录并重试" : "手动重试") {
+                    if failure.recovery == .relogin {
+                        beginDownloadRecoveryLogin(for: item)
+                    } else {
+                        retryDownload(item)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(failure.recovery == .relogin && (isDownloading || isCheckingDownloadLogin))
+                if failure.recovery == .networkAndRetry {
+                    Button("网络设置", action: openNetworkSettings)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                Button("取消下载") { removeQueuedDownload(item) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("取消并从队列移除 \(item.title)")
+            }
+        } else {
+            switch failure.recovery {
+            case .relogin:
+                HStack(spacing: 6) {
+                    Button("重新登录并重试") { beginDownloadRecoveryLogin(for: item) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    Button("跳过并继续") { skipFailedDownload(item) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            case .retry:
+                HStack(spacing: 6) {
+                    Button("重试并继续") { retryDownload(item) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    Button("跳过并继续") { skipFailedDownload(item) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            case .networkAndRetry:
+                HStack(spacing: 6) {
+                    Button("重试并继续") { retryDownload(item) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    Button("网络设置", action: openNetworkSettings)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    Button("跳过") { skipFailedDownload(item) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            case .none:
+                Button("跳过并继续队列") { skipFailedDownload(item) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
         }
     }
 
@@ -1497,6 +1636,8 @@ struct SteamWorkshopBrowseSheet: View {
                         }
                     }
 
+                    detailTagSection(item)
+
                     VStack(alignment: .leading, spacing: 7) {
                         Text("工坊 ID")
                             .font(.caption)
@@ -1571,8 +1712,8 @@ struct SteamWorkshopBrowseSheet: View {
                         Label("排队第 \(queuePosition) 项", systemImage: "clock")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(AppTheme.Palette.accent)
-                        if queueNeedsLogin, downloadQueue.first?.id == item.id {
-                            Button("登录并开始队列") { beginQueuedDownloadLogin() }
+                        if queueNeedsLogin, nextRunnableDownloadItem?.id == item.id {
+                            Button("登录并开始队列") { beginQueuedDownloadLogin(for: item) }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                         } else {
@@ -1632,6 +1773,57 @@ struct SteamWorkshopBrowseSheet: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func detailTagSection(_ item: WorkshopBrowseItem) -> some View {
+        let tags = uniqueDetailTags(item.tags)
+        return VStack(alignment: .leading, spacing: 7) {
+            Text("标签")
+                .font(.caption)
+                .foregroundStyle(AppTheme.Palette.textTertiary)
+
+            if tags.isEmpty {
+                Text(item.metadataLoaded ? "暂无标签" : "正在读取标签…")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+            } else {
+                WorkshopTagFlowLayout(spacing: 6) {
+                    ForEach(tags, id: \.self) { tag in
+                        detailTagChip(tag)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("标签")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func detailTagChip(_ tag: String) -> some View {
+        let title = workshopBrowseLanguage.localizedTagTitle(tag)
+        return Text(title)
+            .font(.caption)
+            .foregroundStyle(AppTheme.Palette.textSecondary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(AppTheme.Palette.raised, in: Capsule())
+            .overlay {
+                Capsule()
+                    .stroke(AppTheme.Palette.hairline, lineWidth: 1)
+            }
+            .accessibilityLabel(title)
+    }
+
+    private func uniqueDetailTags(_ tags: [String]) -> [String] {
+        var seen = Set<String>()
+        return tags.filter { tag in
+            let key = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { return false }
+            return seen.insert(key).inserted
+        }
     }
 
     private func readableDescription(_ source: String) -> String {
@@ -1767,33 +1959,41 @@ struct SteamWorkshopBrowseSheet: View {
                 .font(.caption)
                 .foregroundStyle(AppTheme.Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-            switch failure.recovery {
-            case .relogin:
-                Button("重新登录并重试") {
-                    beginDownloadRecoveryLogin(for: item)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            case .retry:
-                Button("重试下载") { retryDownload(item) }
+            if queueNeedsLogin && nextRunnableDownloadItem?.id == item.id {
+                Button("登录并继续队列") { beginQueuedDownloadLogin(for: item) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-            case .networkAndRetry:
-                HStack(spacing: 8) {
+            } else if automaticRetryItemID == item.id || downloadRetryPolicy.isAutomaticallySkipped(item.id) {
+                queueFailureActions(failure, item: item)
+            } else {
+                switch failure.recovery {
+                case .relogin:
+                    Button("重新登录并重试") {
+                        beginDownloadRecoveryLogin(for: item)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                case .retry:
                     Button("重试下载") { retryDownload(item) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                    Button("网络设置", action: openNetworkSettings)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                case .networkAndRetry:
+                    HStack(spacing: 8) {
+                        Button("重试下载") { retryDownload(item) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button("网络设置", action: openNetworkSettings)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                case .none:
+                    EmptyView()
                 }
-            case .none:
-                EmptyView()
+                Button("跳过此项并继续队列") { skipFailedDownload(item) }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.Palette.accent)
             }
-            Button("跳过此项并继续队列") { skipFailedDownload(item) }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(AppTheme.Palette.accent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -2070,6 +2270,8 @@ struct SteamWorkshopBrowseSheet: View {
         guard activeDownloadItem?.id != item.id,
               pendingDownloadItem?.id != item.id,
               !downloadQueue.contains(item.id) else { return }
+        cancelAutomaticRetry(for: item.id)
+        downloadRetryPolicy.reset(for: item.id)
         downloadFailures[item.id] = nil
         cancelledDownloadItemIDs.remove(item.id)
         downloadQueue.enqueue(item)
@@ -2083,11 +2285,15 @@ struct SteamWorkshopBrowseSheet: View {
               !isCheckingDownloadLogin,
               pendingDownloadItem == nil,
               pausedDownloadItemID == nil,
+              automaticRetryTask == nil,
+              automaticRetryItemID == nil,
               !queueNeedsLogin,
-              let item = downloadQueue.first else { return }
+              let item = nextRunnableDownloadItem else { return }
 
         if isDownloaded(item) {
-            downloadQueue.dequeueFirst()
+            downloadQueue.remove(item.id)
+            downloadFailures[item.id] = nil
+            downloadRetryPolicy.reset(for: item.id)
             startNextQueuedDownload()
             return
         }
@@ -2105,7 +2311,6 @@ struct SteamWorkshopBrowseSheet: View {
             } else {
                 // Gate only the first item; the rest of the FIFO remains queued.
                 loginSheetCompleted = false
-                loginSheetCancelled = false
                 isSessionRecoveryLogin = false
                 showDownloadLogin = true
             }
@@ -2142,9 +2347,12 @@ struct SteamWorkshopBrowseSheet: View {
                 switch result.requestedPlan {
                 case .video, .webProject, .webPreset:
                     activeDownloadItem = nil
+                    downloadFailures[item.id] = nil
+                    downloadRetryPolicy.reset(for: item.id)
                     startNextQueuedDownload()
                 case .unsupported(let reason):
                     activeDownloadItem = nil
+                    downloadRetryPolicy.reset(for: item.id)
                     downloadQueue.enqueueFirst(item)
                     pausedDownloadItemID = item.id
                     downloadFailures[item.id] = DownloadFailurePresentation(
@@ -2172,6 +2380,7 @@ struct SteamWorkshopBrowseSheet: View {
     private func finishDownloadCancellation() {
         if let itemID = activeDownloadItem?.id {
             cancelledDownloadItemIDs.insert(itemID)
+            downloadRetryPolicy.reset(for: itemID)
         }
         isDownloading = false
         isDownloadCancelling = false
@@ -2184,6 +2393,31 @@ struct SteamWorkshopBrowseSheet: View {
         }
     }
 
+    private func scheduleAutomaticRetry(for item: WorkshopBrowseItem, retryNumber: Int) {
+        cancelAutomaticRetry()
+        automaticRetryItemID = item.id
+        let delaySeconds = min(3, max(1, retryNumber))
+        automaticRetryTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            } catch {
+                return
+            }
+            guard !isClosing, automaticRetryItemID == item.id else { return }
+            automaticRetryTask = nil
+            automaticRetryItemID = nil
+            startNextQueuedDownload()
+        }
+    }
+
+    private func cancelAutomaticRetry(for itemID: String? = nil) {
+        guard let scheduledItemID = automaticRetryItemID,
+              itemID == nil || itemID == scheduledItemID else { return }
+        automaticRetryTask?.cancel()
+        automaticRetryTask = nil
+        automaticRetryItemID = nil
+    }
+
     private func finishDownloadFailure(_ item: WorkshopBrowseItem, error: Error) {
         isDownloading = false
         isDownloadCancelling = false
@@ -2193,17 +2427,32 @@ struct SteamWorkshopBrowseSheet: View {
         activeDownloadItem = nil
         guard !isClosing else { return }
         downloadQueue.enqueueFirst(item)
-        pausedDownloadItemID = item.id
         downloadFailures[item.id] = downloadFailurePresentation(for: error)
+        pausedDownloadItemID = nil
+        queueNeedsLogin = false
+
+        switch downloadRetryPolicy.recordFailure(
+            for: item.id,
+            maximumRetries: configuredDownloadRetryLimit
+        ) {
+        case .retry(let number):
+            scheduleAutomaticRetry(for: item, retryNumber: number)
+        case .skipAfterExhaustion:
+            cancelAutomaticRetry(for: item.id)
+            startNextQueuedDownload()
+        }
     }
 
     private func retryDownload(_ item: WorkshopBrowseItem) {
         selected = item
+        cancelAutomaticRetry(for: item.id)
+        downloadRetryPolicy.reset(for: item.id)
         downloadFailures[item.id] = nil
         cancelledDownloadItemIDs.remove(item.id)
         if downloadQueue.contains(item.id) {
-            pausedDownloadItemID = nil
-            queueNeedsLogin = false
+            downloadQueue.enqueueFirst(item)
+            if pausedDownloadItemID == item.id { pausedDownloadItemID = nil }
+            if queueNeedsLogin, nextRunnableDownloadItem?.id == item.id { queueNeedsLogin = false }
             startNextQueuedDownload()
         } else {
             download(item)
@@ -2211,43 +2460,63 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func beginDownloadRecoveryLogin(for item: WorkshopBrowseItem) {
+        cancelAutomaticRetry(for: item.id)
+        if !downloadRetryPolicy.isAutomaticallySkipped(item.id) {
+            pausedDownloadItemID = item.id
+        }
         pendingDownloadItem = item
         isSessionRecoveryLogin = true
         loginSheetCompleted = false
-        loginSheetCancelled = false
         showDownloadLogin = true
     }
 
-    private func beginQueuedDownloadLogin() {
-        guard let item = downloadQueue.first else { return }
+    private func beginQueuedDownloadLogin(for item: WorkshopBrowseItem) {
+        guard nextRunnableDownloadItem?.id == item.id else { return }
         pendingDownloadItem = item
         isSessionRecoveryLogin = false
         loginSheetCompleted = false
-        loginSheetCancelled = false
         showDownloadLogin = true
     }
 
     private func skipFailedDownload(_ item: WorkshopBrowseItem) {
         downloadQueue.remove(item.id)
+        cancelAutomaticRetry(for: item.id)
+        downloadRetryPolicy.reset(for: item.id)
         downloadFailures[item.id] = nil
-        pausedDownloadItemID = nil
-        queueNeedsLogin = false
+        if pausedDownloadItemID == item.id { pausedDownloadItemID = nil }
+        if downloadQueue.isEmpty || nextRunnableDownloadItem == nil { queueNeedsLogin = false }
         startNextQueuedDownload()
     }
 
     private func removeQueuedDownload(_ item: WorkshopBrowseItem) {
         downloadQueue.remove(item.id)
+        cancelAutomaticRetry(for: item.id)
+        downloadRetryPolicy.reset(for: item.id)
+        downloadFailures[item.id] = nil
+        cancelledDownloadItemIDs.remove(item.id)
+        if pendingDownloadItem?.id == item.id {
+            pendingDownloadItem = nil
+            isCheckingDownloadLogin = false
+            showDownloadLogin = false
+        }
         if pausedDownloadItemID == item.id {
             pausedDownloadItemID = nil
-            downloadFailures[item.id] = nil
         }
-        if downloadQueue.isEmpty { queueNeedsLogin = false }
+        if downloadQueue.isEmpty || nextRunnableDownloadItem == nil { queueNeedsLogin = false }
         startNextQueuedDownload()
     }
 
     private func clearPendingDownloadQueue() {
         for item in downloadQueue.items {
             downloadFailures[item.id] = nil
+            downloadRetryPolicy.reset(for: item.id)
+            cancelledDownloadItemIDs.remove(item.id)
+        }
+        cancelAutomaticRetry()
+        if let pendingDownloadItem, downloadQueue.contains(pendingDownloadItem.id) {
+            self.pendingDownloadItem = nil
+            isCheckingDownloadLogin = false
+            showDownloadLogin = false
         }
         downloadQueue.removeAll()
         pausedDownloadItemID = nil
@@ -2297,9 +2566,13 @@ struct SteamWorkshopBrowseSheet: View {
         searchDebounce?.cancel()
         browseTask?.cancel()
         prefetchTask?.cancel()
+        cancelAutomaticRetry()
         isCheckingDownloadLogin = false
         pendingDownloadItem = nil
         downloadQueue.removeAll()
+        downloadRetryPolicy.resetAll()
+        pausedDownloadItemID = nil
+        queueNeedsLogin = false
         cancelDownload()
     }
 

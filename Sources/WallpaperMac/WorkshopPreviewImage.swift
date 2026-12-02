@@ -13,7 +13,8 @@ struct WorkshopPreviewImage: View {
             if let image {
                 Image(nsImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if url != nil && !failed {
                 ProgressView().controlSize(.small)
             } else {
