@@ -82,6 +82,12 @@ public struct WorkshopDownloadResult: Equatable, Sendable {
 /// → (optional) SteamCMD install → download → plan import.
 /// All steps are injectable so tests can drive the flow without Steam.
 public actor WorkshopDownloadCoordinator {
+    private enum StagingDisposition: Equatable {
+        case retainForResume
+        case discard
+        case keepForImport
+    }
+
     public enum Phase: Equatable, Sendable {
         case resolving
         case fetchingMetadata
@@ -247,32 +253,35 @@ public actor WorkshopDownloadCoordinator {
         }
         try Task.checkCancellation()
 
-        // Fresh staging per item so a previous partial cannot masquerade.
-        // Login cache lives in the persistent Steam home, NOT here — a failed
-        // download must not discard a valid session, and a successful one
-        // must not leave workshop bytes next to credentials.
+        // Per-item staging persists across failed attempts so SteamCMD can
+        // reuse its download and .patch state. Login cache remains separate.
         let stagingRoot = context.stagingDirectory
             .appendingPathComponent(itemID, isDirectory: true)
-        if fileManager.fileExists(atPath: stagingRoot.path) {
-            try? fileManager.removeItem(at: stagingRoot)
-        }
         try fileManager.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: context.steamHomeDirectory, withIntermediateDirectories: true)
-
-        // Every exit except a supported plan removes this item's staging.
-        // The flag flips only after planning succeeds and the plan is supported.
-        var preserveStaging = false
-        defer {
-            if !preserveStaging {
-                try? fileManager.removeItem(at: stagingRoot)
-            }
-        }
 
         let command = SteamCMDCommand(
             account: credentials.username,
             itemID: itemID,
             forceInstallDirectory: stagingRoot.path
         )
+        let isResuming = command.hasResumableState(fileManager: fileManager)
+
+        var stagingDisposition = StagingDisposition.retainForResume
+        defer {
+            let shouldDiscard: Bool
+            switch stagingDisposition {
+            case .retainForResume:
+                shouldDiscard = !command.hasResumableState(fileManager: fileManager)
+            case .discard:
+                shouldDiscard = true
+            case .keepForImport:
+                shouldDiscard = false
+            }
+            if shouldDiscard {
+                try? fileManager.removeItem(at: stagingRoot)
+            }
+        }
 
         let environment: [String: String] = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -287,7 +296,11 @@ public actor WorkshopDownloadCoordinator {
             withIntermediateDirectories: true
         )
 
-        onPhase?(.downloading(itemID: itemID, status: "启动 SteamCMD…", fraction: nil))
+        onPhase?(.downloading(
+            itemID: itemID,
+            status: isResuming ? "发现未完成的下载，正在尝试续传…" : "启动 SteamCMD…",
+            fraction: nil
+        ))
         let session = SteamCMDSession(executable: executable)
         let result = try await session.run(
             command: command,
@@ -305,6 +318,10 @@ public actor WorkshopDownloadCoordinator {
         guard let downloaded = result.downloadedDirectory else {
             throw SteamCMDFailure.loggedInButDownloadFailed("未找到下载内容")
         }
+
+        // A completed but unsupported item should be discarded; supported
+        // video content switches to keepForImport below.
+        stagingDisposition = .discard
 
         onPhase?(.planning(itemID: itemID))
         let manifestURL = downloaded.appendingPathComponent("project.json")
@@ -337,7 +354,7 @@ public actor WorkshopDownloadCoordinator {
         switch planned {
         case .video:
             plan = planned
-            preserveStaging = true
+            stagingDisposition = .keepForImport
         case .webProject(_, _, _), .webPreset(_, _, _, _, _, _):
             plan = .unsupported(.videoProjectsOnly)
         case .unsupported:
@@ -346,7 +363,7 @@ public actor WorkshopDownloadCoordinator {
         return ResolvedDownload(
             plan: plan,
             prerequisites: [],
-            stagingItemIDs: preserveStaging ? [itemID] : [],
+            stagingItemIDs: stagingDisposition == .keepForImport ? [itemID] : [],
             isExisting: false
         )
     }
@@ -406,6 +423,8 @@ public actor WorkshopDownloadCoordinator {
 
     /// Removes the per-item staging folder after a successful library import.
     public func cleanupStaging(itemID: String, context: Context) {
+        guard itemID.count >= 6, itemID.count <= 20,
+              itemID.allSatisfy({ $0.isASCII && $0.isNumber }) else { return }
         let stagingRoot = context.stagingDirectory.appendingPathComponent(itemID, isDirectory: true)
         try? fileManager.removeItem(at: stagingRoot)
     }

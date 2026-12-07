@@ -198,6 +198,7 @@ final class LibraryViewModel: ObservableObject {
     let wallpaperManager = WallpaperManager()
     private var settingsObserver: NSObjectProtocol?
     private var migrationRequestObserver: NSObjectProtocol?
+    private var librarySelectionRequestObserver: NSObjectProtocol?
     private var statusBarObservers: [NSObjectProtocol] = []
     private var observationCancellables = Set<AnyCancellable>()
     private let libraryAccess: WallpaperLibraryAccess
@@ -297,6 +298,15 @@ final class LibraryViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.chooseLibraryForMigration()
+            }
+        }
+        librarySelectionRequestObserver = NotificationCenter.default.addObserver(
+            forName: .wallpaperMacRequestLibrarySelection,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.chooseExistingLibrary()
             }
         }
         let center = NotificationCenter.default
@@ -415,6 +425,9 @@ final class LibraryViewModel: ObservableObject {
         }
         if let migrationRequestObserver {
             NotificationCenter.default.removeObserver(migrationRequestObserver)
+        }
+        if let librarySelectionRequestObserver {
+            NotificationCenter.default.removeObserver(librarySelectionRequestObserver)
         }
         statusBarObservers.forEach(NotificationCenter.default.removeObserver)
         metadataEnrichmentTask?.cancel()
@@ -990,6 +1003,14 @@ final class LibraryViewModel: ObservableObject {
 
     private lazy var steamWorkshopCoordinator = WorkshopDownloadCoordinator()
 
+    func discardSteamWorkshopStaging(itemID: String) async {
+        let context = WorkshopDownloadCoordinator.Context(
+            rootDirectory: WorkshopDownloadCoordinator.defaultRootDirectory(),
+            credentials: nil
+        )
+        await steamWorkshopCoordinator.cleanupStaging(itemID: itemID, context: context)
+    }
+
     /// Anonymous metadata lookup; returns nil when the text is not a link.
     func resolveSteamWorkshopLink(_ raw: String) async throws -> WorkshopMetadata? {
         try await steamWorkshopCoordinator.resolveAndFetch(rawLink: raw)
@@ -1405,6 +1426,94 @@ final class LibraryViewModel: ObservableObject {
         panel.directoryURL = libraryURL.deletingLastPathComponent()
         guard panel.runModal() == .OK, let url = panel.url else { return }
         migrateLibrary(to: url)
+    }
+
+    func chooseExistingLibrary() {
+        guard !isMigratingLibrary else { return }
+        guard !isImporting, !isImportInspectionInProgress else {
+            lastError = "请先完成当前导入，再切换壁纸库。"
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "选择壁纸库"
+        panel.message = "选择一个已有的 WallpaperMac 壁纸库文件夹。应用会切换到该库，不会迁移或删除当前库。"
+        panel.prompt = "选择壁纸库"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = libraryURL.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let hasSecurityScope = url.startAccessingSecurityScopedResource()
+        defer {
+            if hasSecurityScope {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        selectExistingLibrary(at: url)
+    }
+
+    func selectExistingLibrary(at url: URL) {
+        guard !isMigratingLibrary else { return }
+        guard !isImporting, !isImportInspectionInProgress else {
+            lastError = "请先完成当前导入，再切换壁纸库。"
+            return
+        }
+        let normalizedURL = url.standardizedFileURL
+        guard !Self.isTemporaryLibraryURL(normalizedURL) else {
+            lastError = "不能使用临时目录作为壁纸库：\(normalizedURL.path)。请选择长期保存的位置。"
+            return
+        }
+        guard normalizedURL != libraryURL.standardizedFileURL else { return }
+        guard let validationError = Self.existingLibraryValidationError(at: normalizedURL) else {
+            guard setLibraryURL(normalizedURL) else { return }
+            showToast("已切换壁纸库")
+            return
+        }
+        lastError = validationError
+    }
+
+    private static func existingLibraryValidationError(at url: URL) -> String? {
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return "所选位置不是现有文件夹：\(url.path)"
+        }
+        guard fileManager.isReadableFile(atPath: url.path) else {
+            return "无法读取所选文件夹：\(url.path)"
+        }
+
+        let libraryMarkers = [
+            "wallpapers.json",
+            "wallpapers.json.bak",
+            "Assets",
+            "Thumbnails",
+            "playback-queues.json",
+            "display-playback-bindings.json",
+            "display-assignments.json",
+            "display-profiles.json",
+            "wallpaper-groups.json",
+            "hidden-wallpapers-lock.json",
+            "display-queues.migrated"
+        ]
+        guard libraryMarkers.contains(where: { fileManager.fileExists(atPath: url.appendingPathComponent($0).path) }) else {
+            return "所选文件夹中没有找到 WallpaperMac 壁纸库数据。请选择包含 wallpapers.json 或 Assets 等库文件的文件夹。"
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for indexName in ["wallpapers.json", "wallpapers.json.bak"] {
+            let indexURL = url.appendingPathComponent(indexName)
+            guard fileManager.fileExists(atPath: indexURL.path) else { continue }
+            do {
+                let data = try Data(contentsOf: indexURL)
+                _ = try decoder.decode([WallpaperItem].self, from: data)
+            } catch {
+                return "无法读取壁纸库索引 \(indexName)：\(error.localizedDescription)"
+            }
+            break
+        }
+        return nil
     }
 
     func migrateLibrary(to destination: URL) {

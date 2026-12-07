@@ -62,7 +62,7 @@ public actor SteamCMDSession {
     private let executable: URL
     private let timeout: TimeInterval
 
-    public init(executable: URL, timeout: TimeInterval = 600) {
+    public init(executable: URL, timeout: TimeInterval = 1800) {
         self.executable = executable
         self.timeout = timeout
     }

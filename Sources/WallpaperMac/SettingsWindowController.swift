@@ -248,6 +248,8 @@ private struct SettingsView: View {
                         .truncationMode(.middle)
                         .textSelection(.enabled)
                     HStack(spacing: 8) {
+                        Button("选择壁纸库…") { chooseExistingLibrary() }
+                            .buttonStyle(QuietButtonStyle(compact: true))
                         Button("迁移壁纸库…") { chooseLibraryFolder() }
                             .buttonStyle(AccentActionButtonStyle(compact: true))
                         Button("打开") {
@@ -923,6 +925,10 @@ private struct SettingsView: View {
         NotificationCenter.default.post(name: .wallpaperMacRequestLibraryMigration, object: nil)
     }
 
+    private func chooseExistingLibrary() {
+        NotificationCenter.default.post(name: .wallpaperMacRequestLibrarySelection, object: nil)
+    }
+
     @MainActor
     private func updateLaunchAtLogin(_ enabled: Bool) {
         do {
@@ -1186,6 +1192,7 @@ enum SettingsKey {
 extension Notification.Name {
     static let wallpaperMacSettingsChanged = Notification.Name("WallpaperMacSettingsChanged")
     static let wallpaperMacRequestLibraryMigration = Notification.Name("WallpaperMacRequestLibraryMigration")
+    static let wallpaperMacRequestLibrarySelection = Notification.Name("WallpaperMacRequestLibrarySelection")
     static let wallpaperMacShowDisplaysOverview = Notification.Name("WallpaperMacShowDisplaysOverview")
     /// Test-only: in-process click synthesis when window-server injection is blocked.
     static let wallpaperMacWebNavSelfTestClick = Notification.Name("WallpaperMacWebNavSelfTestClick")

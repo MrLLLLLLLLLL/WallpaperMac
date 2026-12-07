@@ -2217,6 +2217,24 @@ func testSteamCMDOutputParserClassifiesFailures() throws {
         "no subscription classified"
     )
 
+    let timeoutParser = SteamCMDOutputParser()
+    let timeoutEvents = timeoutParser.consume("ERROR! Timeout downloading item 3445534475\n")
+    try expect(
+        timeoutEvents.contains(.failed(.network("timeout downloading item"))),
+        equals: true,
+        "Workshop item download timeout classified as a resumable network failure"
+    )
+
+    let connectionParser = SteamCMDOutputParser()
+    let connectionEvents = connectionParser.consume(
+        "steamcmd has been disconnected from steam with result 3 (No Connection)\n"
+    )
+    try expect(
+        connectionEvents.contains(.failed(.network("Steam disconnected: No Connection"))),
+        equals: true,
+        "Steam no-connection result classified as a resumable network failure"
+    )
+
     // Steam Guard rejection
     let guardParser = SteamCMDOutputParser()
     let guardEvents = guardParser.consume("FAILED (Two-factor code mismatch)\n")
@@ -2622,6 +2640,89 @@ func testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() async throws {
         equals: false,
         "malformed manifest staging is removed"
     )
+}
+
+func testWorkshopDownloadCoordinatorResumesAfterNetworkFailure() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-resume-workshop-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let steamCMDDirectory = root.appendingPathComponent("SteamCMD", isDirectory: true)
+    try FileManager.default.createDirectory(at: steamCMDDirectory, withIntermediateDirectories: true)
+    let script = steamCMDDirectory.appendingPathComponent("steamcmd")
+    let scriptBody = #"""
+    #!/bin/bash
+    set -e
+    INSTALL_DIR=""
+    ITEM_ID=""
+    previous=""
+    for arg in "$@"; do
+      if [ "$previous" = "+force_install_dir" ]; then INSTALL_DIR="$arg"; fi
+      if [ "$previous" = "431960" ]; then ITEM_ID="$arg"; fi
+      previous="$arg"
+    done
+    [ -n "$INSTALL_DIR" ]
+    [ -n "$ITEM_ID" ]
+    echo "Cached credentials not found."
+    printf "password: "
+    read -r PASSWORD
+    [ "$PASSWORD" = "test-password" ]
+    echo "Logging in user 'tester' to Steam Public...OK"
+    echo "Waiting for user info...OK"
+    DOWNLOADS="$INSTALL_DIR/steamapps/workshop/downloads/431960"
+    STATE="$DOWNLOADS/state_431960_431960_${ITEM_ID}.patch"
+    mkdir -p "$DOWNLOADS"
+    if [ ! -s "$STATE" ]; then
+      printf "partial-download-state\n" > "$STATE"
+      echo "ERROR! Timeout downloading item $ITEM_ID"
+      exit 0
+    fi
+    grep -q "partial-download-state" "$STATE"
+    printf "resumed-on-second-attempt\n" >> "$STATE"
+    OUT="$INSTALL_DIR/steamapps/workshop/content/431960/$ITEM_ID"
+    mkdir -p "$OUT"
+    printf '{"type":"video","file":"clip.mp4","title":"Resumed"}' > "$OUT/project.json"
+    printf "resumed-video-bytes\n" > "$OUT/clip.mp4"
+    echo "Success. Downloaded item $ITEM_ID to \"$OUT\""
+    """#
+    try scriptBody.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+    let coordinator = WorkshopDownloadCoordinator()
+    let context = WorkshopDownloadCoordinator.Context(
+        rootDirectory: root,
+        credentials: .init(username: "tester", password: "test-password")
+    )
+    let itemID = "1234567890"
+    do {
+        _ = try await coordinator.downloadAndPlan(itemID: itemID, context: context)
+        throw TestFailure(message: "first download attempt should stop after writing partial Steam state")
+    } catch let failure as SteamCMDFailure {
+        try expect(failure, equals: .network("timeout downloading item"), "first attempt reports network timeout")
+    }
+
+    let stagingRoot = context.stagingDirectory.appendingPathComponent(itemID, isDirectory: true)
+    let command = SteamCMDCommand(account: "tester", itemID: itemID, forceInstallDirectory: stagingRoot.path)
+    try expect(command.hasResumableState(), equals: true, "failed attempt keeps SteamCMD resume state")
+
+    let plan = try await coordinator.downloadAndPlan(itemID: itemID, context: context)
+    guard case .video(let sourceURL, _) = plan else {
+        throw TestFailure(message: "resumed Workshop item should produce a video plan")
+    }
+    let resumedBytes = try String(contentsOf: sourceURL, encoding: .utf8)
+    try expect(resumedBytes, equals: "resumed-video-bytes\n", "second SteamCMD run reused the partial state")
+    let stateFile = stagingRoot.appendingPathComponent(
+        "steamapps/workshop/downloads/431960/state_431960_431960_\(itemID).patch"
+    )
+    let stateContents = try String(contentsOf: stateFile, encoding: .utf8)
+    try expect(
+        stateContents.contains("resumed-on-second-attempt"),
+        equals: true,
+        "fake SteamCMD observed the retained state on retry"
+    )
+
+    await coordinator.cleanupStaging(itemID: itemID, context: context)
+    try expect(FileManager.default.fileExists(atPath: stagingRoot.path), equals: false, "successful import cleanup removes retained staging")
 }
 
 func testWorkshopPlanTitleOverride() throws {
@@ -4477,6 +4578,7 @@ let tests: [(String, () throws -> Void)] = [
     ("workshop metadata rejects non-numeric ids", testWorkshopMetadataRejectsNonNumericItemID),
     ("coordinator rejects traversal item ids", { try runAsyncTest { try await testWorkshopDownloadCoordinatorRejectsTraversalItemID() } }),
     ("coordinator only plans video Workshop projects", { try runAsyncTest { try await testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() } }),
+    ("coordinator resumes Workshop downloads after network failure", { try runAsyncTest { try await testWorkshopDownloadCoordinatorResumesAfterNetworkFailure() } }),
     ("workshop plan exposes title override", testWorkshopPlanTitleOverride),
     ("rename update keeps other wallpapers", testRenameUpdateKeepsOtherWallpapers),
     ("Workshop property update preserves unrelated wallpaper state", testWorkshopPropertyUpdatePreservesUnrelatedWallpaperState),

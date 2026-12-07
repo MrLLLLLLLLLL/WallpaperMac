@@ -181,6 +181,7 @@ struct SteamWorkshopBrowseSheet: View {
     @State private var downloadTask: Task<Void, Never>?
     @State private var automaticRetryTask: Task<Void, Never>?
     @State private var automaticRetryItemID: String?
+    @State private var stagingCleanupAfterCancellation: Set<String> = []
     @State private var isClosing = false
     @State private var searchDebounce: Task<Void, Never>?
     @State private var isCompactDetailPresented = false
@@ -1865,7 +1866,7 @@ struct SteamWorkshopBrowseSheet: View {
         let progress = downloadProgress ?? WorkshopDownloadProgress(stage: .preparing)
         return VStack(alignment: .leading, spacing: 8) {
             Label(
-                isDownloadCancelling ? "正在停止并清理临时文件…" : "\(downloadStageTitle(progress)) · \(downloadProgressDetail(progress))",
+                isDownloadCancelling ? "正在停止下载…" : "\(downloadStageTitle(progress)) · \(downloadProgressDetail(progress))",
                 systemImage: isDownloadCancelling ? "hourglass" : "arrow.down.circle"
             )
             .font(.caption)
@@ -2002,6 +2003,9 @@ struct SteamWorkshopBrowseSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("下载已取消", systemImage: "xmark.circle")
                 .font(.callout.weight(.semibold))
+                .foregroundStyle(AppTheme.Palette.textSecondary)
+            Text("如果 SteamCMD 已保存有效的未完成数据，重新加入队列后会尝试续传。")
+                .font(AppTheme.Typography.micro)
                 .foregroundStyle(AppTheme.Palette.textSecondary)
             Text(item.title)
                 .font(.caption)
@@ -2378,7 +2382,8 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func finishDownloadCancellation() {
-        if let itemID = activeDownloadItem?.id {
+        let finishedItemID = activeDownloadItem?.id
+        if let itemID = finishedItemID {
             cancelledDownloadItemIDs.insert(itemID)
             downloadRetryPolicy.reset(for: itemID)
         }
@@ -2388,6 +2393,10 @@ struct SteamWorkshopBrowseSheet: View {
         downloadTask = nil
         pendingDownloadItem = nil
         activeDownloadItem = nil
+        if let finishedItemID,
+           stagingCleanupAfterCancellation.remove(finishedItemID) != nil {
+            discardStaging(for: [finishedItemID])
+        }
         if !isClosing {
             startNextQueuedDownload()
         }
@@ -2396,7 +2405,7 @@ struct SteamWorkshopBrowseSheet: View {
     private func scheduleAutomaticRetry(for item: WorkshopBrowseItem, retryNumber: Int) {
         cancelAutomaticRetry()
         automaticRetryItemID = item.id
-        let delaySeconds = min(3, max(1, retryNumber))
+        let delaySeconds = min(30, 1 << min(max(0, retryNumber), 5))
         automaticRetryTask = Task { @MainActor in
             do {
                 try await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
@@ -2480,6 +2489,7 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func skipFailedDownload(_ item: WorkshopBrowseItem) {
         downloadQueue.remove(item.id)
+        discardStaging(for: [item.id])
         cancelAutomaticRetry(for: item.id)
         downloadRetryPolicy.reset(for: item.id)
         downloadFailures[item.id] = nil
@@ -2490,6 +2500,12 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func removeQueuedDownload(_ item: WorkshopBrowseItem) {
         downloadQueue.remove(item.id)
+        if activeDownloadItem?.id == item.id {
+            stagingCleanupAfterCancellation.insert(item.id)
+            cancelDownload()
+        } else {
+            discardStaging(for: [item.id])
+        }
         cancelAutomaticRetry(for: item.id)
         downloadRetryPolicy.reset(for: item.id)
         downloadFailures[item.id] = nil
@@ -2507,6 +2523,7 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func clearPendingDownloadQueue() {
+        discardStaging(for: downloadQueue.items.map(\.id))
         for item in downloadQueue.items {
             downloadFailures[item.id] = nil
             downloadRetryPolicy.reset(for: item.id)
@@ -2569,11 +2586,25 @@ struct SteamWorkshopBrowseSheet: View {
         cancelAutomaticRetry()
         isCheckingDownloadLogin = false
         pendingDownloadItem = nil
+        discardStaging(for: downloadQueue.items.map(\.id))
         downloadQueue.removeAll()
         downloadRetryPolicy.resetAll()
         pausedDownloadItemID = nil
         queueNeedsLogin = false
+        if isDownloading, let activeItemID = activeDownloadItem?.id {
+            stagingCleanupAfterCancellation.insert(activeItemID)
+        }
         cancelDownload()
+    }
+
+    private func discardStaging(for itemIDs: [String]) {
+        let uniqueIDs = Set(itemIDs).sorted()
+        guard !uniqueIDs.isEmpty else { return }
+        Task { @MainActor in
+            for itemID in uniqueIDs {
+                await model.discardSteamWorkshopStaging(itemID: itemID)
+            }
+        }
     }
 
     private func resetDownloadUI(for item: WorkshopBrowseItem) {
@@ -2593,7 +2624,7 @@ struct SteamWorkshopBrowseSheet: View {
             case .network, .timeout:
                 return .init(
                     title: "无法连接 Steam",
-                    message: "检查网络或代理设置后，再重试下载。",
+                    message: "检查网络或代理设置后，再重试下载；SteamCMD 会尝试使用已保留的下载进度。",
                     recovery: .networkAndRetry
                 )
             case .noSubscription:
@@ -2652,7 +2683,7 @@ struct SteamWorkshopBrowseSheet: View {
             case .timedOut:
                 return .init(
                     title: "Steam 连接超时",
-                    message: "检查网络或代理设置后，再重试下载。",
+                    message: "检查网络或代理设置后，再重试下载；SteamCMD 会尝试使用已保留的下载进度。",
                     recovery: .networkAndRetry
                 )
             case .launchFailed:

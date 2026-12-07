@@ -37,6 +37,29 @@ public struct SteamCMDCommand: Equatable, Sendable {
             .appendingPathComponent(itemID, isDirectory: true)
     }
 
+    /// SteamCMD stores interrupted Workshop downloads under its install root.
+    /// Keeping either the per-item download directory or state patch lets a
+    /// later invocation of the same command continue that transfer.
+    public func hasResumableState(fileManager: FileManager = .default) -> Bool {
+        let downloadsRoot = URL(fileURLWithPath: forceInstallDirectory, isDirectory: true)
+            .appendingPathComponent("steamapps/workshop/downloads", isDirectory: true)
+            .appendingPathComponent(WorkshopLink.wallpaperEngineAppID, isDirectory: true)
+        let itemDirectory = downloadsRoot.appendingPathComponent(itemID, isDirectory: true)
+        if let contents = try? fileManager.contentsOfDirectory(atPath: itemDirectory.path),
+           !contents.isEmpty {
+            return true
+        }
+
+        let patch = downloadsRoot.appendingPathComponent(
+            "state_\(WorkshopLink.wallpaperEngineAppID)_\(WorkshopLink.wallpaperEngineAppID)_\(itemID).patch"
+        )
+        guard let attributes = try? fileManager.attributesOfItem(atPath: patch.path),
+              let size = attributes[.size] as? NSNumber else {
+            return false
+        }
+        return size.intValue > 0
+    }
+
     /// Candidate locations Steam may leave the item under (downloads/temp/content).
     public func candidateContentDirectories() -> [URL] {
         let root = URL(fileURLWithPath: forceInstallDirectory, isDirectory: true)
@@ -313,6 +336,13 @@ public enum SteamCMDFailure: Error, Equatable, Sendable, LocalizedError {
     /// same parenthesized `failed (reason)` / `error (reason)` shape; a bare
     /// `(109)` from a C++ log line must never count as a failure.
     public static func match(line: String, lowercased lower: String) -> SteamCMDFailure? {
+        if lower.contains("timeout downloading item") {
+            return .network("timeout downloading item")
+        }
+        if lower.contains("disconnected from steam") && lower.contains("no connection") {
+            return .network("Steam disconnected: No Connection")
+        }
+
         // Parenthesized reason only after an error/failed keyword on the line.
         if let reason = Self.parenthesizedReason(lower) {
             if reason.contains("invalid password") || reason.contains("invalid login")
@@ -356,6 +386,9 @@ public enum SteamCMDFailure: Error, Equatable, Sendable, LocalizedError {
         }
         if lower.contains("rate limit") {
             return .rateLimited
+        }
+        if lower.contains("no connection") || lower.contains("network connection lost") {
+            return .network(line)
         }
         if lower.contains("two-factor code mismatch") || lower.contains("two-factor code incorrect")
             || lower.contains("incorrect two-factor") {
