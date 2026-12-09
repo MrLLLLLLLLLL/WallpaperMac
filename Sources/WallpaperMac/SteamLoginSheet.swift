@@ -18,6 +18,7 @@ struct SteamLoginSheet: View {
     @State private var wantsGuardCode = false
     @State private var isWorking = false
     @State private var errorMessage: String?
+    @State private var progressMessage: String?
 
     private let loginService = SteamLoginService()
 
@@ -43,7 +44,7 @@ struct SteamLoginSheet: View {
                 .disabled(isWorking)
             }
 
-            Text("下载创意工坊壁纸需要拥有 Wallpaper Engine 的 Steam 账号。密码只通过 stdin 发送给 SteamCMD，不写入磁盘、不出现在进程参数中；登录成功后由 SteamCMD 在本机缓存会话。")
+            Text("下载创意工坊壁纸需要拥有 Wallpaper Engine 的 Steam 账号。密码只通过 stdin 发送给 SteamCMD，不写入磁盘或进程参数；登录成功后由 SteamCMD 在本机缓存会话。网络短暂中断时会自动重试。如果使用 VPN 或加速器，请确认它也接管 WallpaperMac 启动的 SteamCMD。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -72,7 +73,7 @@ struct SteamLoginSheet: View {
             if isWorking {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在登录…")
+                    Text(progressMessage ?? "正在连接 Steam…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -106,6 +107,7 @@ struct SteamLoginSheet: View {
 
     private func submit() {
         errorMessage = nil
+        progressMessage = "准备连接 Steam…"
         isWorking = true
         let user = username
         let pass = password
@@ -117,13 +119,20 @@ struct SteamLoginSheet: View {
                 try await loginService.login(
                     username: user,
                     password: pass,
-                    steamGuardCode: guardCode
+                    steamGuardCode: guardCode,
+                    onStatus: { status in
+                        Task { @MainActor in
+                            progressMessage = status
+                        }
+                    }
                 )
                 isWorking = false
+                progressMessage = nil
                 onLoggedIn?()
                 dismiss()
             } catch {
                 isWorking = false
+                progressMessage = nil
                 errorMessage = error.localizedDescription
             }
         }

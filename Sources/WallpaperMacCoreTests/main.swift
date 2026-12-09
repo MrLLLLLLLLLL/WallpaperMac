@@ -2235,6 +2235,39 @@ func testSteamCMDOutputParserClassifiesFailures() throws {
         "Steam no-connection result classified as a resumable network failure"
     )
 
+    let resetParser = SteamCMDOutputParser()
+    let resetEvents = resetParser.consume("Connection reset by peer while logging in\n")
+    try expect(
+        resetEvents.contains(.failed(.network("Connection reset by peer while logging in"))),
+        equals: true,
+        "connection reset classified as a transient network failure"
+    )
+
+    let authCodeParser = SteamCMDOutputParser()
+    let authCodeEvents = authCodeParser.consume("Login Failure: Invalid Login Auth Code\n")
+    try expect(
+        authCodeEvents.contains(.failed(.twoFactorRejected)),
+        equals: true,
+        "invalid login authenticator code classified as a Guard failure"
+    )
+    let parenthesizedAuthCodeParser = SteamCMDOutputParser()
+    let parenthesizedAuthCodeEvents = parenthesizedAuthCodeParser.consume(
+        "FAILED (Invalid Login Auth Code)\n"
+    )
+    try expect(
+        parenthesizedAuthCodeEvents.contains(.failed(.twoFactorRejected)),
+        equals: true,
+        "parenthesized invalid authenticator code classified as a Guard failure"
+    )
+
+    let rateLimitParser = SteamCMDOutputParser()
+    let rateLimitEvents = rateLimitParser.consume("Too many login attempts. Try again later.\n")
+    try expect(
+        rateLimitEvents.contains(.failed(.rateLimited)),
+        equals: true,
+        "Steam login rate limit classified without automatic network retry"
+    )
+
     // Steam Guard rejection
     let guardParser = SteamCMDOutputParser()
     let guardEvents = guardParser.consume("FAILED (Two-factor code mismatch)\n")
@@ -2253,6 +2286,57 @@ func testSteamCMDOutputParserClassifiesFailures() throws {
                equals: false,
                "log noise is not a failure")
     try expect(noiseParser.current.failure, equals: nil, "no failure from noise")
+}
+
+func testSteamLoginRetryPolicy() throws {
+    let networkFailure = SteamCMDFailure.network("connection reset")
+    try expect(
+        SteamLoginRetryPolicy.delayBeforeRetry(
+            failure: networkFailure,
+            completedAttempt: 1,
+            steamGuardCodeWasSubmitted: false
+        ),
+        equals: 2,
+        "first transient network failure retries after a short backoff"
+    )
+    try expect(
+        SteamLoginRetryPolicy.delayBeforeRetry(
+            failure: .timeout,
+            completedAttempt: 2,
+            steamGuardCodeWasSubmitted: false
+        ),
+        equals: 5,
+        "second transient failure retries with a longer backoff"
+    )
+    try expect(
+        SteamLoginRetryPolicy.delayBeforeRetry(
+            failure: networkFailure,
+            completedAttempt: 3,
+            steamGuardCodeWasSubmitted: false
+        ),
+        equals: nil,
+        "retry count is bounded"
+    )
+    for failure in [SteamCMDFailure.invalidPassword, .twoFactorRejected, .rateLimited, .missingSteamGuardCode] {
+        try expect(
+            SteamLoginRetryPolicy.delayBeforeRetry(
+                failure: failure,
+                completedAttempt: 1,
+                steamGuardCodeWasSubmitted: false
+            ),
+            equals: nil,
+            "non-transient login failure is not retried: \(failure)"
+        )
+    }
+    try expect(
+        SteamLoginRetryPolicy.delayBeforeRetry(
+            failure: networkFailure,
+            completedAttempt: 1,
+            steamGuardCodeWasSubmitted: true
+        ),
+        equals: nil,
+        "submitted Steam Guard codes are never automatically reused"
+    )
 }
 
 func testSteamCMDOutputParserDetectsSteamGuardPrompt() throws {
@@ -4568,6 +4652,7 @@ let tests: [(String, () throws -> Void)] = [
     ("builds steamcmd command without password", testSteamCMDCommandBuildsLoginWithoutPassword),
     ("parses steamcmd password prompt and success", testSteamCMDOutputParserDetectsPasswordPromptAndSuccess),
     ("classifies steamcmd failures", testSteamCMDOutputParserClassifiesFailures),
+    ("bounds retries for transient Steam login failures", testSteamLoginRetryPolicy),
     ("detects steam guard prompts", testSteamCMDOutputParserDetectsSteamGuardPrompt),
     ("normalizes Workshop download progress", testWorkshopDownloadProgressUsesOnlyValidProgressValues),
     ("parses valve steamcmd manifest", testSteamCMDInstallerParsesValveManifest),

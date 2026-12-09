@@ -345,6 +345,9 @@ public enum SteamCMDFailure: Error, Equatable, Sendable, LocalizedError {
 
         // Parenthesized reason only after an error/failed keyword on the line.
         if let reason = Self.parenthesizedReason(lower) {
+            if reason.contains("invalid login auth code") || reason.contains("invalid authenticator code") {
+                return .twoFactorRejected
+            }
             if reason.contains("invalid password") || reason.contains("invalid login")
                 || reason.contains("account logon denied") || (reason.contains("password") && reason.contains("invalid")) {
                 return .invalidPassword
@@ -381,13 +384,23 @@ public enum SteamCMDFailure: Error, Equatable, Sendable, LocalizedError {
         if lower.contains("invalid password") || lower.contains("invalid login credentials") {
             return .invalidPassword
         }
+        if lower.contains("account logon denied") {
+            return .invalidPassword
+        }
         if lower.contains("no subscription") {
             return .noSubscription
         }
-        if lower.contains("rate limit") {
+        if lower.contains("rate limit") || lower.contains("too many login attempts") {
             return .rateLimited
         }
-        if lower.contains("no connection") || lower.contains("network connection lost") {
+        if lower.contains("invalid login auth code") || lower.contains("invalid authenticator code") {
+            return .twoFactorRejected
+        }
+        if lower.contains("no connection") || lower.contains("network connection lost")
+            || lower.contains("connection reset") || lower.contains("connection refused")
+            || lower.contains("failed to connect") || lower.contains("could not connect")
+            || lower.contains("unable to connect") || lower.contains("network is unreachable")
+            || lower.contains("connection timed out") || lower.contains("operation timed out") {
             return .network(line)
         }
         if lower.contains("two-factor code mismatch") || lower.contains("two-factor code incorrect")
@@ -432,7 +445,7 @@ public enum SteamCMDFailure: Error, Equatable, Sendable, LocalizedError {
         case .itemUnavailable:
             return "该工坊条目不可用（可能已被移除或链接错误）。"
         case .network(let reason):
-            return "网络错误：\(reason)。大陆网络下可能需要为 steam 相关域名配置代理。"
+            return "网络错误：\(reason)。请确认 VPN 或加速器也接管了 WallpaperMac 启动的 SteamCMD 网络连接，然后重试。"
         case .loggedInButDownloadFailed(let reason):
             return "下载失败：\(reason)"
         case .exitedBeforeCompletion(let signInAccepted):

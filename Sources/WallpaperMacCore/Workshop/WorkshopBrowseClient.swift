@@ -363,7 +363,7 @@ public actor WorkshopBrowseClient {
         var request = URLRequest(url: url)
         request.timeoutInterval = 25
         request.setValue(
-            "WallpaperMac/0.3.3 (macOS; public Workshop browser)",
+            "WallpaperMac/0.3.4 (macOS; public Workshop browser)",
             forHTTPHeaderField: "User-Agent"
         )
 

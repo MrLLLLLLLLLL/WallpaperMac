@@ -1,8 +1,8 @@
 import Foundation
 import WallpaperMacCore
 
-/// Runs an interactive SteamCMD login against the persistent Steam home and
-/// records the username on success. Password travels only over stdin.
+/// Runs SteamCMD login against the persistent Steam home and records the
+/// username only after Steam confirms the login.
 actor SteamLoginService {
     enum LoginError: Error, LocalizedError {
         case notInstalled
@@ -24,6 +24,13 @@ actor SteamLoginService {
         }
     }
 
+    private struct AttemptResult {
+        let signInAccepted: Bool
+        let failure: SteamCMDFailure?
+        let guardCodeWasSubmitted: Bool
+        let guardCodeMissing: Bool
+    }
+
     private let coordinator = WorkshopDownloadCoordinator()
     private let sessionStore = SteamSessionStore()
 
@@ -37,10 +44,14 @@ actor SteamLoginService {
 
     var savedUsername: String? { sessionStore.savedUsername }
 
-    /// Installs SteamCMD if needed, then performs `+login` with the supplied
-    /// password answered on stdin. On success the username is persisted and
-    /// SteamCMD's machine auth cache lives under SteamHome.
-    func login(username: String, password: String, steamGuardCode: String?) async throws {
+    /// Installs SteamCMD if needed, then retries transient transport failures
+    /// with bounded backoff. Password and Guard code are sent over stdin only.
+    func login(
+        username: String,
+        password: String,
+        steamGuardCode: String?,
+        onStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws {
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedUser.isEmpty else {
             throw LoginError.exitedWithoutConfirmation
@@ -54,28 +65,85 @@ actor SteamLoginService {
             )
         )
         try sessionStore.prepareHome(context.sessionConfiguration)
-
         let executable = try await coordinator.ensureSteamCMD(context: context)
 
-        // Login-only command: no workshop download, HOME = persistent SteamHome.
+        for attempt in 1...SteamLoginRetryPolicy.maximumAttempts {
+            try Task.checkCancellation()
+            onStatus?("正在连接 Steam（第 \(attempt)/\(SteamLoginRetryPolicy.maximumAttempts) 次）…")
+            let result = try await runLoginAttempt(
+                executable: executable,
+                username: trimmedUser,
+                password: password,
+                steamGuardCode: steamGuardCode,
+                steamHome: context.steamHomeDirectory
+            )
+
+            if result.guardCodeMissing {
+                throw LoginError.failed(.missingSteamGuardCode)
+            }
+
+            // A recognized failure must win over an earlier sign-in milestone
+            // or an old Steam cache; otherwise a failed attempt can look logged in.
+            let cachedSessionMatchesUser = sessionStore.savedUsername?.caseInsensitiveCompare(trimmedUser) == .orderedSame
+                && SteamSessionStore.hasSteamLoginCache(in: context.steamHomeDirectory)
+            if result.failure == nil && (result.signInAccepted || cachedSessionMatchesUser) {
+                sessionStore.saveUsername(trimmedUser)
+                sessionStore.writeSessionMarker(
+                    username: trimmedUser,
+                    configuration: context.sessionConfiguration
+                )
+                return
+            }
+
+            guard let failure = result.failure else {
+                throw LoginError.exitedWithoutConfirmation
+            }
+            if let delay = SteamLoginRetryPolicy.delayBeforeRetry(
+                failure: failure,
+                completedAttempt: attempt,
+                steamGuardCodeWasSubmitted: result.guardCodeWasSubmitted
+            ) {
+                onStatus?("Steam 网络暂时不可用，\(delay) 秒后自动重试（\(attempt)/\(SteamLoginRetryPolicy.maximumAttempts)）…")
+                try await Task.sleep(for: .seconds(delay))
+                continue
+            }
+            throw LoginError.failed(failure)
+        }
+        throw LoginError.exitedWithoutConfirmation
+    }
+
+    func logout() {
+        let context = WorkshopDownloadCoordinator.Context(
+            rootDirectory: WorkshopDownloadCoordinator.defaultRootDirectory(),
+            credentials: nil
+        )
+        sessionStore.logout(configuration: context.sessionConfiguration)
+    }
+
+    private func runLoginAttempt(
+        executable: URL,
+        username: String,
+        password: String,
+        steamGuardCode: String?,
+        steamHome: URL
+    ) async throws -> AttemptResult {
         let process = Process()
         process.executableURL = executable
-        process.arguments = SteamLoginCommand.login(account: trimmedUser)
-        process.currentDirectoryURL = context.steamHomeDirectory
+        process.arguments = SteamLoginCommand.login(account: username)
+        process.currentDirectoryURL = steamHome
         process.environment = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": context.steamHomeDirectory.path,
-            "TMPDIR": context.steamHomeDirectory.appendingPathComponent("tmp").path,
+            "HOME": steamHome.path,
+            "TMPDIR": steamHome.appendingPathComponent("tmp").path,
             "TERM": "dumb",
             "LANG": "en_US.UTF-8",
             "LC_ALL": "en_US.UTF-8"
         ]
         try FileManager.default.createDirectory(
-            at: context.steamHomeDirectory.appendingPathComponent("tmp"),
+            at: steamHome.appendingPathComponent("tmp"),
             withIntermediateDirectories: true
         )
 
-        let parser = SteamCMDOutputParser()
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -90,15 +158,17 @@ actor SteamLoginService {
         }
 
         let credentials = SteamCMDSession.Credentials(
-            username: trimmedUser,
+            username: username,
             password: password,
             steamGuardCode: steamGuardCode
         )
         let stdinHandle = stdinPipe.fileHandleForWriting
         let answered = LoginAnswered()
+        let stdoutParser = SteamCMDOutputParser()
+        let stderrParser = SteamCMDOutputParser()
+        let activity = LoginActivityStamp()
 
-        let parserBox = LoginParserBox(parser)
-        let reader = Task {
+        let stdoutReader = Task {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 let handle = stdoutPipe.fileHandleForReading
                 handle.readabilityHandler = { h in
@@ -108,141 +178,186 @@ actor SteamLoginService {
                         cont.resume()
                         return
                     }
+                    activity.touch()
                     let text = String(data: chunk, encoding: .utf8)
                         ?? String(decoding: chunk, as: UTF8.self)
-                    for event in parserBox.parser.consume(text) {
-                        switch event {
-                        case .prompt(.password):
-                            if answered.markPassword() {
-                                var data = Data(credentials.password.utf8)
-                                data.append(0x0A)
-                                try? stdinHandle.write(contentsOf: data)
-                            }
-                        case .prompt(.steamGuard):
-                            if let code = credentials.steamGuardCode, answered.markGuard() {
-                                var data = Data(code.utf8)
-                                data.append(0x0A)
-                                try? stdinHandle.write(contentsOf: data)
-                            } else if credentials.steamGuardCode == nil {
-                                if answered.markGuard() {
-                                    answered.markGuardMissing()
-                                    process.terminate()
-                                }
-                            }
-                        default:
-                            break
-                        }
+                    for event in stdoutParser.consume(text) {
+                        Self.answerPrompt(
+                            for: event,
+                            credentials: credentials,
+                            answered: answered,
+                            stdinHandle: stdinHandle,
+                            process: process
+                        )
                     }
                 }
             }
-            for event in parserBox.parser.finish() {
-                if case .prompt(.password) = event, answered.markPassword() {
-                    var data = Data(credentials.password.utf8)
-                    data.append(0x0A)
-                    try? stdinHandle.write(contentsOf: data)
-                }
-            }
+            _ = stdoutParser.finish()
         }
 
-        // Drain stderr so the child cannot block on a full pipe.
         let stderrReader = Task {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 let handle = stderrPipe.fileHandleForReading
                 handle.readabilityHandler = { h in
-                    if h.availableData.isEmpty {
+                    let chunk = h.availableData
+                    if chunk.isEmpty {
                         h.readabilityHandler = nil
                         cont.resume()
+                        return
+                    }
+                    activity.touch()
+                    let text = String(data: chunk, encoding: .utf8)
+                        ?? String(decoding: chunk, as: UTF8.self)
+                    for event in stderrParser.consume(text) {
+                        Self.answerPrompt(
+                            for: event,
+                            credentials: credentials,
+                            answered: answered,
+                            stdinHandle: stdinHandle,
+                            process: process
+                        )
                     }
                 }
             }
+            _ = stderrParser.finish()
         }
 
-        let deadline = ContinuousClock.now.advanced(by: .seconds(180))
+        let idleTimeout: Duration = .seconds(180)
+        var didTimeOut = false
         while process.isRunning {
-            if ContinuousClock.now >= deadline {
-                process.terminate()
+            if Task.isCancelled { break }
+            if ContinuousClock.now - activity.lastActivity >= idleTimeout {
+                didTimeOut = true
                 break
             }
-            if Task.isCancelled {
-                process.terminate()
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch {
                 break
             }
-            try? await Task.sleep(for: .milliseconds(50))
         }
-        if process.isRunning {
-            let killDeadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while process.isRunning && ContinuousClock.now < killDeadline {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-            }
-        }
-        _ = await reader.value
-        stderrReader.cancel()
 
-        let snapshot = parser.current
-        if snapshot.signInAccepted || SteamSessionStore.hasSteamLoginCache(
-            in: context.steamHomeDirectory
-        ) {
-            sessionStore.saveUsername(trimmedUser)
-            // App-owned marker: isLoggedIn must flip true immediately so the
-            // browse gate does not re-prompt before SteamCMD's own cache
-            // files are visible (they may nest deeper or appear later).
-            sessionStore.writeSessionMarker(
-                username: trimmedUser,
-                configuration: context.sessionConfiguration
-            )
-            return
+        if process.isRunning {
+            Self.terminate(process)
         }
-        if let failure = snapshot.failure {
-            throw LoginError.failed(failure)
+        _ = await stdoutReader.value
+        _ = await stderrReader.value
+        stdinPipe.fileHandleForWriting.closeFile()
+
+        if Task.isCancelled {
+            throw CancellationError()
         }
-        if answered.guardMissing {
-            throw LoginError.failed(.missingSteamGuardCode)
-        }
-        throw LoginError.exitedWithoutConfirmation
+
+        let stdoutSnapshot = stdoutParser.current
+        let stderrSnapshot = stderrParser.current
+        let failure = stdoutSnapshot.failure
+            ?? stderrSnapshot.failure
+            ?? (didTimeOut ? .timeout : nil)
+        return AttemptResult(
+            signInAccepted: stdoutSnapshot.signInAccepted || stderrSnapshot.signInAccepted,
+            failure: failure,
+            guardCodeWasSubmitted: answered.guardCodeWasSubmitted,
+            guardCodeMissing: answered.guardCodeMissing
+        )
     }
 
-    func logout() {
-        let context = WorkshopDownloadCoordinator.Context(
-            rootDirectory: WorkshopDownloadCoordinator.defaultRootDirectory(),
-            credentials: nil
-        )
-        sessionStore.logout(configuration: context.sessionConfiguration)
+    private static func answerPrompt(
+        for event: SteamCMDOutputParser.Event,
+        credentials: SteamCMDSession.Credentials,
+        answered: LoginAnswered,
+        stdinHandle: FileHandle,
+        process: Process
+    ) {
+        switch event {
+        case .prompt(.password):
+            guard answered.markPasswordSent() else { return }
+            writeLine(credentials.password, to: stdinHandle)
+        case .prompt(.steamGuard):
+            if let code = credentials.steamGuardCode {
+                guard answered.markGuardSent() else { return }
+                writeLine(code, to: stdinHandle)
+            } else if answered.markGuardMissing() {
+                process.terminate()
+            }
+        default:
+            break
+        }
+    }
+
+    private static func writeLine(_ value: String, to handle: FileHandle) {
+        var data = Data(value.utf8)
+        data.append(0x0A)
+        try? handle.write(contentsOf: data)
+    }
+
+    private static func terminate(_ process: Process) {
+        process.terminate()
+        let killDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while process.isRunning && ContinuousClock.now < killDeadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
     }
 }
 
 private final class LoginAnswered: @unchecked Sendable {
     private let lock = NSLock()
     private var passwordSent = false
-    private var guardSent = false
-    private(set) var guardMissing = false
+    private var guardCodeSent = false
+    private var guardMissing = false
 
-    func markPassword() -> Bool {
+    func markPasswordSent() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if passwordSent { return false }
+        guard !passwordSent else { return false }
         passwordSent = true
         return true
     }
 
-    func markGuard() -> Bool {
+    func markGuardSent() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if guardSent { return false }
-        guardSent = true
+        guard !guardCodeSent else { return false }
+        guardCodeSent = true
         return true
     }
 
-    func markGuardMissing() {
+    func markGuardMissing() -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        guard !guardMissing else { return false }
         guardMissing = true
-        lock.unlock()
+        return true
+    }
+
+    var guardCodeWasSubmitted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return guardCodeSent
+    }
+
+    var guardCodeMissing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return guardMissing
     }
 }
 
-private final class LoginParserBox: @unchecked Sendable {
-    let parser: SteamCMDOutputParser
-    init(_ parser: SteamCMDOutputParser) { self.parser = parser }
+private final class LoginActivityStamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ContinuousClock.now
+
+    func touch() {
+        lock.lock()
+        value = ContinuousClock.now
+        lock.unlock()
+    }
+
+    var lastActivity: ContinuousClock.Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }
