@@ -1729,11 +1729,32 @@ final class LibraryViewModel: ObservableObject {
         hiddenAuthError = nil
     }
 
-    func submitHiddenPassword(_ password: String, confirmation: String?) {
+    func beginHiddenPasswordReset(for requestID: UUID) {
+        guard let request = hiddenAuthRequest,
+              request.id == requestID,
+              request.mode == .unlock else { return }
+        hiddenAuthError = nil
+        hiddenAuthRequest = HiddenWallpaperAuthRequest(
+            id: request.id,
+            mode: .resetPassword,
+            purpose: request.purpose
+        )
+    }
+
+    func requestChangeHiddenPassword() {
+        guard hiddenPasswordIsSet else { return }
+        presentHiddenAuth(mode: .changePassword, purpose: .changePassword)
+    }
+
+    func submitHiddenPassword(
+        currentPassword: String,
+        password: String,
+        confirmation: String?
+    ) {
         guard let request = hiddenAuthRequest else { return }
         hiddenAuthError = nil
         switch request.mode {
-        case .setPassword:
+        case .setPassword, .resetPassword:
             guard confirmation == password else {
                 hiddenAuthError = "两次输入的密码不一致。"
                 return
@@ -1743,11 +1764,14 @@ final class LibraryViewModel: ObservableObject {
                 return
             }
             let worker = storeWorker
+            let session = librarySessionID
             Task { [weak self] in
                 let lock = await Task.detached(priority: .userInitiated) {
                     HiddenWallpaperLock.make(password: password)
                 }.value
-                guard let self else { return }
+                guard let self,
+                      self.isCurrentLibrarySession(session),
+                      self.hiddenAuthRequest?.id == request.id else { return }
                 guard let lock else {
                     self.hiddenAuthError = "无法生成密码校验信息。"
                     return
@@ -1758,7 +1782,8 @@ final class LibraryViewModel: ObservableObject {
                     self.hiddenAuthError = "无法保存密码：\(error.localizedDescription)"
                     return
                 }
-                guard self.hiddenAuthRequest?.id == request.id else { return }
+                guard self.isCurrentLibrarySession(session),
+                      self.hiddenAuthRequest?.id == request.id else { return }
                 self.hiddenPasswordIsSet = true
                 self.finishHiddenAuth(request)
             }
@@ -1779,6 +1804,55 @@ final class LibraryViewModel: ObservableObject {
                     }
                     return
                 }
+                self.finishHiddenAuth(request)
+            }
+        case .changePassword:
+            guard confirmation == password else {
+                hiddenAuthError = "两次输入的新密码不一致。"
+                return
+            }
+            guard HiddenWallpaperLock.isValidPassword(password) else {
+                hiddenAuthError = "新密码至少需要 \(HiddenWallpaperLock.minimumPasswordLength) 个字符。"
+                return
+            }
+            guard let lock = (try? store.hiddenWallpaperLock()) ?? nil else {
+                hiddenAuthError = "未找到密码配置。"
+                return
+            }
+            let worker = storeWorker
+            let session = librarySessionID
+            Task { [weak self] in
+                let verified = await Task.detached(priority: .userInitiated) {
+                    lock.verify(password: currentPassword)
+                }.value
+                guard let self,
+                      self.isCurrentLibrarySession(session),
+                      self.hiddenAuthRequest?.id == request.id else { return }
+                guard verified else {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if self.isCurrentLibrarySession(session), self.hiddenAuthRequest?.id == request.id {
+                        self.hiddenAuthError = "当前密码不正确。"
+                    }
+                    return
+                }
+
+                let updatedLock = await Task.detached(priority: .userInitiated) {
+                    HiddenWallpaperLock.make(password: password)
+                }.value
+                guard self.isCurrentLibrarySession(session),
+                      self.hiddenAuthRequest?.id == request.id else { return }
+                guard let updatedLock else {
+                    self.hiddenAuthError = "无法生成新密码校验信息。"
+                    return
+                }
+                do {
+                    try await worker.save(hiddenWallpaperLock: updatedLock)
+                } catch {
+                    self.hiddenAuthError = "无法保存新密码：\(error.localizedDescription)"
+                    return
+                }
+                guard self.isCurrentLibrarySession(session),
+                      self.hiddenAuthRequest?.id == request.id else { return }
                 self.finishHiddenAuth(request)
             }
         }
@@ -1802,6 +1876,8 @@ final class LibraryViewModel: ObservableObject {
             refreshVisibleWallpapers()
         case .hide(let ids):
             persistHidden(true, for: ids)
+        case .changePassword:
+            showToast("隐藏壁纸密码已修改")
         }
     }
 
@@ -2791,9 +2867,11 @@ private struct OnboardingView: View {
                 PermissionRow(title: "读取壁纸库", granted: permission.readable)
                 PermissionRow(title: "写入壁纸库", granted: permission.writable)
                 if !permission.writable {
-                    Text("请在 Finder 中为所选文件夹授予当前用户读写权限，或在进入主界面后重新选择其他位置。")
+                    Text("当前壁纸库不可写。请选择一个你有读写权限的长期存储位置。")
                         .font(.caption)
                         .foregroundStyle(AppTheme.Palette.warning)
+                    Button("更换壁纸库位置…") { model.chooseNewLibraryURL() }
+                        .buttonStyle(AccentActionButtonStyle(compact: true))
                 }
             }
             .padding(16)
@@ -3293,6 +3371,19 @@ private struct SidebarView: View {
                         .font(AppTheme.Typography.caption)
                         .foregroundStyle(AppTheme.Palette.textSecondary)
                     Spacer(minLength: 4)
+                    if model.hiddenPasswordIsSet {
+                        Button {
+                            model.requestChangeHiddenPassword()
+                        } label: {
+                            Image(systemName: "key.horizontal")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(AppTheme.Palette.textTertiary)
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(.plain)
+                        .help("修改隐藏壁纸密码")
+                        .accessibilityLabel("修改隐藏壁纸密码")
+                    }
                     Toggle("显示隐藏壁纸", isOn: Binding(
                         get: { model.showsHiddenWallpapers },
                         set: { model.requestSetShowsHiddenWallpapers($0) }

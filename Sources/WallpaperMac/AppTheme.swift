@@ -479,6 +479,9 @@ struct ThemeSearchField: View {
                 .font(AppTheme.Typography.body)
                 .foregroundStyle(AppTheme.Palette.text)
                 .focused($isFocused)
+                .onReceive(NotificationCenter.default.publisher(for: .wallpaperMacFocusSearch)) { _ in
+                    isFocused = true
+                }
             if !text.isEmpty {
                 Button {
                     text = ""

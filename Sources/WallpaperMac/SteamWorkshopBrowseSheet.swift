@@ -132,6 +132,7 @@ struct SteamWorkshopBrowseSheet: View {
     @AppStorage(SettingsKey.workshopDownloadRetryLimit)
     private var workshopDownloadRetryLimit = WorkshopDownloadRetryPolicy.defaultRetryLimit
     @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var selectedAgeRatings: Set<WorkshopAgeRating> = []
     @State private var selectedPresetFilter: WorkshopPresetFilter = .all
     @State private var selectedTags: Set<String> = []
@@ -430,6 +431,10 @@ struct SteamWorkshopBrowseSheet: View {
             TextField("按名称搜索，或粘贴工坊链接 / ID", text: $searchText)
                 .textFieldStyle(.plain)
                 .accessibilityLabel("搜索创意工坊")
+                .focused($isSearchFocused)
+                .onReceive(NotificationCenter.default.publisher(for: .wallpaperMacFocusSearch)) { _ in
+                    if isActive { isSearchFocused = true }
+                }
                 .onSubmit { reload() }
                 .onChange(of: searchText) { _ in
                     // Debounced live search: pasted links are handled on submit.

@@ -474,7 +474,7 @@ private struct SettingsView: View {
             .sheet(isPresented: $isSteamLoginPresented, onDismiss: {
                 Task { await refreshSteamLoginState() }
             }) {
-                SteamLoginSheet {}
+                SteamLoginSheet(onLoggedIn: nil, onCancelled: nil)
             }
             .onAppear { Task { await refreshSteamLoginState() } }
 

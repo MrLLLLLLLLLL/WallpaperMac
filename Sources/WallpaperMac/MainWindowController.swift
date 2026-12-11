@@ -48,6 +48,21 @@ final class MainWindowController: NSWindowController {
         model.openWorkshopWorkspace()
     }
 
+    func beginWallpaperImport() {
+        model.importWallpapers()
+    }
+
+    func focusSearch() {
+        if model.destination == .displaysOverview {
+            model.destination = .all
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .wallpaperMacFocusSearch, object: nil)
+            }
+        } else {
+            NotificationCenter.default.post(name: .wallpaperMacFocusSearch, object: nil)
+        }
+    }
+
     func dismissWorkshopBrowseForTermination() {
         model.shutdownWorkshopWorkspace()
     }
@@ -102,4 +117,8 @@ extension MainWindowController: NSWindowDelegate {
         frame.size.height = max(frame.height, minimum.height)
         window.setFrame(frame, display: true)
     }
+}
+
+extension Notification.Name {
+    static let wallpaperMacFocusSearch = Notification.Name("WallpaperMacFocusSearch")
 }

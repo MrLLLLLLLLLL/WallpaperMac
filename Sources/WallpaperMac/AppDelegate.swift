@@ -87,6 +87,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenuItem.title = "WallpaperMac"
 
         let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(showSettingsWindowAction(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        settingsItem.keyEquivalentModifierMask = [.command]
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+
         let quitItem = NSMenuItem(
             title: "退出 WallpaperMac",
             action: #selector(quitApplicationAction(_:)),
@@ -98,6 +108,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        fileMenuItem.title = "文件"
+        let fileMenu = NSMenu(title: "文件")
+        let importItem = NSMenuItem(
+            title: "导入壁纸…",
+            action: #selector(importWallpapersAction(_:)),
+            keyEquivalent: "o"
+        )
+        importItem.target = self
+        importItem.keyEquivalentModifierMask = [.command]
+        fileMenu.addItem(importItem)
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
 
         // AppKit routes standard text editing key equivalents through the
         // main menu. Without an Edit menu, ⌘C/⌘V/⌘X/⌘A never reach the
@@ -126,7 +150,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let findMenuItem = NSMenuItem()
+        findMenuItem.title = "查找"
+        let findMenu = NSMenu(title: "查找")
+        let searchItem = NSMenuItem(
+            title: "搜索当前工作区…",
+            action: #selector(focusSearchAction(_:)),
+            keyEquivalent: "f"
+        )
+        searchItem.target = self
+        searchItem.keyEquivalentModifierMask = [.command]
+        findMenu.addItem(searchItem)
+        findMenuItem.submenu = findMenu
+        mainMenu.addItem(findMenuItem)
+
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func showSettingsWindowAction(_ sender: Any?) {
+        showSettingsWindow()
+    }
+
+    @objc private func importWallpapersAction(_ sender: Any?) {
+        showMainWindow()
+        mainWindowController?.beginWallpaperImport()
+    }
+
+    @objc private func focusSearchAction(_ sender: Any?) {
+        showMainWindow()
+        mainWindowController?.focusSearch()
     }
 
     @objc private func quitApplicationAction(_ sender: Any?) {
