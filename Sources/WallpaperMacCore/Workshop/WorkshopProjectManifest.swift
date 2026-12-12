@@ -227,6 +227,7 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
     /// Entry file relative to the project root (`Aurora.mp4`, `index.html`).
     public let file: String?
     public let preview: String?
+    public let tags: [String]?
     /// Workshop presets name the required web project using this top-level id.
     public let dependencyID: String?
     /// Defaults from `general.properties`, overlaid with non-null `preset` values.
@@ -240,6 +241,7 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
         let type: String?
         let file: String?
         let preview: String?
+        let tags: WorkshopJSONValue?
         let dependency: WorkshopJSONValue?
         let preset: [String: WorkshopJSONValue]?
         let general: General?
@@ -308,6 +310,7 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
         rawType: String? = nil,
         file: String? = nil,
         preview: String? = nil,
+        tags: [String]? = nil,
         dependencyID: String? = nil,
         propertyValues: [String: WorkshopJSONValue] = [:],
         propertyTypes: [String: String] = [:],
@@ -318,6 +321,7 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
         self.rawType = rawType
         self.file = file
         self.preview = preview
+        self.tags = tags.map(WallpaperTagFilter.normalized)
         self.dependencyID = dependencyID
         self.propertyValues = propertyValues
         self.propertyTypes = propertyTypes
@@ -388,12 +392,22 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
             if lhsOrder != rhsOrder { return lhsOrder < rhsOrder }
             return lhs.key.localizedStandardCompare(rhs.key) == .orderedAscending
         }
+        let tags: [String]?
+        if case .array(let values)? = wire.tags {
+            tags = WallpaperTagFilter.normalized(values.compactMap { value in
+                guard case .string(let tag) = value else { return nil }
+                return tag
+            })
+        } else {
+            tags = nil
+        }
         return WorkshopProjectManifest(
             title: wire.title?.trimmedOrNil,
             description: wire.description?.trimmedOrNil,
             rawType: wire.type?.trimmedOrNil,
             file: wire.file?.trimmedOrNil,
             preview: wire.preview?.trimmedOrNil,
+            tags: tags,
             dependencyID: dependencyID?.isEmpty == true ? nil : dependencyID,
             propertyValues: propertyValues,
             propertyTypes: properties.compactMapValues(\.type),

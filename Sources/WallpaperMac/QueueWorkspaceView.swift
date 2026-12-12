@@ -6,6 +6,7 @@ struct QueueWorkspaceView: View {
     let queueID: UUID
     @State private var isPickerPresented = false
     @State private var showingDeleteConfirmation = false
+    @State private var sidebarSection: QueueSidebarSection = .settings
 
     var body: some View {
         if let queue = model.queueLibrary.first(where: { $0.id == queueID }) {
@@ -23,18 +24,22 @@ struct QueueWorkspaceView: View {
                 membersColumn(queue)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 ThemeVerticalHairline()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        rulesSection(queue)
-                        bindingsSection(queue)
-                    }
-                    .padding(16)
-                }
-                .frame(width: 360)
-                .background(AppTheme.Palette.panel)
+                sidebar(queue)
+                    .frame(width: MainWindowMetrics.inspectorWidth)
             }
         }
         .background(AppTheme.Palette.canvas)
+        .onAppear { reconcileSelection(in: queue) }
+        .onChange(of: queueID) { _ in
+            model.selectedWallpaperID = nil
+            sidebarSection = .settings
+        }
+        .onChange(of: visibleEntries(for: queue).map(\.item.id)) { _ in
+            reconcileSelection(in: queue)
+        }
+        .onChange(of: model.selectedWallpaperID) { _ in
+            reconcileSelection(in: queue)
+        }
         .sheet(isPresented: $isPickerPresented) {
             QueueWallpaperPickerSheet(model: model, queue: queue)
         }
@@ -47,6 +52,31 @@ struct QueueWorkspaceView: View {
         } message: {
             Text("队列中的壁纸记录不会被删除；正在使用该队列的显示器会切换到默认队列。")
         }
+    }
+
+    private func sidebar(_ queue: PlaybackQueue) -> some View {
+        VStack(spacing: 0) {
+            Picker("队列右侧面板", selection: $sidebarSection) {
+                Text("壁纸详情").tag(QueueSidebarSection.wallpaper)
+                Text("队列设置").tag(QueueSidebarSection.settings)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(12)
+            ThemeHairline()
+            if sidebarSection == .wallpaper {
+                InspectorView(model: model)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        rulesSection(queue)
+                        bindingsSection(queue)
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .background(AppTheme.Palette.panel)
     }
 
     private func header(_ queue: PlaybackQueue) -> some View {
@@ -107,10 +137,20 @@ struct QueueWorkspaceView: View {
             if entries.isEmpty {
                 emptyMembers(queue)
             } else {
-                List {
+                List(selection: Binding<UUID?>(
+                    get: { selectedMemberID(in: queue) },
+                    set: { id in
+                        model.selectedWallpaperID = id
+                        reconcileSelection(in: queue)
+                    }
+                )) {
                     ForEach(entries, id: \.item.id) { entry in
                         memberRow(queue, entry: entry)
-                            .listRowBackground(Color.clear)
+                            .tag(entry.item.id)
+                            .listRowBackground(
+                                selectedMemberID(in: queue) == entry.item.id
+                                    ? AppTheme.Palette.accentWash : Color.clear
+                            )
                             .listRowSeparator(.hidden)
                     }
                     .onMove { source, destination in
@@ -128,6 +168,49 @@ struct QueueWorkspaceView: View {
     private func memberRow(_ queue: PlaybackQueue, entry: QueueMemberEntry) -> some View {
         let item = entry.item
         let hasHidden = hasHiddenMembers(for: queue)
+        return HStack(spacing: 10) {
+            Button {
+                model.selectedWallpaperID = item.id
+                sidebarSection = .wallpaper
+            } label: {
+                memberLabel(entry)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看壁纸详情：\(item.name)")
+            .accessibilityValue(selectedMemberID(in: queue) == item.id ? "已选中" : "未选中")
+            .help("在右侧查看壁纸详情")
+            TextField("默认", value: Binding(
+                get: { queue.intervalOverride(for: item.id) },
+                set: { value in
+                    update(queue) { $0.setIntervalOverride(value, for: item.id) }
+                }
+            ), format: .number)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 64)
+            .disabled(hasHidden)
+            .accessibilityLabel("\(item.name) 的播放时长（秒）")
+            Text("秒")
+                .font(AppTheme.Typography.micro)
+                .foregroundStyle(AppTheme.Palette.textTertiary)
+            Button(role: .destructive) {
+                model.removeWallpapers([item.id], from: queue.id)
+            } label: {
+                Image(systemName: "minus.circle")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(AppTheme.Palette.textSecondary)
+            .disabled(hasHidden)
+            .help("从队列移除")
+            .accessibilityLabel("从队列移除 \(item.name)")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func memberLabel(_ entry: QueueMemberEntry) -> some View {
+        let item = entry.item
         return HStack(spacing: 10) {
             Text("\(entry.position + 1)")
                 .font(AppTheme.Typography.mono(9))
@@ -162,30 +245,22 @@ struct QueueWorkspaceView: View {
                 .foregroundStyle(AppTheme.Palette.textTertiary)
             }
             Spacer(minLength: 8)
-            TextField("默认", value: Binding(
-                get: { queue.intervalOverride(for: item.id) },
-                set: { value in
-                    update(queue) { $0.setIntervalOverride(value, for: item.id) }
-                }
-            ), format: .number)
-            .textFieldStyle(.roundedBorder)
-            .frame(width: 64)
-            .disabled(hasHidden)
-            Text("秒")
-                .font(AppTheme.Typography.micro)
-                .foregroundStyle(AppTheme.Palette.textTertiary)
-            Button(role: .destructive) {
-                model.removeWallpapers([item.id], from: queue.id)
-            } label: {
-                Image(systemName: "minus.circle")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(AppTheme.Palette.textSecondary)
-            .disabled(hasHidden)
-            .help("从队列移除")
         }
-        .padding(.vertical, 4)
+    }
+
+    private func selectedMemberID(in queue: PlaybackQueue) -> UUID? {
+        guard let item = model.selectedWallpaper,
+              queue.wallpaperIDs.contains(item.id) else { return nil }
+        return item.id
+    }
+
+    private func reconcileSelection(in queue: PlaybackQueue) {
+        if selectedMemberID(in: queue) != nil {
+            sidebarSection = .wallpaper
+        } else {
+            model.selectedWallpaperID = nil
+            sidebarSection = .settings
+        }
     }
 
     private func emptyMembers(_ queue: PlaybackQueue) -> some View {
@@ -472,6 +547,11 @@ struct QueueWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppTheme.Palette.canvas)
     }
+}
+
+private enum QueueSidebarSection {
+    case wallpaper
+    case settings
 }
 
 private struct QueueMemberEntry {

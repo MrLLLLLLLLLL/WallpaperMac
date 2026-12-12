@@ -58,6 +58,124 @@ func testWallpaperMetadataRoundTrips() throws {
     try expect(decoded, equals: metadata, "wallpaper metadata should round-trip")
 }
 
+func testLibraryTagCodingKeepsLegacyAndKnownEmptyDistinct() throws {
+    let item = WallpaperItem(name: "旧壁纸", type: .image, sourceURL: URL(fileURLWithPath: "/tmp/tags.png"), storageMode: .externalReference)
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    var json = try require(JSONSerialization.jsonObject(with: encoder.encode(item)) as? [String: Any], "item encodes as an object")
+    json.removeValue(forKey: "tags")
+    let legacy = try decoder.decode(WallpaperItem.self, from: JSONSerialization.data(withJSONObject: json))
+    try expect(legacy.tags, equals: nil, "old records must remain eligible for tag enrichment")
+    json["tags"] = [" Anime ", "anime", "", "自然", "\n自然 "]
+    let tagged = try decoder.decode(WallpaperItem.self, from: JSONSerialization.data(withJSONObject: json))
+    try expect(tagged.tags, equals: ["Anime", "自然"], "decoding trims and deduplicates tags without dropping unknown labels")
+    try expect(try decoder.decode(WallpaperItem.self, from: encoder.encode(tagged)), equals: tagged, "tagged items round trip")
+    var knownEmpty = item
+    knownEmpty.tags = []
+    try expect(try decoder.decode(WallpaperItem.self, from: encoder.encode(knownEmpty)).tags, equals: [], "a successful empty result must not become unknown again")
+}
+
+func testLibraryTagFilterMatchesAnySelectionBeforePagination() throws {
+    func item(_ name: String, _ tags: [String]?) -> WallpaperItem {
+        WallpaperItem(name: name, type: .image, sourceURL: URL(fileURLWithPath: "/tmp/\(name).png"), storageMode: .externalReference, tags: tags)
+    }
+    let items = [item("forest", ["Nature"]), item("anime", ["Anime"]), item("both", ["Nature", "Anime"]), item("empty", []), item("unknown", nil)]
+    let selected: Set<String> = [" NATURE ", "anime"]
+    let filtered = items.filter { WallpaperTagFilter.matches($0, selectedTags: selected) }
+    try expect(filtered.map(\.name), equals: ["forest", "anime", "both"], "multiple tags match any selected value, not every value")
+    let searched = filtered.filter { $0.name.contains("o") }
+    try expect(searched.map(\.name), equals: ["forest", "both"], "name search intersects tag results")
+    try expect(WallpaperLibraryPagination.page(from: filtered, pageNumber: 2, pageSize: 2).map(\.name), equals: ["both"], "pagination is applied after filtering")
+    try expect(items.allSatisfy { WallpaperTagFilter.matches($0, selectedTags: []) }, "clearing filters includes untagged and unknown items")
+    try expect(WallpaperTagFilter.matches(items[3], selectedTags: [" "]), "blank labels do not exclude every wallpaper")
+    try expect(!WallpaperTagFilter.matches(items[0], selectedTags: ["Nat"]), "tags match whole labels rather than substrings")
+}
+
+func testLibraryTagOptionsExcludeLockedHiddenLabelsAndCounts() throws {
+    let visible = WallpaperItem(name: "visible", type: .image, sourceURL: URL(fileURLWithPath: "/tmp/visible.png"), storageMode: .externalReference, tags: ["Anime", "ANIME", "Nature"])
+    let hidden = WallpaperItem(name: "hidden", type: .image, sourceURL: URL(fileURLWithPath: "/tmp/hidden.png"), isHidden: true, storageMode: .externalReference, tags: ["anime", "Private"])
+    let locked = WallpaperTagFilter.options(in: [visible, hidden], showsHiddenWallpapers: false)
+    try expect(locked.map(\.id), equals: ["anime", "nature"], "locked hidden-only labels must not appear")
+    try expect(locked.first?.count, equals: 1, "hidden and duplicate tags must not inflate counts")
+    let unlocked = WallpaperTagFilter.options(in: [visible, hidden], showsHiddenWallpapers: true)
+    try expect(unlocked.first(where: { $0.id == "anime" })?.count, equals: 2, "unlocked hidden wallpapers participate in counts")
+    try expect(unlocked.first(where: { $0.id == "private" })?.count, equals: 1, "unlocked labels become available")
+    let selection: Set<String> = ["private", "anime"]
+    try expect(selection.intersection(locked.map(\.id)), equals: ["anime"], "relocking can prune hidden-only selections")
+}
+
+func testLibraryTagPatchesPreserveConcurrentEditsAndRejectStaleTargets() throws {
+    let fixture = try Fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    var item = WallpaperItem(name: "original", type: .image, sourceURL: fixture.root.appendingPathComponent("photo.png"), storageMode: .externalReference, workshopItemID: "123456", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
+    try fixture.store.save(items: [item])
+    let patch = WallpaperStore.TagPatch(tags: [" Nature ", "nature"], sourceURL: item.sourceURL, workshopItemID: item.workshopItemID)
+    item.name = "renamed while fetching"
+    item.isHidden = true
+    item.isFavorite = true
+    item.groupID = UUID()
+    _ = try fixture.store.update(item: item)
+    let updated = try require(fixture.store.updateTags([item.id: patch]).first, "unknown tags should be patched")
+    var expected = item
+    expected.tags = ["Nature"]
+    try expect(updated, equals: expected, "enrichment must retain concurrent name, favorite, group and hidden edits")
+    let reloaded = try require(WallpaperStore(libraryURL: fixture.library).items().first, "patch persists across restart")
+    try expect(reloaded.tags, equals: ["Nature"], "normalized tags are saved")
+    let lateResult = try fixture.store.updateTags([item.id: .init(tags: ["Anime"], sourceURL: item.sourceURL, workshopItemID: item.workshopItemID)])
+    try expect(lateResult.isEmpty, "late responses must not replace known tags")
+    item.tags = nil
+    item.workshopItemID = "654321"
+    _ = try fixture.store.update(item: item)
+    let reidentifiedResult = try fixture.store.updateTags([item.id: patch])
+    try expect(reidentifiedResult.isEmpty, "a changed workshop identity rejects stale tags")
+    item.workshopItemID = patch.workshopItemID
+    item.sourceURL = fixture.root.appendingPathComponent("replacement.png")
+    _ = try fixture.store.update(item: item)
+    let relocatedResult = try fixture.store.updateTags([item.id: patch])
+    try expect(relocatedResult.isEmpty, "relocated or replaced sources reject stale tags")
+    try fixture.store.save(items: [])
+    let deletedResult = try fixture.store.updateTags([item.id: patch])
+    try expect(deletedResult.isEmpty, "deleted wallpapers must not be recreated")
+}
+
+func testLibraryTagImportReadsOnlyExplicitProjectManifest() throws {
+    let fixture = try Fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let project = fixture.root.appendingPathComponent("project", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    let entry = project.appendingPathComponent("index.html")
+    try Data("<html>test</html>".utf8).write(to: entry)
+    try Data(#"{"type":"web","file":"index.html","tags":[" Nature ","nature","新标签",42]}"#.utf8).write(to: project.appendingPathComponent("project.json"))
+    let imported = try fixture.store.importItem(at: project, storageMode: .managedCopy)
+    try expect(imported.tags, equals: ["Nature", "新标签"], "explicit project imports retain valid author labels")
+    let singleFile = try fixture.store.importItem(at: entry, storageMode: .managedCopy)
+    try expect(singleFile.tags, equals: nil, "single-file imports must not read or inherit their parent project's tags")
+    let malformed = try WorkshopProjectManifest.parse(data: Data(#"{"type":"video","file":"clip.mp4","tags":42}"#.utf8))
+    try expect(malformed.tags, equals: nil, "malformed optional tags must not break an otherwise valid project")
+    let knownEmpty = try WorkshopProjectManifest.parse(data: Data(#"{"type":"video","tags":[]}"#.utf8))
+    try expect(knownEmpty.tags, equals: [], "known empty local tags remain distinct from missing tags")
+}
+
+func testLibraryTagWorkerPersistsBrowseTagsDuringImport() async throws {
+    let fixture = try Fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let source = fixture.root.appendingPathComponent("photo.png")
+    try Data("image".utf8).write(to: source)
+    let worker = WallpaperStoreWorker(libraryURL: fixture.library)
+    let imported = try await worker.importItems(at: [source], entryURL: nil, storageMode: .managedCopy, tags: [" Anime ", "anime", "Landscape"])
+    try expect(imported.importedIDs.count, equals: 1, "worker should import the tagged resource")
+    try expect(imported.snapshot.items.first?.tags, equals: ["Anime", "Landscape"], "browse tags persist even when the imported asset has no manifest")
+    let reloaded = try await WallpaperStoreWorker(libraryURL: fixture.library).loadLibrary()
+    try expect(reloaded.items.first?.tags, equals: ["Anime", "Landscape"], "tags survive loading through a new worker")
+    let project = fixture.root.appendingPathComponent("web-project", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    try Data("<html>test</html>".utf8).write(to: project.appendingPathComponent("index.html"))
+    try Data(#"{"type":"web","file":"index.html","tags":["Local"]}"#.utf8).write(to: project.appendingPathComponent("project.json"))
+    let webImport = try await worker.importItems(at: [project], entryURL: nil, storageMode: .managedCopy, tags: ["Workshop tag"])
+    let webID = try require(webImport.importedIDs.first, "tagged web project should import")
+    try expect(webImport.snapshot.items.first(where: { $0.id == webID })?.tags, equals: ["Workshop tag"], "current Workshop metadata takes precedence over bundled project tags")
+}
+
 func testLegacyWallpaperJSONWithoutMetadataDecodes() throws {
     let fixture = try Fixture()
     let id = UUID()
@@ -4445,6 +4563,12 @@ private final class Counter: @unchecked Sendable {
 }
 
 let tests: [(String, () throws -> Void)] = [
+    ("library tags preserve legacy and known empty records", testLibraryTagCodingKeepsLegacyAndKnownEmptyDistinct),
+    ("library tags match any selection before pagination", testLibraryTagFilterMatchesAnySelectionBeforePagination),
+    ("library tags exclude locked hidden labels and counts", testLibraryTagOptionsExcludeLockedHiddenLabelsAndCounts),
+    ("library tags patch fields and reject stale responses", testLibraryTagPatchesPreserveConcurrentEditsAndRejectStaleTargets),
+    ("library tags import only explicit project manifests", testLibraryTagImportReadsOnlyExplicitProjectManifest),
+    ("library tags persist through worker imports", { try runAsyncTest { try await testLibraryTagWorkerPersistsBrowseTagsDuringImport() } }),
     ("wallpaper metadata round trips", testWallpaperMetadataRoundTrips),
     ("legacy wallpaper JSON without metadata decodes", testLegacyWallpaperJSONWithoutMetadataDecodes),
     ("bulk metadata save preserves wallpaper state", testBulkMetadataSavePreservesWallpaperState),

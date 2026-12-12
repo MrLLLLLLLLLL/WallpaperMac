@@ -98,7 +98,7 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, type, sourceURL, playbackURL, entryURL, relativeEntryPath, storageMode, thumbnailURL, lockScreenOverrideURL, metadata, availability
         case createdAt, lastUsedAt, isFavorite, groupID, fitModeOverride, isHidden
-        case workshopItemID, workshopProperties, workshopPropertyDefaults
+        case workshopItemID, workshopProperties, workshopPropertyDefaults, tags
     }
 
     public let id: UUID
@@ -132,6 +132,9 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
     /// Steam Workshop id for items imported through the Workshop browser.
     /// Optional so older library indexes continue to decode unchanged.
     public var workshopItemID: String?
+    /// Author tags retained from Workshop or an explicitly imported project.
+    /// nil means not yet fetched; [] means fetched with no tags.
+    public var tags: [String]?
     /// Resolved Wallpaper Engine settings carried by a Workshop preset.
     public var workshopProperties: [String: WorkshopJSONValue]?
     /// Original resolved values used by this wallpaper, for a one-click reset.
@@ -161,6 +164,7 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
         // must not sort the item as brand new.
         availability = try container.decodeIfPresent(WallpaperAvailability.self, forKey: .availability) ?? .missing
         workshopItemID = try container.decodeIfPresent(String.self, forKey: .workshopItemID)
+        tags = try container.decodeIfPresent([String].self, forKey: .tags).map(WallpaperTagFilter.normalized)
         workshopProperties = try container.decodeIfPresent(
             [String: WorkshopJSONValue].self,
             forKey: .workshopProperties
@@ -191,6 +195,7 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
         metadata: WallpaperMetadata? = nil,
         availability: WallpaperAvailability = .available,
         workshopItemID: String? = nil,
+        tags: [String]? = nil,
         workshopProperties: [String: WorkshopJSONValue]? = nil,
         workshopPropertyDefaults: [String: WorkshopJSONValue]? = nil,
         createdAt: Date = Date(),
@@ -213,6 +218,7 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
         self.metadata = metadata
         self.availability = availability
         self.workshopItemID = workshopItemID
+        self.tags = tags.map(WallpaperTagFilter.normalized)
         self.workshopProperties = workshopProperties
         self.workshopPropertyDefaults = workshopPropertyDefaults
         self.createdAt = createdAt

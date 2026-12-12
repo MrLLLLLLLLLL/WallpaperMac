@@ -2341,7 +2341,8 @@ struct SteamWorkshopBrowseSheet: View {
                     itemID: item.id,
                     username: UserDefaults.standard.string(forKey: SteamSessionStore.usernameDefaultsKey) ?? "",
                     password: "", // session cache: empty password, SteamCMD reuses HOME login
-                    steamGuardCode: nil
+                    steamGuardCode: nil,
+                    tags: item.metadataLoaded ? item.tags : nil
                 ) { progress in
                     Task { @MainActor in
                         guard isDownloading, activeDownloadItem?.id == item.id else { return }

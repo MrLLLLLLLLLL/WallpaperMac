@@ -556,7 +556,12 @@ public final class WallpaperStore {
     }
 
     @discardableResult
-    public func importItem(at sourceURL: URL, storageMode: StorageMode, entryURL: URL? = nil) throws -> WallpaperItem {
+    public func importItem(
+        at sourceURL: URL,
+        storageMode: StorageMode,
+        entryURL: URL? = nil,
+        tags: [String]? = nil
+    ) throws -> WallpaperItem {
         guard sourceURL.isFileURL else {
             throw WallpaperStoreError.unsupportedSource(sourceURL)
         }
@@ -645,7 +650,10 @@ public final class WallpaperStore {
                 entryURL: resolvedEntryURL,
                 relativeEntryPath: relativeEntryPath,
                 storageMode: storageMode,
-                thumbnailURL: thumbnailURL
+                thumbnailURL: thumbnailURL,
+                tags: tags ?? (sourceIsDirectory
+                    ? (try? WorkshopProjectManifest.parse(at: sourceURL.appendingPathComponent("project.json")))?.tags
+                    : nil)
             )
             var currentItems = try items()
             currentItems.append(item)
@@ -836,6 +844,37 @@ public final class WallpaperStore {
         public init(metadata: WallpaperMetadata? = nil, thumbnailURL: URL? = nil) {
             self.metadata = metadata
             self.thumbnailURL = thumbnailURL
+        }
+    }
+
+    /// Fills unknown tags only. A moved/reidentified/deleted item or a newer
+    /// tag value must not be overwritten by a delayed network response.
+    @discardableResult
+    public func updateTags(_ patches: [UUID: TagPatch]) throws -> [WallpaperItem] {
+        guard !patches.isEmpty else { return [] }
+        var currentItems = try items()
+        var updated: [WallpaperItem] = []
+        for index in currentItems.indices {
+            guard let patch = patches[currentItems[index].id],
+                  currentItems[index].tags == nil,
+                  currentItems[index].sourceURL == patch.sourceURL,
+                  currentItems[index].workshopItemID == patch.workshopItemID else { continue }
+            currentItems[index].tags = WallpaperTagFilter.normalized(patch.tags)
+            updated.append(currentItems[index])
+        }
+        if !updated.isEmpty { try save(currentItems) }
+        return updated
+    }
+
+    public struct TagPatch: Equatable, Sendable {
+        public let tags: [String]
+        public let sourceURL: URL
+        public let workshopItemID: String?
+
+        public init(tags: [String], sourceURL: URL, workshopItemID: String?) {
+            self.tags = tags
+            self.sourceURL = sourceURL
+            self.workshopItemID = workshopItemID
         }
     }
 

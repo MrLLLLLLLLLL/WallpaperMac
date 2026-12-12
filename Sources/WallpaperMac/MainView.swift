@@ -162,6 +162,9 @@ final class LibraryViewModel: ObservableObject {
     @Published var destination: SidebarDestination = .all { didSet { resetPagination() } }
     @Published var searchText = "" { didSet { resetPagination() } }
     @Published var selectedType: WallpaperType? { didSet { resetPagination() } }
+    @Published private(set) var selectedTags: Set<String> = [] { didSet { resetPagination() } }
+    @Published private(set) var isUpdatingTags = false
+    @Published private(set) var tagEnrichmentError: String?
     @Published var statusFilter: WallpaperStatusFilter = .all { didSet { resetPagination() } }
     @Published var sortOrder: WallpaperSortOrder = .recentlyAdded { didSet { resetPagination() } }
     @Published var layout: LibraryLayout = .grid
@@ -185,7 +188,12 @@ final class LibraryViewModel: ObservableObject {
     @Published private(set) var pendingWebEntryCandidates: [URL] = []
     @Published private(set) var isImportInspectionInProgress = false
     @Published var importSummary: ImportSummary?
-    @Published var showsHiddenWallpapers = false
+    @Published var showsHiddenWallpapers = false {
+        didSet {
+            pruneTagSelection()
+            resetPagination()
+        }
+    }
     @Published private(set) var hiddenPasswordIsSet = false
     @Published var hiddenAuthRequest: HiddenWallpaperAuthRequest?
     @Published var hiddenAuthError: String?
@@ -211,6 +219,9 @@ final class LibraryViewModel: ObservableObject {
     var canUndoToast: Bool { undoOperation != nil }
     private var activeToastID: UUID?
     private var metadataEnrichmentTask: Task<Void, Never>?
+    private var tagEnrichmentTask: Task<Void, Never>?
+    private var attemptedWorkshopTagIDs: Set<String> = []
+    private let workshopTagClient: WorkshopMetadataClient
     private var metadataEnrichmentGeneration = 0
     private var libraryLoadTask: Task<Void, Never>?
     private var libraryLoadGeneration = 0
@@ -256,13 +267,19 @@ final class LibraryViewModel: ObservableObject {
         destination = .all
     }
 
-    init() {
+    init(
+        libraryURL initialLibraryURL: URL? = nil,
+        configurationDirectory: URL? = nil,
+        workshopTagClient: WorkshopMetadataClient = WorkshopMetadataClient()
+    ) {
+        self.workshopTagClient = workshopTagClient
         let defaults = UserDefaults.standard
         let defaultLibraryURL = Self.defaultLibraryURL
         let configuredPath = defaults.string(forKey: SettingsKey.libraryPath)
-        let access = WallpaperLibraryAccess(configurationDirectory: Self.configurationDirectory)
+        let access = WallpaperLibraryAccess(configurationDirectory: configurationDirectory ?? Self.configurationDirectory)
         libraryAccess = access
-        let resolvedURL = access.restore(defaultURL: defaultLibraryURL, persistedPath: configuredPath)
+        let resolvedURL = initialLibraryURL
+            ?? access.restore(defaultURL: defaultLibraryURL, persistedPath: configuredPath)
         shouldCreateMissingLibraryDirectory = configuredPath == nil
             || resolvedURL.standardizedFileURL == defaultLibraryURL.standardizedFileURL
         libraryURL = resolvedURL
@@ -432,6 +449,7 @@ final class LibraryViewModel: ObservableObject {
         statusBarObservers.forEach(NotificationCenter.default.removeObserver)
         metadataEnrichmentTask?.cancel()
         libraryLoadTask?.cancel()
+        tagEnrichmentTask?.cancel()
     }
 
     static var configurationDirectory: URL {
@@ -477,6 +495,8 @@ final class LibraryViewModel: ObservableObject {
     var selectedWallpaper: WallpaperItem? {
         guard let selectedWallpaperID,
               let item = wallpapers.first(where: { $0.id == selectedWallpaperID }) else { return nil }
+        if case .queue(let queueID) = destination,
+           !queueLibrary.contains(where: { $0.id == queueID && $0.wallpaperIDs.contains(item.id) }) { return nil }
         if item.isHidden && !showsHiddenWallpapers { return nil }
         return item
     }
@@ -535,7 +555,8 @@ final class LibraryViewModel: ObservableObject {
             case .favorites:
                 matchesDestination = item.isFavorite
             }
-            return matchesHidden && matchesSearch && matchesType && matchesStatus && matchesDestination
+            let matchesTags = WallpaperTagFilter.matches(item, selectedTags: selectedTags)
+            return matchesHidden && matchesSearch && matchesType && matchesStatus && matchesDestination && matchesTags
         }
         return filtered.sorted { lhs, rhs in
             switch sortOrder {
@@ -547,6 +568,33 @@ final class LibraryViewModel: ObservableObject {
                 return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
         }
+    }
+
+    var availableTagOptions: [WallpaperTagOption] {
+        WallpaperTagFilter.options(in: wallpapers, showsHiddenWallpapers: showsHiddenWallpapers)
+    }
+
+    func toggleTag(_ option: WallpaperTagOption) {
+        if selectedTags.contains(option.id) {
+            selectedTags.remove(option.id)
+        } else {
+            guard availableTagOptions.contains(where: { $0.id == option.id }) else { return }
+            selectedTags.insert(option.id)
+        }
+    }
+
+    func clearTagFilter() { selectedTags = [] }
+
+    func clearLibraryFilters() {
+        searchText = ""
+        selectedType = nil
+        statusFilter = .all
+        clearTagFilter()
+    }
+
+    private func pruneTagSelection() {
+        let valid = selectedTags.intersection(availableTagOptions.map(\.id))
+        if valid != selectedTags { selectedTags = valid }
     }
 
     /// Reconciles persisted display assignments after each completed library load.
@@ -596,6 +644,7 @@ final class LibraryViewModel: ObservableObject {
     private func applyLibrarySnapshot(_ snapshot: WallpaperLibrarySnapshot) {
         wallpapers = snapshot.items
         groups = snapshot.groups
+        pruneTagSelection()
         resetPagination()
         let validIDs = Set(wallpapers.map(\.id))
         selectedWallpaperIDs = selectedWallpaperIDs.intersection(validIDs)
@@ -603,6 +652,7 @@ final class LibraryViewModel: ObservableObject {
             self.selectedWallpaperID = nil
         }
         pruneHiddenSelection()
+        startTagEnrichment()
     }
 
     private func pruneHiddenSelection() {
@@ -753,8 +803,11 @@ final class LibraryViewModel: ObservableObject {
                 }
                 var merged = self.wallpapers
                 for item in updated {
-                    guard let index = merged.firstIndex(where: { $0.id == item.id }) else { continue }
-                    merged[index] = item
+                    guard let index = merged.firstIndex(where: {
+                        $0.id == item.id && $0.sourceURL == item.sourceURL && $0.entryURL == item.entryURL
+                    }) else { continue }
+                    merged[index].metadata = item.metadata
+                    merged[index].thumbnailURL = item.thumbnailURL
                 }
                 self.wallpapers = merged
                 self.refreshVisibleWallpapers()
@@ -762,6 +815,72 @@ final class LibraryViewModel: ObservableObject {
                 guard self.isCurrentLibrarySession(session) else { return }
                 self.lastError = "保存资源信息失败：\(error.localizedDescription)"
             }
+        }
+    }
+
+    func retryTagEnrichment() {
+        guard tagEnrichmentTask == nil else { return }
+        attemptedWorkshopTagIDs = []
+        tagEnrichmentError = nil
+        startTagEnrichment()
+    }
+
+    private func startTagEnrichment() {
+        guard tagEnrichmentTask == nil else { return }
+        let candidates = wallpapers.filter { item in
+            guard item.tags == nil, let id = item.workshopItemID else { return false }
+            return !attemptedWorkshopTagIDs.contains(id) && !id.isEmpty
+                && id.count <= 20 && id.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+        let ids = Array(Set(candidates.compactMap(\.workshopItemID))).sorted()
+        guard !ids.isEmpty else { return }
+        attemptedWorkshopTagIDs.formUnion(ids)
+        isUpdatingTags = true
+        let session = librarySessionID
+        let worker = storeWorker
+        let client = workshopTagClient
+        tagEnrichmentTask = Task { [weak self] in
+            var incomplete = false
+            do {
+                for offset in stride(from: 0, to: ids.count, by: 50) {
+                    try Task.checkCancellation()
+                    let batch = Array(ids[offset..<min(offset + 50, ids.count)])
+                    let metadata = try await client.fetchBatch(itemIDs: batch)
+                    try Task.checkCancellation()
+                    guard let self, self.isCurrentLibrarySession(session) else { return }
+                    var tagsByID: [String: [String]] = [:]
+                    for row in metadata where row.isWallpaperEngineItem {
+                        tagsByID[row.itemID] = row.tags
+                    }
+                    if batch.contains(where: { tagsByID[$0] == nil }) { incomplete = true }
+                    var patches: [UUID: WallpaperStore.TagPatch] = [:]
+                    for item in candidates {
+                        guard let id = item.workshopItemID, let tags = tagsByID[id] else { continue }
+                        patches[item.id] = .init(tags: tags, sourceURL: item.sourceURL, workshopItemID: id)
+                    }
+                    let updated = try await worker.updateTags(patches)
+                    try Task.checkCancellation()
+                    guard self.isCurrentLibrarySession(session) else { return }
+                    // Merge only tags; user edits may have landed while the
+                    // worker was saving the network response.
+                    for item in updated {
+                        guard let index = self.wallpapers.firstIndex(where: {
+                            $0.id == item.id && $0.sourceURL == item.sourceURL && $0.workshopItemID == item.workshopItemID
+                        }) else { continue }
+                        self.wallpapers[index].tags = item.tags
+                    }
+                    self.refreshVisibleWallpapers()
+                }
+                guard let self, self.isCurrentLibrarySession(session) else { return }
+                self.tagEnrichmentError = incomplete ? "部分工坊壁纸暂时无法取得标签，可稍后重试。" : nil
+            } catch {
+                guard !Task.isCancelled, let self, self.isCurrentLibrarySession(session) else { return }
+                self.tagEnrichmentError = "工坊标签暂时无法获取，已有标签仍可使用。"
+            }
+            guard let self, self.isCurrentLibrarySession(session) else { return }
+            self.isUpdatingTags = false
+            self.tagEnrichmentTask = nil
+            self.startTagEnrichment()
         }
     }
 
@@ -1085,6 +1204,7 @@ final class LibraryViewModel: ObservableObject {
         username: String,
         password: String,
         steamGuardCode: String?,
+        tags: [String]? = nil,
         onProgress: @escaping @Sendable (WorkshopDownloadProgress) -> Void
     ) async throws -> WorkshopDownloadResult {
         let context = WorkshopDownloadCoordinator.Context(
@@ -1178,11 +1298,20 @@ final class LibraryViewModel: ObservableObject {
             let importResult: WallpaperImportResult
             switch importPlan {
             case .video(let sourceURL, _):
-                importResult = try await worker.importItems(at: [sourceURL], entryURL: nil, storageMode: .managedCopy)
+                let projectTags = (try? WorkshopProjectManifest.parse(
+                    at: sourceURL.deletingLastPathComponent().appendingPathComponent("project.json")
+                ))?.tags
+                importResult = try await worker.importItems(
+                    at: [sourceURL], entryURL: nil, storageMode: .managedCopy,
+                    tags: download.itemID == itemID ? tags ?? projectTags : projectTags
+                )
             case .webProject(let directory, let entryFile, _),
                  .webPreset(let directory, let entryFile, _, _, _, _):
                 let entry = WorkshopImportPlanner.resolveEntry(entryFile, in: directory)
-                importResult = try await worker.importItems(at: [directory], entryURL: entry, storageMode: .managedCopy)
+                importResult = try await worker.importItems(
+                    at: [directory], entryURL: entry, storageMode: .managedCopy,
+                    tags: download.itemID == itemID ? tags : nil
+                )
             case .unsupported(let reason):
                 throw reason
             }
@@ -1347,6 +1476,12 @@ final class LibraryViewModel: ObservableObject {
         librarySessionID = UUID()
         metadataEnrichmentTask?.cancel()
         libraryLoadTask?.cancel()
+        tagEnrichmentTask?.cancel()
+        tagEnrichmentTask = nil
+        attemptedWorkshopTagIDs = []
+        isUpdatingTags = false
+        tagEnrichmentError = nil
+        selectedTags = []
         wallpapers = []
         groups = []
         visibleWallpapers = []
@@ -1919,6 +2054,7 @@ final class LibraryViewModel: ObservableObject {
             if isHidden {
                 self.wallpaperManager.removeHiddenItemsFromDefaultQueues(ids)
             }
+            self.pruneTagSelection()
             self.refreshVisibleWallpapers()
             if !self.showsHiddenWallpapers {
                 self.wallpaperManager.setShowsHiddenWallpapers(
@@ -3652,6 +3788,8 @@ private struct LibraryContentView: View {
             libraryHeader
 
             ThemeHairline()
+            LibraryTagFilterBar(model: model)
+            ThemeHairline()
 
             if model.filteredWallpapers.isEmpty {
                 EmptyLibraryView(
@@ -3659,11 +3797,7 @@ private struct LibraryContentView: View {
                     importAction: { model.importWallpapers() },
                     importURLAction: { model.isWebURLImportPresented = true },
                     importWorkshopAction: { model.openWorkshopWorkspace() },
-                    clearFiltersAction: {
-                        model.searchText = ""
-                        model.selectedType = nil
-                        model.statusFilter = .all
-                    }
+                    clearFiltersAction: { model.clearLibraryFilters() }
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -4737,7 +4871,7 @@ private struct EmptyLibraryView: View {
     }
 }
 
-private struct InspectorView: View {
+struct InspectorView: View {
     @ObservedObject var model: LibraryViewModel
     @State private var showingRemoveConfirmation = false
 

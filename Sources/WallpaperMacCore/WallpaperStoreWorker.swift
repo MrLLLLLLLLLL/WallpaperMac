@@ -120,7 +120,8 @@ public actor WallpaperStoreWorker {
     public func importItems(
         at urls: [URL],
         entryURL: URL?,
-        storageMode: StorageMode
+        storageMode: StorageMode,
+        tags: [String]? = nil
     ) throws -> WallpaperImportResult {
         var importedIDs: [UUID] = []
         var failures: [String] = []
@@ -129,7 +130,7 @@ public actor WallpaperStoreWorker {
         for url in urls {
             do {
                 let selectedEntry = entryURL ?? preferredEntryURL(for: url)
-                let item = try store.importItem(at: url, storageMode: storageMode, entryURL: selectedEntry)
+                let item = try store.importItem(at: url, storageMode: storageMode, entryURL: selectedEntry, tags: tags)
                 importedIDs.append(item.id)
             } catch {
                 failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
@@ -232,6 +233,10 @@ public actor WallpaperStoreWorker {
 
     public func updateHidden(id: UUID, isHidden: Bool) throws -> WallpaperItem {
         try store.updateHidden(id: id, isHidden: isHidden)
+    }
+
+    public func updateTags(_ patches: [UUID: WallpaperStore.TagPatch]) throws -> [WallpaperItem] {
+        try store.updateTags(patches)
     }
 
     public func updateHidden(ids: Set<UUID>, isHidden: Bool) throws -> [WallpaperItem] {
