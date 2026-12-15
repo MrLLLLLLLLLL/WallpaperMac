@@ -198,10 +198,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.endAttachedSheets()
             try? await Task.sleep(for: .milliseconds(50))
-            self.terminationPrepared = true
-            self.terminationTask = nil
-            NSApp.terminate(nil)
+            // Finish asynchronously while AppKit is still accepting events.
+            // An unresponsive filesystem cannot hold the application forever.
+            let deadline = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard let self, self.terminationTask != nil else { return }
+                NSLog("WallpaperMac: playback persistence timed out during shutdown")
+                self.terminationTask?.cancel()
+                self.finishTermination()
+            }
+            do {
+                try await self.mainWindowController?.flushForTermination()
+            } catch {
+                NSLog("WallpaperMac: shutdown persistence failed: %@", error.localizedDescription)
+            }
+            deadline.cancel()
+            if !Task.isCancelled { self.finishTermination() }
         }
+    }
+
+    private func finishTermination() {
+        terminationPrepared = true
+        terminationTask = nil
+        NSApp.terminate(nil)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -323,17 +342,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let restoredImages = LockScreenWallpaperService.shared.restoreOriginalWallpapers()
         if restoredImages > 0 {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.75))
-        }
-        // Give queued JSON writes a chance to reach disk before the process
-        // exits, so a fast queue change right before quitting is not lost.
-        NotificationCenter.default.post(name: .wallpaperMacFlushPersistence, object: nil)
-        // Spin the run loop until the observer's async flush completes (or a
-        // hard cap). A fixed sleep can return before a slow write finishes;
-        // the cap bounds shutdown even if a write hangs.
-        let deadline = Date(timeIntervalSinceNow: 3.0)
-        while Date() < deadline {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
-            if !UserDefaults.standard.bool(forKey: "WallpaperMacPersistenceFlushPending") { break }
         }
     }
 }

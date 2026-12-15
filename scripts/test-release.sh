@@ -80,6 +80,9 @@ cd "$ROOT"
 printf '%s\n' '== Web wallpaper template validation =='
 ./scripts/validate-web-wallpaper-template.sh
 
+printf '%s\n' '== Native Scene renderer =='
+./scripts/build-scene-renderer.sh
+
 printf '%s\n' '== Core behavior tests =='
 swift run WallpaperMacCoreTests
 

@@ -5,7 +5,10 @@ import Foundation
 import ImageIO
 import JavaScriptCore
 import QuartzCore
+import SceneBridge
 import WallpaperMacCore
+
+typealias Error = Swift.Error
 
 struct TestFailure: Error, CustomStringConvertible {
     let message: String
@@ -453,6 +456,25 @@ func testNestedHTMLProjectIsDetected() throws {
 
     try expect(WallpaperType.detect(from: project), equals: .web, "nested HTML project should be detected")
     try expect(fixture.store.webEntryCandidates(at: project).map(\.standardizedFileURL), equals: [nestedEntry.standardizedFileURL], "nested HTML entry should be listed")
+}
+
+func testWebManifestEntryIsNotMisclassifiedAsSceneJSON() throws {
+    let fixture = try Fixture()
+    let project = fixture.root.appendingPathComponent("web-manifest", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    let entry = project.appendingPathComponent("index.html")
+    try Data("<html>web wallpaper</html>".utf8).write(to: entry)
+    try Data(#"{"type":"web","file":"index.html"}"#.utf8)
+        .write(to: project.appendingPathComponent("project.json"))
+
+    try expect(
+        WallpaperEngineSceneCompatibility.isSceneProject(at: project),
+        equals: false,
+        "a web manifest entry is not a Scene JSON document"
+    )
+    try expect(WallpaperType.detect(from: project), equals: .web, "manifest-backed web project retains its native type")
+    let imported = try fixture.store.importItem(at: project, storageMode: .managedCopy)
+    try expect(imported.type, equals: .web, "manifest-backed web imports remain web wallpapers")
 }
 
 func testMissingHTMLEntryIsReported() throws {
@@ -1319,6 +1341,125 @@ func testDisplayQueuesStayIndependent() throws {
 
 // MARK: - Steam Workshop import tests
 
+private func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+    data.append(UInt8(value & 0xff))
+    data.append(UInt8((value >> 8) & 0xff))
+    data.append(UInt8((value >> 16) & 0xff))
+    data.append(UInt8((value >> 24) & 0xff))
+}
+
+private func makeScenePackage(entries: [(String, Data)]) -> Data {
+    var header = Data()
+    appendUInt32LE(8, to: &header)
+    header.append(Data("PKGV0024".utf8))
+    appendUInt32LE(UInt32(entries.count), to: &header)
+
+    var payload = Data()
+    for (path, contents) in entries {
+        let pathData = Data(path.utf8)
+        appendUInt32LE(UInt32(pathData.count), to: &header)
+        header.append(pathData)
+        appendUInt32LE(UInt32(payload.count), to: &header)
+        appendUInt32LE(UInt32(contents.count), to: &header)
+        payload.append(contents)
+    }
+    header.append(payload)
+    return header
+}
+
+private func makeSceneProjectEntries() -> [(String, Data)] {
+    let scene = Data(#"{"general":{"orthogonalprojection":{"width":1920,"height":1080}},"objects":[]}"#.utf8)
+    let texture = Data("scene-owned-texture-resource".utf8)
+    return [
+        ("scene.json", scene),
+        ("materials/scene.tex", texture)
+    ]
+}
+
+func createSceneProject(at directory: URL, title: String = "Test Scene") throws {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let manifest = try JSONSerialization.data(withJSONObject: [
+        "type": "scene",
+        "file": "scene.json",
+        "title": title
+    ])
+    try manifest.write(to: directory.appendingPathComponent("project.json"))
+    try makeScenePackage(entries: makeSceneProjectEntries())
+        .write(to: directory.appendingPathComponent("scene.pkg"))
+}
+
+func testWallpaperEngineScenePackageRemainsNative() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-scene-package-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = root.appendingPathComponent("scene", isDirectory: true)
+    try createSceneProject(at: project)
+
+    try expect(WallpaperType.detect(from: project), equals: .scene, "scene directory detection")
+    try expect(
+        WallpaperEngineSceneCompatibility.isValidSceneProject(at: project),
+        "PKGV scene project validates"
+    )
+    let plan = WorkshopImportPlanner.plan(directory: project)
+    guard case .sceneProject(_, let title) = plan else {
+        throw TestFailure(message: "expected scene import plan, got \(plan)")
+    }
+    try expect(title, equals: "Test Scene", "manifest title")
+
+    let package = try WallpaperEngineScenePackage(url: project.appendingPathComponent("scene.pkg"))
+    try expect(package.version, equals: "PKGV0024", "scene package version")
+    try expect(package.entries.count, equals: 2, "native scene package resource table")
+    try expect(package.contains("scene.json"), "scene.json remains inside the native package")
+    try expect(package.contains("materials/scene.tex"), "scene textures remain package resources")
+    let projectFiles = try FileManager.default.contentsOfDirectory(atPath: project.path).sorted()
+    try expect(projectFiles, equals: ["project.json", "scene.pkg"], "no video or image proxy is generated")
+}
+
+func testWallpaperEngineScenePackageRejectsUnsafeAndOutOfRangeEntries() throws {
+    do {
+        _ = try WallpaperEngineScenePackage(data: makeScenePackage(entries: [("../escape", Data([1]))]))
+        throw TestFailure(message: "path traversal entry should be rejected")
+    } catch let error as WallpaperEngineScenePackageError {
+        try expect(error, equals: .invalidEntryPath("../escape"), "path traversal is reported")
+    }
+
+    var outOfRange = makeScenePackage(entries: [("scene.json", Data([1]))])
+    let offsetIndex = 4 + 8 + 4 + 4 + "scene.json".utf8.count
+    outOfRange.replaceSubrange(offsetIndex..<(offsetIndex + 4), with: [0xff, 0xff, 0xff, 0xff])
+    do {
+        _ = try WallpaperEngineScenePackage(data: outOfRange)
+        throw TestFailure(message: "out-of-range resource should be rejected")
+    } catch let error as WallpaperEngineScenePackageError {
+        try expect(error, equals: .entryOutsidePayload("scene.json"), "resource bounds are checked")
+    }
+}
+
+func testManagedSceneImportPreservesNativePackage() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wm-scene-import-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = root.appendingPathComponent("source", isDirectory: true)
+    let library = root.appendingPathComponent("Library", isDirectory: true)
+    try createSceneProject(at: project)
+
+    let worker = WallpaperStoreWorker(libraryURL: library)
+    let result = try await worker.importItems(at: [project], entryURL: nil, storageMode: .managedCopy)
+    guard let importedID = result.importedIDs.first,
+          let item = try await worker.snapshot().items.first(where: { $0.id == importedID }) else {
+        throw TestFailure(message: "scene project should be saved in the library")
+    }
+    try expect(item.type, equals: .scene, "imported type")
+    try expect(item.storageMode, equals: .managedCopy, "scene project is copied into the library")
+    try expect(item.playbackURL, equals: nil, "Scene playback uses its project package directly")
+    try expect(
+        WallpaperEngineSceneCompatibility.packageURL(in: item.sourceURL)?.lastPathComponent,
+        equals: "scene.pkg",
+        "the imported Scene package is the playback source"
+    )
+    let projectFiles = try FileManager.default.contentsOfDirectory(atPath: item.sourceURL.path).sorted()
+    try expect(projectFiles, equals: ["project.json", "scene.pkg"], "managed import creates no media proxy")
+}
+
 func testWorkshopLinkParsesSupportedForms() throws {
     let forms = [
         "https://steamcommunity.com/sharedfiles/filedetails/?id=3445534475",
@@ -1375,50 +1516,11 @@ func testWorkshopMetadataParsesSteamResponse() throws {
     try expect(metadata.fileSizeBytes, equals: 89_533_472, "size parses from string")
     try expect(metadata.isAvailable, equals: true, "result 1 is available")
     try expect(metadata.isWallpaperEngineItem, equals: true, "consumer app 431960")
-    try expect(metadata.kindFromTags, equals: .scene, "Scene tag wins")
-    try expect(metadata.unsupportedReason, equals: .scene, "scene is unsupported in v1")
     try expect(
         metadata.previewURL?.absoluteString,
         equals: "https://images.steamusercontent.com/ugc/1/ABC/",
         "preview url"
     )
-}
-
-func testWorkshopMetadataTypeTagsAndAvailability() throws {
-    func make(tags: [String], result: Int = 1, app: Int? = 431960) -> WorkshopMetadata {
-        WorkshopMetadata(
-            itemID: "1",
-            title: "t",
-            itemDescription: "",
-            tags: tags,
-            fileSizeBytes: nil,
-            previewURL: nil,
-            consumerAppID: app,
-            timeUpdated: nil,
-            isAvailable: result == 1
-        )
-    }
-
-    try expect(make(tags: ["Video"]).kindFromTags, equals: .video, "Video tag")
-    try expect(make(tags: ["Web"]).kindFromTags, equals: .web, "Web tag")
-    try expect(make(tags: ["Application"]).kindFromTags, equals: .application, "Application tag")
-    try expect(make(tags: ["Anime"]).kindFromTags, equals: nil, "no type tag")
-    try expect(
-        make(tags: ["Scene", "Video"]).kindFromTags,
-        equals: .scene,
-        "Application/Scene win over Video when both present"
-    )
-    try expect(
-        make(tags: ["Video", "Web"]).kindFromTags,
-        equals: .web,
-        "conflicting Web tag prevents a Video classification"
-    )
-    try expect(make(tags: ["Video"]).unsupportedReason, equals: nil, "video is supported")
-    try expect(make(tags: ["Video"]).unsupportedReason == nil, equals: true, "video has no reason")
-    try expect(make(tags: ["Web"]).unsupportedReason, equals: .videoProjectsOnly, "Web is outside the current Workshop scope")
-    try expect(make(tags: ["Anime"]).unsupportedReason, equals: .videoProjectsOnly, "unknown type fails closed")
-    try expect(make(tags: [], result: 0).unsupportedReason, equals: .unavailable, "result != 1")
-    try expect(make(tags: ["Video"], app: 730).unsupportedReason, equals: .wrongApp(730), "wrong appid")
 }
 
 func testWorkshopMetadataUnavailableResponse() throws {
@@ -1429,7 +1531,6 @@ func testWorkshopMetadataUnavailableResponse() throws {
     """
     let metadata = try WorkshopMetadataParser.parse(data: Data(json.utf8), requestedID: "999")
     try expect(metadata.isAvailable, equals: false, "result 9 is unavailable")
-    try expect(metadata.unsupportedReason, equals: .unavailable, "unavailable reason")
 }
 
 func testWorkshopProjectManifestParsesVideoAndWeb() throws {
@@ -1501,7 +1602,6 @@ func testWorkshopPresetManifestResolvesDependencyAndProperties() throws {
     let manifest = try WorkshopProjectManifest.parse(data: Data(json.utf8))
     try expect(manifest.kind, equals: .unknown, "preset may omit the type field")
     try expect(manifest.dependencyID, equals: "884307090", "top-level dependency id")
-    try expect(manifest.propertyTypes["customdirectory"], equals: "directory", "base property type")
     try expect(manifest.propertyValues["showSakura"], equals: .bool(true), "preset overrides base default")
     try expect(manifest.propertyValues["musicVolume"], equals: .number(0), "zero is a meaningful preset value")
     try expect(manifest.propertyValues["customdirectory"], equals: .string("directories/customdirectory"), "preset directory path")
@@ -1513,8 +1613,8 @@ func testWorkshopPresetManifestResolvesDependencyAndProperties() throws {
     )
     try expect(
         plan,
-        equals: .unsupported(.presetRequiresDependency("884307090")),
-        "planner requires the coordinator to resolve the dependency first"
+        equals: .unsupported(.preset),
+        "preset manifests remain excluded from the supported import path"
     )
 
     for dependency in ["1e100", "-1e100", "12.5"] {
@@ -1564,7 +1664,6 @@ func testWorkshopPropertyParserToleratesMalformedOptionalFields() throws {
     try expect(manifest.propertyDefinitions.count, equals: 2, "a malformed property does not discard valid definitions")
     try expect(byKey["good"]?.order, equals: 34.1, "fractional author order parses as numeric")
     try expect(byKey["badMetadata"]?.minimum, equals: nil, "invalid optional numeric metadata is ignored")
-    try expect(manifest.propertyTypes["badProperty"], equals: nil, "invalid property types are skipped")
 }
 
 func testWorkshopPropertyConditionsEvaluateSafely() throws {
@@ -1678,6 +1777,7 @@ func testWorkshopPropertyValuesMergeAndFillDefaults() throws {
             WorkshopPropertyOption(label: "Second", value: .number(2))
         ]),
         WorkshopPropertyDefinition(key: "musicFile", type: "file"),
+        WorkshopPropertyDefinition(key: "logo", type: "scenetexture"),
         WorkshopPropertyDefinition(key: "city", type: "textinput"),
         WorkshopPropertyDefinition(key: "size", type: "slider", minimum: 10, maximum: 20)
     ]
@@ -1690,66 +1790,11 @@ func testWorkshopPropertyValuesMergeAndFillDefaults() throws {
     try expect(values["enabled"], equals: .bool(false), "user setting takes precedence over defaults")
     try expect(values["mode"], equals: .number(2), "numeric combo selection is retained")
     try expect(values["musicFile"], equals: .string(""), "unset file fields use an empty runtime value")
+    try expect(values["logo"], equals: .string(""), "unset scene textures retain the author's packaged texture")
+    try expect(definitions[3].isEditable, equals: true, "scene texture properties are editable")
+    try expect(definitions[3].effectiveFileType, equals: "image", "scene texture selectors accept images")
     try expect(values["city"], equals: .string(""), "unset text input uses an empty runtime value")
     try expect(values["size"], equals: .number(10), "missing slider value starts at its minimum")
-}
-
-func testWorkshopExistingDependencyPlanRequiresContainedReadableEntry() throws {
-    let root = FileManager.default.temporaryDirectory
-        .appendingPathComponent("wm-existing-workshop-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    try Data("<html>ok</html>".utf8).write(to: root.appendingPathComponent("index.html"))
-    let existing = WorkshopExistingProject(
-        itemID: "884307090",
-        title: "Base wallpaper",
-        directory: root,
-        entryFile: ".\\index.html",
-        properties: ["motion": .bool(true)]
-    )
-    guard case .webProject(_, let entry, let title)? = existing.validatedPlan() else {
-        throw TestFailure(message: "a readable project-local dependency entry should be reusable")
-    }
-    try expect(entry, equals: "./index.html", "Windows paths normalize before reuse")
-    try expect(title, equals: "Base wallpaper", "reuse retains the library title")
-
-    let outside = root.deletingLastPathComponent().appendingPathComponent("outside-\(UUID().uuidString).html")
-    try Data("<html>outside</html>".utf8).write(to: outside)
-    defer { try? FileManager.default.removeItem(at: outside) }
-    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("escape.html"), withDestinationURL: outside)
-    let escaped = WorkshopExistingProject(
-        itemID: "884307090",
-        title: "Base wallpaper",
-        directory: root,
-        entryFile: "escape.html"
-    )
-    try expect(escaped.validatedPlan(), equals: nil, "symlink entries cannot widen a reused dependency")
-}
-
-func testWorkshopExistingDependencyPrefersManifestEntry() throws {
-    let root = FileManager.default.temporaryDirectory
-        .appendingPathComponent("wm-existing-workshop-manifest-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    try Data(#"{"type":"web","file":"index.html"}"#.utf8)
-        .write(to: root.appendingPathComponent("project.json"))
-    try Data("<html>wallpaper</html>".utf8).write(to: root.appendingPathComponent("index.html"))
-    try Data("<html>error page</html>".utf8).write(to: root.appendingPathComponent("error.html"))
-
-    let existing = WorkshopExistingProject(
-        itemID: "884307090",
-        title: "Base wallpaper",
-        directory: root,
-        entryFile: "error.html"
-    )
-    guard case .webProject(_, let entry, _)? = existing.validatedPlan() else {
-        throw TestFailure(message: "a manifest-backed web dependency should be reusable")
-    }
-    try expect(
-        entry,
-        equals: "index.html",
-        "a stale stored entry must not override the project's declared wallpaper page"
-    )
 }
 
 func testWorkshopPropertyScriptAppliesAfterListenerRegistration() throws {
@@ -2120,16 +2165,26 @@ func testWorkshopImportPlannerRoutesSupportedTypes() throws {
     try expect(entry, equals: "pages/home.html", "web entry path")
     try expect(webPlan.isSupported, equals: true, "web supported")
 
-    // Scene rejected
+    // Valid Scene package
     let sceneDir = root.appendingPathComponent("scene-item", isDirectory: true)
-    try FileManager.default.createDirectory(at: sceneDir, withIntermediateDirectories: true)
-    try Data(#"{"type":"scene","file":"scene.json"}"#.utf8)
-        .write(to: sceneDir.appendingPathComponent("project.json"))
+    try createSceneProject(at: sceneDir, title: "Scene title")
     let scenePlan = WorkshopImportPlanner.plan(directory: sceneDir)
-    guard case .unsupported(.scene) = scenePlan else {
-        throw TestFailure(message: "expected scene rejection, got \(scenePlan)")
+    guard case .sceneProject(let sceneDirectory, let sceneTitle) = scenePlan else {
+        throw TestFailure(message: "expected scene plan, got \(scenePlan)")
     }
-    try expect(scenePlan.isSupported, equals: false, "scene unsupported")
+    try expect(sceneDirectory, equals: sceneDir, "Scene project directory")
+    try expect(sceneTitle, equals: "Scene title", "Scene project title")
+    try expect(scenePlan.isSupported, equals: true, "parseable scene is supported")
+
+    let invalidSceneDir = root.appendingPathComponent("invalid-scene-item", isDirectory: true)
+    try FileManager.default.createDirectory(at: invalidSceneDir, withIntermediateDirectories: true)
+    try Data(#"{"type":"scene","file":"scene.json"}"#.utf8)
+        .write(to: invalidSceneDir.appendingPathComponent("project.json"))
+    try expect(
+        WorkshopImportPlanner.plan(directory: invalidSceneDir),
+        equals: .unsupported(.invalidSceneProject),
+        "Scene metadata without its scene file is rejected"
+    )
 
     // Application rejected
     let appDir = root.appendingPathComponent("app-item", isDirectory: true)
@@ -2282,7 +2337,7 @@ func testSteamCMDOutputParserDetectsPasswordPromptAndSuccess() throws {
         "password prompt detected without newline"
     )
 
-    let loginEvents = parser.consume("\nLogging in user 'tester' to Steam Public...\n")
+    _ = parser.consume("\nLogging in user 'tester' to Steam Public...\n")
     try expect(parser.current.openPrompt, equals: nil, "password prompt cleared after login starts")
 
     let progressEvents = parser.consume("[ 42%] Downloading item 3445534475...\n")
@@ -2635,14 +2690,14 @@ func testSteamCMDSessionRunsFakeDownloaderEndToEnd() async throws {
     try? FileManager.default.removeItem(at: staging)
     try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
 
-    var progressSeen: [String] = []
+    let progressSeen = Counter()
     let goodResult = try await session.run(
         command: command,
         credentials: .init(username: "tester", password: "correct-horse"),
         environment: ["PATH": "/usr/bin:/bin"],
         workingDirectory: staging
     ) { progress in
-        if let status = progress.status { progressSeen.append(status) }
+        if progress.status != nil { progressSeen.increment() }
     }
 
     try expect(goodResult.succeeded, equals: true, "correct password succeeds: \(goodResult.failure ?? .timeout) \(goodResult.outputTail)")
@@ -2661,25 +2716,16 @@ func testSteamCMDSessionRunsFakeDownloaderEndToEnd() async throws {
     try expect(source.lastPathComponent, equals: "clip.mp4", "video entry")
     try expect(title, equals: "Fake", "title from project.json")
     try expect(
-        progressSeen.contains { $0.contains("Downloading item") || $0.contains("password") || $0.contains("Logging in") },
+        progressSeen.value > 0,
         equals: true,
         "progress callbacks fired"
     )
 }
 
-func testWorkshopDownloadCoordinatorResolveRejectsNonLinks() async throws {
-    let coordinator = WorkshopDownloadCoordinator()
-    let result = try await coordinator.resolveAndFetch(rawLink: "not a workshop link")
-    try expect(result == nil, equals: true, "non-link returns nil without network")
-
-    let year = try await coordinator.resolveAndFetch(rawLink: "2026")
-    try expect(year == nil, equals: true, "bare year is not a link")
-}
-
 func testWorkshopUnsupportedReasonUserMessagesAreActionable() throws {
     let reasons: [WorkshopUnsupportedReason] = [
-        .unavailable, .videoProjectsOnly, .scene, .application, .wrongApp(730),
-        .unknownType("preset"), .missingEntryFile("a"), .entryFileMissingOnDisk("b")
+        .invalidSceneProject, .application,
+        .unknownType("preset"), .missingEntryFile("a"), .entryFileMissingOnDisk("b"), .preset
     ]
     for reason in reasons {
         let message = reason.userMessage
@@ -2749,9 +2795,9 @@ func testWorkshopDownloadCoordinatorRejectsTraversalItemID() async throws {
     }
 }
 
-func testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() async throws {
+func testWorkshopDownloadCoordinatorSupportsVideoWebAndSceneProjects() async throws {
     let root = FileManager.default.temporaryDirectory
-        .appendingPathComponent("wm-video-only-coordinator-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("wm-supported-workshop-coordinator-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
 
     let steamCMDDirectory = root.appendingPathComponent("SteamCMD", isDirectory: true)
@@ -2778,14 +2824,18 @@ func testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() async throws {
     echo "Waiting for user info...OK"
     OUT="$INSTALL_DIR/steamapps/workshop/content/431960/$ITEM_ID"
     mkdir -p "$OUT"
+    printf '%s\n' "$ITEM_ID" >> "$INSTALL_DIR/../downloaded-items.log"
     case "$ITEM_ID" in
       1111111111)
         echo '{"type":"video","file":"clip.mp4","title":"Video"}' > "$OUT/project.json"
         echo 'video-bytes' > "$OUT/clip.mp4"
         ;;
       2222222222)
-        echo '{"type":"web","file":"index.html","title":"Web"}' > "$OUT/project.json"
-        echo '<html></html>' > "$OUT/index.html"
+        mkdir -p "$OUT/pages" "$OUT/assets"
+        echo '{"type":"web","file":"pages/home.html","title":"Web","general":{"properties":{"mode":{"type":"textinput","value":"night"}}}}' > "$OUT/project.json"
+        echo '<html><link rel="stylesheet" href="../assets/style.css"><script src="../assets/main.js"></script></html>' > "$OUT/pages/home.html"
+        echo 'body { background: #123456; }' > "$OUT/assets/style.css"
+        echo 'window.wallpaperLoaded = true;' > "$OUT/assets/main.js"
         echo 'video-bytes' > "$OUT/clip.mp4"
         ;;
       3333333333)
@@ -2796,6 +2846,18 @@ func testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() async throws {
         echo '{ invalid project manifest' > "$OUT/project.json"
         echo '<html></html>' > "$OUT/index.html"
         echo 'video-bytes' > "$OUT/clip.mp4"
+        ;;
+      6666666666)
+        echo '{"type":"web","file":"missing.html"}' > "$OUT/project.json"
+        echo 'video-bytes' > "$OUT/clip.mp4"
+        ;;
+      7777777777)
+        echo '{"type":"web","file":"index.html","tags":[" pReSeT "]}' > "$OUT/project.json"
+        echo '<html></html>' > "$OUT/index.html"
+        ;;
+      9999999999)
+        echo '{"type":"scene","file":"scene.json","title":"Scene"}' > "$OUT/project.json"
+        echo '{"objects":[]}' > "$OUT/scene.json"
         ;;
     esac
     echo "Success. Downloaded item $ITEM_ID to \"$OUT\""
@@ -2815,20 +2877,71 @@ func testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() async throws {
     }
     await coordinator.cleanupStaging(itemID: "1111111111", context: context)
 
-    for (itemID, kind) in [("2222222222", "Web"), ("3333333333", "preset")] {
+    let scene = try await coordinator.downloadAndPlan(itemID: "9999999999", context: context)
+    guard case .sceneProject(_, let sceneTitle) = scene else {
+        throw TestFailure(message: "parseable Scene project should be importable, got \(scene)")
+    }
+    try expect(sceneTitle, equals: "Scene", "Scene title is available to the importer")
+    let sceneStaging = context.stagingDirectory.appendingPathComponent("9999999999", isDirectory: true)
+    try expect(FileManager.default.fileExists(atPath: sceneStaging.path), equals: true, "Scene staging remains for import")
+    await coordinator.cleanupStaging(itemID: "9999999999", context: context)
+
+    let webPlan = try await coordinator.downloadAndPlan(itemID: "2222222222", context: context)
+    guard case .webProject(_, let entryFile, let title) = webPlan else {
+        throw TestFailure(message: "standalone Web projects must produce a Web import plan, not an embedded video")
+    }
+    try expect(entryFile, equals: "pages/home.html", "the declared nested HTML entry is preserved")
+    try expect(title, equals: "Web", "the Web project title is available for import")
+    let webStaging = context.stagingDirectory.appendingPathComponent("2222222222", isDirectory: true)
+    try expect(FileManager.default.fileExists(atPath: webStaging.path), equals: true, "Web staging remains available until import finishes")
+
+    let library = root.appendingPathComponent("Library", isDirectory: true)
+    let worker = WallpaperStoreWorker(libraryURL: library)
+    let imported = try await worker.importWorkshopItem(
+        webPlan,
+        itemID: "2222222222",
+        tags: ["Web", "Nature"]
+    )
+    try expect(imported.failures, equals: [], "the downloaded Web directory imports without failures")
+    try expect(imported.importedIDs.count, equals: 1, "one Web wallpaper is imported")
+    let wallpaper = try require(imported.snapshot.items.first, "the isolated library contains the Web wallpaper")
+    try expect(wallpaper.type, equals: .web, "an unrelated video does not change the imported wallpaper type")
+    try expect(wallpaper.relativeEntryPath, equals: "pages/home.html", "the managed copy retains its HTML entry")
+    try expect(wallpaper.tags, equals: ["Web", "Nature"], "Workshop tags survive the download and import")
+    try expect(wallpaper.name, equals: "Web", "the Workshop manifest title is set during import")
+    try expect(wallpaper.workshopItemID, equals: "2222222222", "Workshop identity is committed with the imported item")
+    try expect(wallpaper.workshopProperties?["mode"], equals: .string("night"), "web properties are committed with the imported item")
+    try expect(wallpaper.workshopPropertyDefaults?["mode"], equals: .string("night"), "web property defaults are committed with the imported item")
+    try expect(wallpaper.sourceURL.path.hasPrefix(library.path + "/"), equals: true, "the entire Web project is copied into the isolated library")
+    let htmlEntry = try require(wallpaper.entryURL, "the Web wallpaper has a playable HTML entry")
+    let html = try String(contentsOf: htmlEntry, encoding: .utf8)
+    let css = try String(contentsOf: wallpaper.sourceURL.appendingPathComponent("assets/style.css"), encoding: .utf8)
+    let javascript = try String(contentsOf: wallpaper.sourceURL.appendingPathComponent("assets/main.js"), encoding: .utf8)
+    try expect(html.contains("../assets/main.js"), equals: true, "relative project resource links remain intact")
+    try expect(css.contains("#123456"), equals: true, "stylesheet assets are copied")
+    try expect(javascript.contains("wallpaperLoaded"), equals: true, "JavaScript assets are copied")
+    await coordinator.cleanupStaging(itemID: "2222222222", context: context)
+    try expect(FileManager.default.fileExists(atPath: webStaging.path), equals: false, "imported Web staging is cleaned")
+    try expect(try String(contentsOf: htmlEntry, encoding: .utf8), equals: html, "the imported Web project survives staging cleanup")
+    let reloaded = try await WallpaperStoreWorker(libraryURL: library).loadLibrary()
+    try expect(reloaded.items.first?.relativeEntryPath, equals: "pages/home.html", "the Web entry survives library reload")
+
+    for (itemID, reason) in [
+        ("3333333333", WorkshopUnsupportedReason.preset),
+        ("7777777777", .preset),
+        ("6666666666", .entryFileMissingOnDisk("missing.html"))
+    ] {
         let plan = try await coordinator.downloadAndPlan(itemID: itemID, context: context)
-        try expect(
-            plan,
-            equals: .unsupported(.videoProjectsOnly),
-            "\(kind) Workshop project is rejected at the final import boundary"
-        )
+        try expect(plan, equals: .unsupported(reason), "presets and invalid Web projects remain rejected at the final import boundary")
         let staging = context.stagingDirectory.appendingPathComponent(itemID, isDirectory: true)
         try expect(
             FileManager.default.fileExists(atPath: staging.path),
             equals: false,
-            "rejected \(kind) staging is removed"
+            "rejected project \(itemID) staging is removed"
         )
     }
+    let downloadLog = try String(contentsOf: context.stagingDirectory.appendingPathComponent("downloaded-items.log"), encoding: .utf8)
+    try expect(downloadLog.contains("4444444444"), equals: false, "rejecting presets never downloads their dependencies")
 
     let malformed = try await coordinator.downloadAndPlan(itemID: "5555555555", context: context)
     try expect(
@@ -2927,22 +3040,6 @@ func testWorkshopDownloadCoordinatorResumesAfterNetworkFailure() async throws {
     try expect(FileManager.default.fileExists(atPath: stagingRoot.path), equals: false, "successful import cleanup removes retained staging")
 }
 
-func testWorkshopPlanTitleOverride() throws {
-    let video = WorkshopImportPlan.video(
-        sourceURL: URL(fileURLWithPath: "/tmp/a.mp4"),
-        title: "Aurora Drift"
-    )
-    try expect(video.titleOverride, equals: "Aurora Drift", "video title override")
-    let web = WorkshopImportPlan.webProject(
-        directory: URL(fileURLWithPath: "/tmp/p"),
-        entryFile: "index.html",
-        title: "Home"
-    )
-    try expect(web.titleOverride, equals: "Home", "web title override")
-    let unsupported = WorkshopImportPlan.unsupported(.scene)
-    try expect(unsupported.titleOverride == nil, equals: true, "unsupported has no title")
-}
-
 func testResolveEntryBlocksSymlinkEscape() throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("wm-sym-\(UUID().uuidString)", isDirectory: true)
@@ -2975,35 +3072,50 @@ func testResolveEntryBlocksSymlinkEscape() throws {
 }
 
 func testWorkshopBrowseURLBuildsFiltersAndPaging() throws {
-    let all = WorkshopBrowseClient.browseURL(search: "rain", page: 2, kindFilter: nil)
+    let all = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(search: "rain", page: 2))
     let allString = all.absoluteString
     try expect(allString.contains("appid=431960"), equals: true, "app id")
     try expect(allString.contains("searchtext=rain"), equals: true, "search")
     try expect(allString.contains("p=2"), equals: true, "page")
     try expect(
         allString.contains("requiredtags%5B%5D=Video") || allString.contains("requiredtags[]=Video"),
-        equals: true,
-        "even an unfiltered browse request is constrained to Video projects"
+        equals: false,
+        "an unfiltered browse can include video, Web and Scene projects"
     )
-    try expect(allString.contains("requiredtags%5B%5D=Web") || allString.contains("requiredtags[]=Web"), equals: false, "Web is never requested")
+    try expect(allString.contains("excludedtags%5B%5D=Web") || allString.contains("excludedtags[]=Web"), equals: false, "Web projects are included by default")
+    try expect(allString.contains("excludedtags%5B%5D=Scene") || allString.contains("excludedtags[]=Scene"), equals: false, "Scene is included by default")
+    for hiddenTag in WorkshopBrowseItem.hiddenBrowseTagNames {
+        try expect(
+            allString.contains("excludedtags%5B%5D=\(hiddenTag)") || allString.contains("excludedtags[]=\(hiddenTag)"),
+            equals: true,
+            "\(hiddenTag) Workshop items are excluded from browse requests"
+        )
+    }
 
-    let video = WorkshopBrowseClient.browseURL(search: "", page: 1, kindFilter: .video)
+    let video = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(kindFilter: .video))
     try expect(
         video.absoluteString.contains("requiredtags%5B%5D=Video") || video.absoluteString.contains("requiredtags[]=Video"),
         equals: true,
         "video tag filter"
     )
 
-    let forcedVideo = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(kindFilter: .scene))
+    let sceneURL = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(kindFilter: .scene))
     try expect(
-        forcedVideo.absoluteString.contains("requiredtags%5B%5D=Video") || forcedVideo.absoluteString.contains("requiredtags[]=Video"),
+        sceneURL.absoluteString.contains("requiredtags%5B%5D=Scene") || sceneURL.absoluteString.contains("requiredtags[]=Scene"),
         equals: true,
-        "request builder ignores attempts to select a non-video type"
+        "explicit Scene filter is sent to Steam"
     )
     try expect(
-        forcedVideo.absoluteString.contains("requiredtags%5B%5D=Scene") || forcedVideo.absoluteString.contains("requiredtags[]=Scene"),
+        sceneURL.absoluteString.contains("requiredtags%5B%5D=Video") || sceneURL.absoluteString.contains("requiredtags[]=Video"),
         equals: false,
-        "request builder never asks Steam for Scene projects"
+        "Scene filter does not also require Video"
+    )
+
+    let webURL = WorkshopBrowseClient.browseURL(for: WorkshopBrowseQuery(kindFilter: .web))
+    try expect(
+        webURL.absoluteString.contains("requiredtags%5B%5D=Web") || webURL.absoluteString.contains("requiredtags[]=Web"),
+        equals: true,
+        "Web type filter is sent to Steam"
     )
 }
 
@@ -3079,14 +3191,14 @@ func testWorkshopBrowseItemKindFromTags() throws {
         fileSizeBytes: nil, itemDescription: ""
     )
     try expect(conflicting.kind, equals: .web, "a conflicting Web type tag wins over Video")
-    try expect(conflicting.isImportable, equals: false, "conflicting type tags fail closed")
+    try expect(conflicting.isImportable, equals: true, "Web projects remain eligible for authoritative manifest validation")
 
     let scene = WorkshopBrowseItem(
         id: "2", title: "s", previewURL: nil, tags: ["Scene"],
         fileSizeBytes: nil, itemDescription: ""
     )
     try expect(scene.kind, equals: .scene, "scene kind")
-    try expect(scene.isImportable, equals: false, "scene not importable")
+    try expect(scene.isImportable, equals: true, "Scene metadata can be queued for package validation")
 
     let app = WorkshopBrowseItem(
         id: "3", title: "a", previewURL: nil, tags: ["Application"],
@@ -3099,8 +3211,61 @@ func testWorkshopBrowseItemKindFromTags() throws {
         fileSizeBytes: nil, itemDescription: ""
     )
     try expect(preset.kind, equals: .web, "preset keeps its web wallpaper kind")
-    try expect(preset.isPreset, equals: true, "preset is separate metadata from the web kind")
-    try expect(preset.isImportable, equals: false, "Workshop web presets are not downloadable in the video-only browser")
+    try expect(preset.isHiddenFromBrowse, equals: true, "Workshop presets are excluded by browse policy")
+    try expect(preset.isBrowseable, equals: false, "Workshop presets are hidden from browse results")
+    try expect(preset.isImportable, equals: false, "Workshop presets are not downloadable as wallpapers")
+}
+
+func testWorkshopBrowseHidesCustomizableAndInteractiveItems() async throws {
+    func item(_ id: String, tags: [String]) -> WorkshopBrowseItem {
+        WorkshopBrowseItem(
+            id: id,
+            title: id,
+            previewURL: nil,
+            tags: tags,
+            fileSizeBytes: nil,
+            itemDescription: ""
+        )
+    }
+
+    let ordinaryScene = item("ordinary-scene", tags: ["Scene"])
+    let customizableScene = item("customizable-scene", tags: ["Scene", "Customizable"])
+    let interactiveWeb = item("interactive-web", tags: ["Web", "Interactive"])
+    let britishSpelling = item("british-spelling", tags: ["Scene", " customisable "])
+    let normalizedInteractive = item("normalized-interactive", tags: ["Web", "interactive"])
+    let ordinaryWeb = item("ordinary-web", tags: ["Web"])
+    let webPreset = item("web-preset", tags: ["Web", "Preset"])
+    let videoPreset = item("video-preset", tags: ["Video", " pReSeT \n"])
+
+    try expect(ordinaryScene.isBrowseable, equals: true, "ordinary Scene wallpapers remain visible")
+    try expect(ordinaryWeb.isBrowseable, equals: true, "ordinary Web wallpapers remain visible")
+    try expect(ordinaryWeb.isImportable, equals: true, "ordinary Web wallpapers can be downloaded")
+    try expect(webPreset.isHiddenFromBrowse, equals: true, "Web presets are marked hidden")
+    try expect(videoPreset.isHiddenFromBrowse, equals: true, "preset matching ignores case and whitespace")
+    try expect(videoPreset.isBrowseable, equals: false, "video presets are hidden regardless of type")
+    try expect(webPreset.isImportable, equals: false, "Web presets cannot be downloaded")
+    try expect(customizableScene.isHiddenFromBrowse, equals: true, "Customizable items are marked hidden")
+    try expect(interactiveWeb.isHiddenFromBrowse, equals: true, "Interactive items are marked hidden")
+    try expect(britishSpelling.isHiddenFromBrowse, equals: true, "Customisable spelling is covered")
+    try expect(normalizedInteractive.isHiddenFromBrowse, equals: true, "tag matching ignores case and whitespace")
+
+    let listing = WorkshopBrowsePage(
+        items: [ordinaryScene, customizableScene, interactiveWeb, britishSpelling, normalizedInteractive, ordinaryWeb, webPreset, videoPreset],
+        page: 1,
+        hasNext: false
+    )
+    let result = try await WorkshopBrowseClient().loadDetails(
+        for: listing,
+        query: WorkshopBrowseQuery(kindFilters: [.web, .scene])
+    )
+    try expect(
+        result.items.map(\.id),
+        equals: ["ordinary-scene", "ordinary-web"],
+        "presets, customizable and interactive items never reach the Workshop grid"
+    )
+    try expect(customizableScene.isImportable, equals: false, "hidden Scene items cannot be queued")
+    let unfiltered = try await WorkshopBrowseClient().loadDetails(for: listing)
+    try expect(unfiltered.items.map(\.id), equals: ["ordinary-scene", "ordinary-web"], "preset hiding also applies without a query")
 }
 
 func testWorkshopDownloadMatcherAndPersistentIdentity() throws {
@@ -3121,6 +3286,8 @@ func testWorkshopDownloadMatcherAndPersistentIdentity() throws {
         equals: true,
         "persisted Workshop id marks an imported item"
     )
+    let identifiedIndex = WorkshopDownloadMatcher.Index(library: [identified])
+    try expect(identifiedIndex.contains(browseItem), equals: true, "indexed identity matches the linear matcher")
 
     let legacyPath = WallpaperItem(
         name: browseItem.title,
@@ -3145,6 +3312,17 @@ func testWorkshopDownloadMatcherAndPersistentIdentity() throws {
         equals: true,
         "legacy import falls back to exact title and kind"
     )
+    try expect(WorkshopDownloadMatcher.Index(library: [legacyTitle]).contains(browseItem), equals: true, "indexed legacy title matches")
+
+    var wrongKind = legacyTitle
+    wrongKind.type = .video
+    try expect(WorkshopDownloadMatcher.Index(library: [wrongKind]).contains(browseItem), equals: false, "legacy title matches stay kind-specific")
+    let similarPath = WallpaperItem(
+        name: "unrelated", type: .web,
+        sourceURL: URL(fileURLWithPath: "/tmp/Assets/28930148920/index.html"),
+        storageMode: .managedCopy
+    )
+    try expect(WorkshopDownloadMatcher.Index(library: [similarPath]).contains(browseItem), equals: false, "path identity requires an exact component")
 
     let data = try JSONEncoder().encode(identified)
     let decoded = try JSONDecoder().decode(WallpaperItem.self, from: data)
@@ -3174,7 +3352,7 @@ func testSteamSessionStoreLoginStateAndLogout() throws {
     store.saveUsername("tester")
     try expect(store.isLoggedIn(configuration: config), equals: true, "username + cache = logged in")
 
-    store.logout(configuration: config)
+    try store.logout(configuration: config)
     try expect(store.savedUsername, equals: nil, "logout clears username")
     try expect(
         FileManager.default.fileExists(
@@ -3230,10 +3408,10 @@ func testSteamSessionMarkerFlipsLoginImmediately() throws {
     try expect(store.isLoggedIn(configuration: config), equals: false, "username without marker/cache")
 
     // Marker written on successful login flips state even before SteamCMD cache files exist.
-    store.writeSessionMarker(username: "tester", configuration: config)
+    try store.writeSessionMarker(username: "tester", configuration: config)
     try expect(store.isLoggedIn(configuration: config), equals: true, "marker counts as logged in")
 
-    store.logout(configuration: config)
+    try store.logout(configuration: config)
     try expect(store.isLoggedIn(configuration: config), equals: false, "logout clears marker")
 }
 
@@ -3360,7 +3538,7 @@ func testWorkshopPropertyUpdatePreservesUnrelatedWallpaperState() throws {
 func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     let base = WorkshopBrowseQuery()
     try expect(base.kindTag, equals: nil, "no type filter by default")
-    try expect(base.excludedKindTags, equals: ["Application", "Scene", "Web"], "limits default Workshop results to videos")
+    try expect(base.excludedKindTags, equals: ["Application"], "default results include video, Web and Scene projects")
     try expect(base.sort, equals: .trending, "default sort trending")
 
     // Type filter pins the type and suppresses sibling exclusions.
@@ -3395,21 +3573,24 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     )
     try expect(
         ratedString.contains("excludedtags%5B%5D=Scene") || ratedString.contains("excludedtags[]=Scene"),
-        equals: true,
-        "Scene excluded alongside rating"
+        equals: false,
+        "Scene remains included alongside a rating filter"
     )
     try expect(
         ratedString.contains("excludedtags%5B%5D=Web") || ratedString.contains("excludedtags[]=Web"),
-        equals: true,
-        "Web excluded alongside rating"
+        equals: false,
+        "Web remains included alongside a rating filter"
     )
 
     let multiKind = WorkshopBrowseQuery(kindFilters: [.video, .web])
     try expect(multiKind.kindTag, equals: nil, "multiple types use OR exclusions")
     try expect(multiKind.excludedKindTags, equals: ["Application", "Scene"], "unselected types excluded")
     let multiKindURL = WorkshopBrowseClient.browseURL(for: multiKind).absoluteString
-    try expect(multiKindURL.contains("requiredtags%5B%5D=Video"), equals: true, "Workshop requests always require Video")
-    try expect(multiKindURL.contains("excludedtags%5B%5D=Scene"), equals: true, "multi-type query excludes unsupported sibling")
+    try expect(multiKindURL.contains("requiredtags%5B%5D=Video"), equals: false, "multi-kind query does not pin one required type")
+    try expect(multiKindURL.contains("excludedtags%5B%5D=Scene"), equals: true, "multi-type query excludes the unselected Scene kind")
+
+    let videoAndScene = WorkshopBrowseQuery(kindFilters: [.video, .scene])
+    try expect(videoAndScene.excludedKindTags, equals: ["Application", "Web"], "video and Scene can be selected together")
 
     let multiFacet = WorkshopBrowseQuery(
         ageRatings: [.everyone, .mature],
@@ -3421,28 +3602,21 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     try expect(multiFacetURL.contains("requiredtags%5B%5D=Preset"), equals: false, "Preset is not a regular tag filter")
     try expect(multiFacetURL.contains("requiredtags%5B%5D=Audio%20responsive"), equals: true, "second Workshop tag required")
 
-    let presets = WorkshopBrowseQuery(
-        presetFilter: .presets,
-        requiredTags: ["Preset", "Audio responsive"]
+    let allPresetTags = WorkshopBrowseQuery(
+        kindFilter: .web,
+        requiredTags: [" pReSeT ", "Audio responsive"],
+        matchingAnyTags: ["Preset", "Anime", " 1080p "]
     )
-    try expect(presets.requiredTagList, equals: ["Preset"], "preset mode excludes regular tags")
-    try expect(presets.excludedPresetTags, equals: [], "preset mode does not exclude presets")
-    let presetsURL = WorkshopBrowseClient.browseURL(for: presets).absoluteString
-    try expect(presetsURL.contains("requiredtags%5B%5D=Preset"), equals: true, "preset mode requires the Preset tag")
-    try expect(presetsURL.contains("Audio%20responsive"), equals: false, "preset mode cannot combine ordinary tags")
-
-    let nonPresets = WorkshopBrowseQuery(
-        presetFilter: .nonPresets,
-        requiredTags: ["Audio responsive"]
-    )
-    try expect(nonPresets.requiredTagList, equals: [], "non-preset mode excludes regular tags")
-    try expect(nonPresets.excludedPresetTags, equals: ["Preset"], "non-preset mode excludes the Preset tag")
-    let nonPresetsURL = WorkshopBrowseClient.browseURL(for: nonPresets).absoluteString
-    try expect(nonPresetsURL.contains("excludedtags%5B%5D=Preset"), equals: true, "non-preset mode excludes Preset")
-    try expect(nonPresetsURL.contains("Audio%20responsive"), equals: false, "non-preset mode cannot combine ordinary tags")
-
-    let allPresetTags = WorkshopBrowseQuery(requiredTags: ["preset", "Audio responsive"])
     try expect(allPresetTags.requiredTagList, equals: ["Audio responsive"], "Preset never enters the ordinary tag list")
+    try expect(allPresetTags.matchingAnyTags, equals: ["Anime", "1080p"], "hiding presets preserves ordinary tags and resolutions")
+    let nonPresetsURL = WorkshopBrowseClient.browseURL(for: allPresetTags).absoluteString
+    try expect(nonPresetsURL.contains("excludedtags%5B%5D=Preset"), equals: true, "every query excludes Preset")
+    try expect(nonPresetsURL.contains("requiredtags%5B%5D=Preset"), equals: false, "preset inclusion cannot be requested")
+    try expect(nonPresetsURL.contains("requiredtags%5B%5D=Web"), equals: true, "Web-only filtering remains available")
+    try expect(nonPresetsURL.contains("Audio%20responsive"), equals: true, "preset exclusion does not disable ordinary required tags")
+    var mutatedQuery = WorkshopBrowseQuery()
+    mutatedQuery.requiredTags = ["Preset"]
+    try expect(mutatedQuery.requiredTagList, equals: [], "changing query tags cannot re-enable presets")
 
     let anyTags = WorkshopBrowseQuery(matchingAnyTags: ["Anime", "1080p"])
     try expect(anyTags.matchesAnySelectedTag(in: ["Video", "Anime"]), equals: true, "one matching optional tag is enough")
@@ -3501,8 +3675,8 @@ func testWorkshopBrowseLanguageAndTagLabels() throws {
     )
     try expect(
         WorkshopBrowseLanguage.simplifiedChinese.kindTitle(.scene, unsupported: "暂不支持", using: englishLocale),
-        equals: "场景（暂不支持）",
-        "explicit Chinese selection localizes unsupported type labels"
+        equals: "场景",
+        "Scene remains labeled as a supported project kind"
     )
     try expect(
         WorkshopBrowseLanguage.english.ageRatingTitle(.questionable, using: chineseLocale),
@@ -3546,7 +3720,7 @@ func testWorkshopBrowseLanguageAndTagLabels() throws {
     )
 }
 
-func testWorkshopBrowseTaxonomyGroupsResolutionAndSemanticTags() throws {
+func testWorkshopBrowseTaxonomyGroupsResolutions() throws {
     try expect(WorkshopResolutionGroup.classify("SD"), equals: .standardDefinition, "SD resolution")
     try expect(WorkshopResolutionGroup.classify("Portrait"), equals: .portrait, "portrait resolution")
     try expect(WorkshopResolutionGroup.classify("Ultra-wide"), equals: .ultrawide, "ultrawide resolution")
@@ -3558,12 +3732,6 @@ func testWorkshopBrowseTaxonomyGroupsResolutionAndSemanticTags() throws {
     try expect(WorkshopResolutionGroup.classify("Dual monitor 3840 x 1080"), equals: .dualMonitor, "dual-monitor dimensions keep their semantic resolution group")
     try expect(WorkshopResolutionGroup.classify("Other resolution"), equals: .other, "other resolution stays out of ordinary tags")
 
-    try expect(WorkshopTagGroup.classify("Anime"), equals: .subject, "anime is a subject tag")
-    try expect(WorkshopTagGroup.classify("Cyberpunk"), equals: .styleAndMood, "cyberpunk is a style tag")
-    try expect(WorkshopTagGroup.classify("CGI"), equals: .visualAndProduction, "CGI is a production tag")
-    try expect(WorkshopTagGroup.classify("Winter"), equals: .scenesAndSeasons, "winter is a scene tag")
-    try expect(WorkshopTagGroup.classify("Audio responsive"), equals: .interactionAndPlayback, "audio responsive is an interaction tag")
-    try expect(WorkshopTagGroup.classify("Unfamiliar community term"), equals: .other, "unknown tags remain under Other")
 }
 
 func testWorkshopBrowseTagDirectoryUsesSteamQueryNames() throws {
@@ -3628,7 +3796,7 @@ func testWorkshopBrowseRetriesTemporaryListingFailureAndCachesNames() async thro
     try expect(WorkshopBrowseMockURLProtocol.requestCount, equals: 2, "client-side tag filters do not repeat identical Steam requests")
 }
 
-func testWorkshopBrowseExposesOnlyVideoProjects() async throws {
+func testWorkshopBrowseExposesSelectableWallpaperTypes() async throws {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [WorkshopBrowseMockURLProtocol.self]
     let session = URLSession(configuration: configuration)
@@ -3674,17 +3842,32 @@ func testWorkshopBrowseExposesOnlyVideoProjects() async throws {
 
     let metadataClient = WorkshopMetadataClient(session: session)
     let client = WorkshopBrowseClient(session: session, metadataClient: metadataClient)
-    let results = try await client.browse(for: WorkshopBrowseQuery(kindFilter: .web))
-    try expect(results.items.map(\.id), equals: ["1111111111"], "only a Video-tagged project reaches browse results")
-    try expect(results.items.first?.kind, equals: .video, "all displayed projects have the video kind")
+    let results = try await client.browse(for: WorkshopBrowseQuery())
+    try expect(results.items.map(\.id), equals: ["1111111111", "2222222222", "3333333333", "4444444444"], "default browse includes ordinary Video, Web and Scene projects")
+    try expect(results.items.map(\.kind), equals: [.video, .web, .scene, .web], "supported project kinds are retained")
+    try expect(results.items.contains(where: \.isHiddenFromBrowse), equals: false, "hidden items do not reach the default browse")
+
+    let scenes = try await client.browse(for: WorkshopBrowseQuery(kindFilter: .scene))
+    try expect(scenes.items.map(\.id), equals: ["3333333333"], "explicit Scene filter only returns Scene projects")
+
+    let web = try await client.browse(for: WorkshopBrowseQuery(kindFilter: .web))
+    try expect(web.items.map(\.id), equals: ["2222222222", "4444444444"], "explicit Web filter shows ordinary items carrying the Web tag")
+    try expect(web.items.first?.isBrowseable, equals: true, "Web projects can be browsed")
+    try expect(web.items.first?.isImportable, equals: true, "ordinary Web projects can be downloaded")
+
+    let videoOrWeb = try await client.browse(for: WorkshopBrowseQuery(kindFilters: [.video, .web]))
+    try expect(videoOrWeb.items.map(\.id), equals: ["1111111111", "2222222222", "4444444444"], "multiple type selections use OR semantics and hide presets")
+
+    let lookedUpWeb = try await client.lookup(itemID: "2222222222")
+    try expect(lookedUpWeb.kind, equals: .web, "direct lookup can show Web details")
+    try expect(lookedUpWeb.isImportable, equals: true, "direct lookup enables ordinary Web download")
 
     for unsupportedID in [
-        "2222222222", "3333333333", "4444444444", "5555555555",
-        "6666666666", "7777777777"
+        "5555555555", "6666666666", "7777777777"
     ] {
         do {
             _ = try await client.lookup(itemID: unsupportedID)
-            throw TestFailure(message: "direct lookup must reject non-video Workshop project \(unsupportedID)")
+            throw TestFailure(message: "direct lookup must reject unsupported Workshop project \(unsupportedID)")
         } catch let error as WorkshopBrowseClient.BrowseError {
             try expect(error, equals: .videoProjectsOnly, "direct lookup rejects unsupported project \(unsupportedID)")
         }
@@ -3715,7 +3898,7 @@ func testWorkshopBrowseMatchesAnySelectedTagOrResolution() async throws {
             item("resolution", tags: ["Video", "1080p"]),
             item("both", tags: ["Video", "Anime", "1080p"]),
             item("neither", tags: ["Video", "Nature"]),
-            item("unsupported", tags: ["Scene", "Anime"])
+            item("unsupported-web", tags: ["Web", "Anime"])
         ],
         page: 2,
         hasNext: true
@@ -3723,7 +3906,7 @@ func testWorkshopBrowseMatchesAnySelectedTagOrResolution() async throws {
     let query = WorkshopBrowseQuery(matchingAnyTags: ["Anime", " 1080P "])
     let result = try await WorkshopBrowseClient().loadDetails(for: listing, query: query)
 
-    try expect(result.items.map(\.id), equals: ["anime", "resolution", "both"], "any selected tag or resolution matches, while unsupported types stay hidden")
+    try expect(result.items.map(\.id), equals: ["anime", "resolution", "both", "unsupported-web"], "any selected tag or resolution matches across supported wallpaper types")
     try expect(result.page, equals: 2, "tag filtering preserves the Steam page number")
     try expect(result.hasNext, equals: true, "tag filtering preserves pagination availability")
     try expect(query.matchesAnySelectedTag(in: ["Video", "Nature"]), equals: false, "unmatched item tags are filtered out")
@@ -3845,43 +4028,6 @@ func testWorkshopDownloadRetryPolicyAllowsThreeRetriesThenSkips() throws {
         "retry counts are tracked independently for each queue item"
     )
     try expect(policy.retryCount(for: itemID), equals: 0, "another item's retry does not change the reset item")
-}
-
-func testWorkshopDownloadBatchKeepsPrerequisiteOrderAndDeduplicates() throws {
-    let base = WorkshopDownloadPrerequisite(
-        itemID: "884307090",
-        plan: .webProject(
-            directory: URL(fileURLWithPath: "/tmp/base"),
-            entryFile: "index.html",
-            title: "Base"
-        )
-    )
-    let middle = WorkshopDownloadPrerequisite(
-        itemID: "884307091",
-        plan: .webPreset(
-            directory: URL(fileURLWithPath: "/tmp/middle"),
-            entryFile: "index.html",
-            title: "Middle preset",
-            properties: [:],
-            dependencyItemID: base.itemID,
-            stagingItemIDs: [base.itemID, "884307091"]
-        )
-    )
-    let requestedPlan = WorkshopImportPlan.webPreset(
-        directory: URL(fileURLWithPath: "/tmp/requested"),
-        entryFile: "index.html",
-        title: "Requested preset",
-        properties: [:],
-        dependencyItemID: middle.itemID,
-        stagingItemIDs: [base.itemID, middle.itemID, "884307092"]
-    )
-    let result = WorkshopDownloadResult(
-        prerequisites: [base, middle, base],
-        requestedPlan: requestedPlan,
-        stagingItemIDs: ["884307092", middle.itemID, base.itemID, base.itemID]
-    )
-    try expect(result.prerequisites.map(\.itemID), equals: [base.itemID, middle.itemID], "dependencies keep topological order and unique IDs")
-    try expect(result.stagingItemIDs, equals: [base.itemID, middle.itemID, "884307092"], "each staging directory is cleaned once")
 }
 
 func testWorkshopPreviewCachePersistsAndEvictsLeastRecentlyUsed() async throws {
@@ -4563,9 +4709,24 @@ private final class Counter: @unchecked Sendable {
 }
 
 let tests: [(String, () throws -> Void)] = [
+    ("batch import commits readable assets and keeps edits", testBatchImportsPreservePartialSuccess),
+    ("batch import rolls back only failed assets", testBatchCommitFailurePreservesPriorItems),
+    ("batch import migrates managed Scene previews and backup", testScenePreviewRebasedWithLibrary),
+    ("snapshot writer refuses late revisions", testSnapshotRejectsDelayedRevisions),
+    ("snapshot writer retries failed writes", testFailedSnapshotCanRetry),
+    ("snapshot writer drains immediate library switches", testImmediateLibrarySnapshotSwitch),
+    ("asset ownership restores legacy moves on index failure", testLegacyMoveRecoveryAfterIndexFailure),
+    ("asset ownership leaves unowned flat files intact", testUnownedLegacyFilesArePreserved),
+    ("asset ownership never cleans a linked Assets directory", testLinkedAssetsDoNotAuthorizeCleanup),
+    ("asset ownership preserves external Scene previews on rollback", testExternalSceneRollbackPreservesPreview),
+    ("asset ownership rejects malformed and linked managed paths", testMalformedAssetOwnership),
+    ("asset ownership uses stored records for single removal", testStaleSingleRemovalUsesIndexedRecord),
+    ("asset ownership protects other items in cleanup", testAssetOwnershipRejectsCrossItemCleanup),
     ("library tags preserve legacy and known empty records", testLibraryTagCodingKeepsLegacyAndKnownEmptyDistinct),
     ("library tags match any selection before pagination", testLibraryTagFilterMatchesAnySelectionBeforePagination),
     ("library tags exclude locked hidden labels and counts", testLibraryTagOptionsExcludeLockedHiddenLabelsAndCounts),
+    ("library query matches previous filters and ordering", testLibraryQueryMatchesPreviousFilteringRules),
+    ("thumbnail cache downsamples and refreshes changed files", { try testThumbnailCacheDownsamplesAndInvalidatesChangedFiles() }),
     ("library tags patch fields and reject stale responses", testLibraryTagPatchesPreserveConcurrentEditsAndRejectStaleTargets),
     ("library tags import only explicit project manifests", testLibraryTagImportReadsOnlyExplicitProjectManifest),
     ("library tags persist through worker imports", { try runAsyncTest { try await testLibraryTagWorkerPersistsBrowseTagsDuringImport() } }),
@@ -4579,6 +4740,7 @@ let tests: [(String, () throws -> Void)] = [
     ("external import keeps reference", testExternalImportKeepsReference),
     ("reports missing external file", testReportsMissingExternalFile),
     ("detects nested HTML project", testNestedHTMLProjectIsDetected),
+    ("does not classify a web manifest entry as a Scene project", testWebManifestEntryIsNotMisclassifiedAsSceneJSON),
     ("reports missing HTML entry", testMissingHTMLEntryIsReported),
     ("persists display assignments", testDisplayAssignmentsPersist),
     ("persists display presentation source with legacy fallback", testDisplayAssignmentPresentationSourceCompatibility),
@@ -4715,6 +4877,7 @@ let tests: [(String, () throws -> Void)] = [
     ("rollback failure preserves the complete old backup", testUpdateRollbackFailurePreservesBackupAndDoesNotOpenBrokenTarget),
     ("health acknowledgement matches the install token", testUpdateHealthHandshakeWritesMatchingTokenAtomically),
     ("install lock excludes other owners and releases", testUpdateInstallLockExcludesOtherOwnersAndReleases),
+    ("stores update lock outside the app directory by default", testUpdateInstallLockDefaultsOutsideAppDirectory),
     ("helper accepts inherited lock and releases on exit", testInstallScriptUsesInheritedLockAndReleasesAfterHelperExit),
     ("prepares and validates update bundle", testUpdatePrepareExtractsAndValidatesBundleVersion),
     ("rejects translocated and bare binaries", testUpdatePreflightRejectsTranslocatedAndBareBinaries),
@@ -4749,7 +4912,9 @@ let tests: [(String, () throws -> Void)] = [
     ("parses workshop links", testWorkshopLinkParsesSupportedForms),
     ("rejects invalid workshop links", testWorkshopLinkRejectsInvalidInput),
     ("parses workshop metadata response", testWorkshopMetadataParsesSteamResponse),
-    ("maps workshop type tags and availability", testWorkshopMetadataTypeTagsAndAvailability),
+    ("keeps Scene projects as native packages", testWallpaperEngineScenePackageRemainsNative),
+    ("rejects unsafe Scene package entries", testWallpaperEngineScenePackageRejectsUnsafeAndOutOfRangeEntries),
+    ("imports Scene projects without media proxies", { try runAsyncTest { try await testManagedSceneImportPreservesNativePackage() } }),
     ("parses unavailable workshop response", testWorkshopMetadataUnavailableResponse),
     ("parses workshop project manifest", testWorkshopProjectManifestParsesVideoAndWeb),
     ("local server resolver rejects traversal", testLocalWallpaperServerResolverSecurity),
@@ -4765,8 +4930,6 @@ let tests: [(String, () throws -> Void)] = [
     ("evaluates Wallpaper Engine display conditions", testWorkshopPropertyConditionsEvaluateSafely),
     ("maps Wallpaper Engine property file types", testWorkshopPropertyFileTypesCoverEngineAndWebKitMedia),
     ("merges Workshop property defaults and user values", testWorkshopPropertyValuesMergeAndFillDefaults),
-    ("reuses only contained Workshop dependency projects", testWorkshopExistingDependencyPlanRequiresContainedReadableEntry),
-    ("prefers the manifest entry when reusing a Workshop dependency", testWorkshopExistingDependencyPrefersManifestEntry),
     ("applies Workshop properties at page startup", testWorkshopPropertyScriptAppliesAfterListenerRegistration),
     ("falls back when workshop entry is stale", testWorkshopPlannerFallsBackWhenEntryDeclaredButMissing),
     ("resolves web project preview images safely", testWorkshopPlannerResolvesPreviewImagesSafely),
@@ -4781,14 +4944,12 @@ let tests: [(String, () throws -> Void)] = [
     ("normalizes Workshop download progress", testWorkshopDownloadProgressUsesOnlyValidProgressValues),
     ("parses valve steamcmd manifest", testSteamCMDInstallerParsesValveManifest),
     ("runs fake steamcmd download end to end", { try runAsyncTest { try await testSteamCMDSessionRunsFakeDownloaderEndToEnd() } }),
-    ("coordinator rejects non-links without network", { try runAsyncTest { try await testWorkshopDownloadCoordinatorResolveRejectsNonLinks() } }),
     ("workshop unsupported messages are actionable", testWorkshopUnsupportedReasonUserMessagesAreActionable),
     ("steamcmd failures use Chinese localized text", testSteamCMDFailureSurfacesChineseLocalizedText),
     ("workshop metadata rejects non-numeric ids", testWorkshopMetadataRejectsNonNumericItemID),
     ("coordinator rejects traversal item ids", { try runAsyncTest { try await testWorkshopDownloadCoordinatorRejectsTraversalItemID() } }),
-    ("coordinator only plans video Workshop projects", { try runAsyncTest { try await testWorkshopDownloadCoordinatorOnlyPlansVideoProjects() } }),
+    ("coordinator plans video, Web and Scene Workshop projects", { try runAsyncTest { try await testWorkshopDownloadCoordinatorSupportsVideoWebAndSceneProjects() } }),
     ("coordinator resumes Workshop downloads after network failure", { try runAsyncTest { try await testWorkshopDownloadCoordinatorResumesAfterNetworkFailure() } }),
-    ("workshop plan exposes title override", testWorkshopPlanTitleOverride),
     ("rename update keeps other wallpapers", testRenameUpdateKeepsOtherWallpapers),
     ("Workshop property update preserves unrelated wallpaper state", testWorkshopPropertyUpdatePreservesUnrelatedWallpaperState),
     ("resolve entry blocks symlink escape", testResolveEntryBlocksSymlinkEscape),
@@ -4797,19 +4958,23 @@ let tests: [(String, () throws -> Void)] = [
     ("matches Workshop items to downloaded wallpapers", testWorkshopDownloadMatcherAndPersistentIdentity),
     ("builds browse query sort and rating", testWorkshopBrowseQueryBuildsSortAndRating),
     ("follows system language and localizes Workshop tag labels", testWorkshopBrowseLanguageAndTagLabels),
-    ("groups Workshop resolution and semantic tags", testWorkshopBrowseTaxonomyGroupsResolutionAndSemanticTags),
+    ("groups Workshop resolution tags", testWorkshopBrowseTaxonomyGroupsResolutions),
     ("lists known Workshop tags with Steam query names", testWorkshopBrowseTagDirectoryUsesSteamQueryNames),
     ("retries temporary Workshop listing failures and caches names", { try runAsyncTest { try await testWorkshopBrowseRetriesTemporaryListingFailureAndCachesNames() } }),
-    ("Workshop browser exposes only video projects", { try runAsyncTest { try await testWorkshopBrowseExposesOnlyVideoProjects() } }),
+    ("Workshop browser exposes selectable wallpaper types", { try runAsyncTest { try await testWorkshopBrowseExposesSelectableWallpaperTypes() } }),
     ("matches any selected Workshop tag or resolution", { try runAsyncTest { try await testWorkshopBrowseMatchesAnySelectedTagOrResolution() } }),
     ("parses age rating from tags", testWorkshopBrowseItemAgeRatingFromTags),
     ("extracts workshop browse ids from html", testWorkshopBrowseItemIDsFromHTMLMarkers),
     ("reads Workshop names before detail metadata", testWorkshopBrowseSummariesReadTitlesBeforeDetails),
     ("maps browse item kinds from tags", testWorkshopBrowseItemKindFromTags),
+    ("hides Customizable and Interactive Workshop items", { try runAsyncTest { try await testWorkshopBrowseHidesCustomizableAndInteractiveItems() } }),
     ("queues workshop downloads in FIFO order", testWorkshopDownloadQueuePreservesFIFOAndDeduplicates),
     ("retains auto-skipped Workshop items and advances queue", testWorkshopDownloadQueueKeepsSkippedItemAndFindsNextPending),
     ("automatically retries Workshop failures three times", testWorkshopDownloadRetryPolicyAllowsThreeRetriesThenSkips),
-    ("orders and deduplicates Workshop prerequisite batches", testWorkshopDownloadBatchKeepsPrerequisiteOrderAndDeduplicates),
+    ("managed video inspection detects same-size replacement", testManagedVideoReplacementTriggersInspection),
+    ("NV12 frames preserve planes and respect pool capacity", testNV12FramePoolRetainsPixelsAndBoundsMemory),
+    ("Steam logout respects isolated session directories", testWorkshopSessionBoundaries),
+    ("coalesces Workshop previews and reconciles cache failures", { try runAsyncTest { try await testWorkshopPreviewIndexAndCoalescing() } }),
     ("caches Workshop previews with bounded LRU storage", { try runAsyncTest { try await testWorkshopPreviewCachePersistsAndEvictsLeastRecentlyUsed() } }),
     ("retries Workshop preview errors and replaces corrupt cache entries", { try runAsyncTest { try await testWorkshopPreviewCacheRetriesAndReplacesCorruptEntry() } }),
     ("rejects oversized Workshop preview responses", { try runAsyncTest { try await testWorkshopPreviewCacheRejectsOversizedResponseFromHeaders() } }),
@@ -4845,8 +5010,12 @@ if CommandLine.arguments.count >= 8, CommandLine.arguments[1] == "--print-instal
 // It exercises a real process/descriptor boundary without starting the app.
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--update-lock-probe" {
     do {
+        let lockDirectory = CommandLine.arguments.count >= 4
+            ? URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
+            : nil
         let lock = try UpdateInstallLock(
-            targetAppURL: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+            targetAppURL: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
+            lockDirectory: lockDirectory
         )
         print("LOCKED \(lock.ownerToken)")
         fflush(stdout)
@@ -4888,16 +5057,20 @@ if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--update-lock-
 // Production launch handoff, exposed for the end-to-end smoke test: acquire
 // the target lock, write and spawn the generated script, wait for its startup
 // marker, then exit so the script can proceed. Mirrors UpdateService exactly.
-if CommandLine.arguments.count == 7, CommandLine.arguments[1] == "--launch-detached-probe" {
+if (CommandLine.arguments.count == 7 || CommandLine.arguments.count == 8),
+   CommandLine.arguments[1] == "--launch-detached-probe" {
     let target = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
     let source = URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
     let staging = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
     let version = CommandLine.arguments[5]
     let resultFile = URL(fileURLWithPath: CommandLine.arguments[6], isDirectory: false)
+    let lockDirectory = CommandLine.arguments.count == 8
+        ? URL(fileURLWithPath: CommandLine.arguments[7], isDirectory: true)
+        : nil
     let semaphore = DispatchSemaphore(value: 0)
     Task {
         do {
-            let lock = try UpdateInstallLock(targetAppURL: target)
+            let lock = try UpdateInstallLock(targetAppURL: target, lockDirectory: lockDirectory)
             let prepared = PreparedUpdateInstall(
                 appBundleURL: source,
                 version: version,
@@ -4919,6 +5092,84 @@ if CommandLine.arguments.count == 7, CommandLine.arguments[1] == "--launch-detac
     }
     semaphore.wait()
     exit(0)
+}
+
+// Optional real-device Metal probe for an installed Workshop Scene project.
+// It reads the source package and renders to an offscreen Metal texture only.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--scene-renderer-probe" {
+    guard (CommandLine.arguments.count == 3 || CommandLine.arguments.count == 4) else {
+        FileHandle.standardError.write(Data("usage: WallpaperMacCoreTests --scene-renderer-probe <scene-project-or-pkg> [assets-directory]\n".utf8))
+        exit(2)
+    }
+    let sourceURL = URL(fileURLWithPath: CommandLine.arguments[2])
+    do {
+        var isDirectory: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDirectory)
+        let projectURL = isDirectory.boolValue ? sourceURL : sourceURL.deletingLastPathComponent()
+        guard let packageURL = WallpaperEngineSceneCompatibility.packageURL(in: sourceURL),
+              WallpaperEngineSceneCompatibility.isValidSceneProject(at: projectURL) else {
+            throw TestFailure(message: "Scene project could not be parsed: \(sourceURL.path)")
+        }
+        let assetsPath = CommandLine.arguments.count == 4 ? CommandLine.arguments[3] : nil
+        let renderer = try Renderer(pkgPath: packageURL.path, assetsPath: assetsPath)
+        renderer.resize(width: 320, height: 180)
+        let firstFrame = try renderer.renderFrame(time: 1.0)
+        let laterFrame = try renderer.renderFrame(time: 5.0)
+        guard firstFrame.count == 320 * 180 * 4, laterFrame.count == firstFrame.count else {
+            throw TestFailure(message: "Metal renderer returned invalid frame sizes \(firstFrame.count), \(laterFrame.count); expected 230400 bytes each")
+        }
+        var colors = Set<UInt32>()
+        var nonBlackPixels = 0
+        var changedPixels = 0
+        for index in stride(from: 0, to: firstFrame.count, by: 4) {
+            let color = UInt32(firstFrame[index])
+                | (UInt32(firstFrame[index + 1]) << 8)
+                | (UInt32(firstFrame[index + 2]) << 16)
+                | (UInt32(firstFrame[index + 3]) << 24)
+            colors.insert(color)
+            if firstFrame[index] != 0 || firstFrame[index + 1] != 0 || firstFrame[index + 2] != 0 {
+                nonBlackPixels += 1
+            }
+            let difference = max(
+                abs(Int(firstFrame[index]) - Int(laterFrame[index])),
+                abs(Int(firstFrame[index + 1]) - Int(laterFrame[index + 1])),
+                abs(Int(firstFrame[index + 2]) - Int(laterFrame[index + 2]))
+            )
+            if difference >= 8 {
+                changedPixels += 1
+            }
+        }
+        let metalLayer = CAMetalLayer()
+        metalLayer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        metalLayer.drawableSize = CGSize(width: 320, height: 180)
+        let displayID = "wallpapermac-scene-probe"
+        let layerPointer = UInt64(UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+        renderer.attachLayer(displayId: displayID, layerPtr: layerPointer, width: 320, height: 180)
+        renderer.setVisible(visible: true)
+        renderer.play()
+        let playbackDeadline = Date().addingTimeInterval(2)
+        while renderer.stats().frames == 0, Date() < playbackDeadline {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        let presentedFrames = renderer.stats().frames
+        renderer.pause()
+        renderer.detachLayer(displayId: displayID)
+        renderer.stop()
+        let warnings = renderer.loadErrors()
+        let missingFallbackResources = warnings.filter {
+            $0.localizedCaseInsensitiveContains("shaders/genericimage2")
+                || $0.localizedCaseInsensitiveContains("materials/particle/fog/fog1.tex")
+        }
+        guard colors.count > 1, nonBlackPixels > 0, presentedFrames > 0,
+              missingFallbackResources.isEmpty else {
+            throw TestFailure(message: "Metal renderer returned a blank Scene frame")
+        }
+        print("SCENE_METAL_RENDER_OK width=320 height=180 uniqueColors=\(colors.count) nonBlackPixels=\(nonBlackPixels) changedPixels=\(changedPixels) liveFrames=\(presentedFrames) warnings=\(warnings.joined(separator: " | "))")
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("SCENE_METAL_RENDER_FAILED: \(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
 }
 
 // Live SteamCMD install smoke: fetch Valve's manifest, verify+extract every
@@ -4956,11 +5207,11 @@ if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--steamcmd-ins
                 try process.run()
                 let deadline = Date().addingTimeInterval(180)
                 while process.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.2)
+                    try? await Task.sleep(for: .milliseconds(200))
                 }
                 if process.isRunning {
                     process.terminate()
-                    Thread.sleep(forTimeInterval: 1)
+                    try? await Task.sleep(for: .seconds(1))
                     if process.isRunning {
                         kill(process.processIdentifier, SIGKILL)
                     }
@@ -5014,191 +5265,90 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--steam-live-t
             )
             print("STEAM_LIVE_ENSURE_STEAMCMD")
             fflush(stdout)
-            let download = try await coordinator.downloadWithDependencies(itemID: itemID, context: context) { phase in
+        let plan = try await coordinator.downloadAndPlan(itemID: itemID, context: context) { phase in
                 switch phase {
-                case .installingSteamCMD(_, let state):
+                case .installingSteamCMD(let state):
                     if case .ready = state { print("STEAM_LIVE_STEAMCMD_READY") }
-                case .downloading(_, let status, let fraction):
+                case .downloading(let status, let fraction):
                     if let status {
                         let pct = fraction.map { String(Int($0 * 100)) + "%" } ?? "-"
                         print("STEAM_LIVE_PROGRESS \(pct) \(status)")
                     }
-                case .resolvingPresetDependency(let dependencyID):
-                    print("STEAM_LIVE_PRESET_DEPENDENCY \(dependencyID)")
-                default:
+                case .preparingSteamCMD, .planning:
                     break
                 }
                 fflush(stdout)
             }
-            let plan = download.requestedPlan
-            // Import into an isolated temp library (full end-to-end).
-            let tempRoot = FileManager.default.temporaryDirectory
-                .appendingPathComponent("wm-live-e2e-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: tempRoot.appendingPathComponent("Library"),
-                withIntermediateDirectories: true
-            )
-            let worker = WallpaperStoreWorker(
-                libraryURL: tempRoot.appendingPathComponent("Library", isDirectory: true)
-            )
-
-            for prerequisite in download.prerequisites {
-                let importResult: WallpaperImportResult
-                switch prerequisite.plan {
-                case .webProject(let directory, let entryFile, _),
-                     .webPreset(let directory, let entryFile, _, _, _, _):
-                    let entry = WorkshopImportPlanner.resolveEntry(entryFile, in: directory)
-                    importResult = try await worker.importItems(
-                        at: [directory], entryURL: entry, storageMode: .managedCopy
-                    )
-                case .video(let source, _):
-                    importResult = try await worker.importItems(
-                        at: [source], entryURL: nil, storageMode: .managedCopy
-                    )
-                case .unsupported(let reason):
+            guard plan.isSupported else {
+                if case .unsupported(let reason) = plan {
+                    print("STEAM_LIVE_UNSUPPORTED \(reason.userMessage)")
+                    print("STEAM_LIVE_DOWNLOAD_FAILED_UNSUPPORTED")
                     throw reason
                 }
-                guard let importedID = importResult.importedIDs.first else {
+                fatalError("Unsupported Workshop plan did not contain a reason")
+            }
+
+            let tempRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wm-live-e2e-\(UUID().uuidString)", isDirectory: true)
+            let library = tempRoot.appendingPathComponent("Library", isDirectory: true)
+            try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+            let worker = WallpaperStoreWorker(libraryURL: library)
+            do {
+                let imported = try await worker.importWorkshopItem(plan, itemID: itemID)
+                guard let importedWallpaperID = imported.importedIDs.first,
+                      let item = try await worker.snapshot().items.first(where: { $0.id == importedWallpaperID }) else {
                     throw NSError(
                         domain: "SteamLiveTest",
                         code: 4,
-                        userInfo: [NSLocalizedDescriptionKey: "Prerequisite import returned no item"]
+                        userInfo: [NSLocalizedDescriptionKey: "Workshop import returned no item"]
                     )
                 }
-                let imported = try await worker.snapshot().items.first { $0.id == importedID }!
-                let properties: [String: WorkshopJSONValue]
-                if case .webPreset(_, _, _, let values, _, _) = prerequisite.plan {
-                    properties = values
-                } else {
-                    properties = (try? WorkshopProjectManifest.parse(
-                        at: imported.sourceURL.appendingPathComponent("project.json")
-                    ).propertyValues) ?? [:]
-                }
-                _ = try await worker.updateWorkshopProperties(
-                    id: importedID,
-                    workshopItemID: prerequisite.itemID,
-                    properties: properties,
-                    defaults: properties
-                )
-                print("STEAM_LIVE_PREREQUISITE_IMPORTED id=\(prerequisite.itemID)")
-            }
-
-            switch plan {
-            case .video(let source, let title):
-                print("STEAM_LIVE_PLAN video title=\(title) source=\(source.lastPathComponent)")
-                let result = try await worker.importItems(
-                    at: [source], entryURL: nil, storageMode: .managedCopy
-                )
-                print("STEAM_LIVE_IMPORT ids=\(result.importedIDs.count) failures=\(result.failures)")
-                guard let id = result.importedIDs.first else {
-                    FileHandle.standardError.write(Data("STEAM_LIVE_IMPORT_EMPTY\n".utf8))
-                    exit(1)
-                }
-                let items = try await worker.snapshot().items
-                let item = items.first { $0.id == id }
-                print("STEAM_LIVE_ITEM name=\(item?.name ?? "?") type=\(item?.type.rawValue ?? "?")")
-                let exists = item.map { FileManager.default.fileExists(atPath: $0.sourceURL.path) } ?? false
+                print("STEAM_LIVE_IMPORT ids=\(imported.importedIDs.count) failures=\(imported.failures)")
+                print("STEAM_LIVE_ITEM name=\(item.name) type=\(item.type.rawValue)")
+                let exists = FileManager.default.fileExists(atPath: item.sourceURL.path)
                 print("STEAM_LIVE_ASSET_EXISTS \(exists)")
                 guard exists else {
-                    FileHandle.standardError.write(Data("STEAM_LIVE_ASSET_MISSING\n".utf8))
-                    exit(1)
-                }
-            case .webProject(let dir, let entry, let title):
-                print("STEAM_LIVE_PLAN web title=\(title) entry=\(entry)")
-                let entryURL = WorkshopImportPlanner.resolveEntry(entry, in: dir)
-                let result = try await worker.importItems(
-                    at: [dir], entryURL: entryURL, storageMode: .managedCopy
-                )
-                print("STEAM_LIVE_IMPORT ids=\(result.importedIDs.count) failures=\(result.failures)")
-                guard result.importedIDs.first != nil else {
-                    FileHandle.standardError.write(Data("STEAM_LIVE_IMPORT_EMPTY\n".utf8))
-                    exit(1)
-                }
-            case .webPreset(let dir, let entry, let title, let properties, let dependencyID, _):
-                print("STEAM_LIVE_PLAN preset title=\(title) dependency=\(dependencyID) properties=\(properties.count)")
-                print("STEAM_LIVE_PRESET_PROPERTY_KEYS \(properties.keys.sorted().joined(separator: ","))")
-                if let capturePath = environment["WALLPAPERMAC_STEAM_CAPTURE_DIR"] {
-                    let captureDirectory = URL(fileURLWithPath: capturePath, isDirectory: true)
-                    try FileManager.default.createDirectory(
-                        at: captureDirectory,
-                        withIntermediateDirectories: true
-                    )
-                    for (name, capturedID) in [("preset", itemID), ("dependency", dependencyID)] {
-                        let source = SteamCMDCommand(
-                            account: user,
-                            itemID: capturedID,
-                            forceInstallDirectory: context.stagingDirectory
-                                .appendingPathComponent(capturedID, isDirectory: true).path
-                        ).expectedContentDirectory.appendingPathComponent("project.json")
-                        guard FileManager.default.fileExists(atPath: source.path) else {
-                            throw NSError(
-                                domain: "SteamLiveTest",
-                                code: 1,
-                                userInfo: [NSLocalizedDescriptionKey: "Missing captured \(name) project.json"]
-                            )
-                        }
-                        try FileManager.default.copyItem(
-                            at: source,
-                            to: captureDirectory.appendingPathComponent("\(name)-project.json")
-                        )
-                    }
-                    print("STEAM_LIVE_MANIFESTS_CAPTURED \(capturePath)")
-                }
-                let entryURL = WorkshopImportPlanner.resolveEntry(entry, in: dir)
-                let result = try await worker.importItems(
-                    at: [dir], entryURL: entryURL, storageMode: .managedCopy
-                )
-                print("STEAM_LIVE_IMPORT ids=\(result.importedIDs.count) failures=\(result.failures)")
-                guard let id = result.importedIDs.first else {
-                    FileHandle.standardError.write(Data("STEAM_LIVE_IMPORT_EMPTY\n".utf8))
-                    exit(1)
-                }
-                var imported = try await worker.snapshot().items.first { $0.id == id }!
-                imported.workshopItemID = itemID
-                imported.workshopProperties = properties
-                _ = try await worker.update(item: imported)
-                let persisted = try await worker.snapshot().items.first { $0.id == id }
-                guard let persisted,
-                      persisted.type == .web,
-                      persisted.workshopItemID == itemID,
-                      persisted.workshopProperties == properties else {
-                    throw NSError(
-                        domain: "SteamLiveTest",
-                        code: 2,
-                        userInfo: [NSLocalizedDescriptionKey: "Preset identity or properties did not persist"]
-                    )
-                }
-                let importedEntry = WorkshopImportPlanner.resolveEntry(
-                    persisted.relativeEntryPath ?? entry,
-                    in: persisted.sourceURL
-                )
-                guard FileManager.default.fileExists(atPath: importedEntry.path) else {
-                    throw NSError(
-                        domain: "SteamLiveTest",
-                        code: 3,
-                        userInfo: [NSLocalizedDescriptionKey: "Imported preset entry file is missing"]
-                    )
-                }
-                print("STEAM_LIVE_PRESET_PERSISTED dependency=\(dependencyID) properties=\(properties.count) entry=present")
-                let snapshot = try await worker.snapshot()
-                let dependencyItems = snapshot.items.filter { $0.workshopItemID == dependencyID }
-                guard dependencyItems.count == 1, dependencyItems[0].type == .web else {
                     throw NSError(
                         domain: "SteamLiveTest",
                         code: 5,
-                        userInfo: [NSLocalizedDescriptionKey: "Dependency must be imported as exactly one standalone web wallpaper"]
+                        userInfo: [NSLocalizedDescriptionKey: "Imported Workshop asset is missing"]
                     )
                 }
-                print("STEAM_LIVE_DEPENDENCY_STANDALONE count=\(dependencyItems.count)")
-            case .unsupported(let reason):
-                print("STEAM_LIVE_UNSUPPORTED \(reason.userMessage)")
-                print("STEAM_LIVE_DOWNLOAD_FAILED_UNSUPPORTED")
-                exit(1)
+                switch item.type {
+                case .scene:
+                    guard item.playbackURL == nil,
+                          WallpaperEngineSceneCompatibility.packageURL(in: item.sourceURL) != nil else {
+                        throw NSError(
+                            domain: "SteamLiveTest",
+                            code: 6,
+                            userInfo: [NSLocalizedDescriptionKey: "Native Scene package is missing"]
+                        )
+                    }
+                    print("STEAM_LIVE_SCENE_NATIVE_PACKAGE_READY type=scene")
+                case .web:
+                    guard let entry = item.entryURL,
+                          FileManager.default.fileExists(atPath: entry.path),
+                          item.workshopItemID == itemID else {
+                        throw NSError(
+                            domain: "SteamLiveTest",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Imported Web entry or Workshop identity is missing"]
+                        )
+                    }
+                case .video:
+                    break
+                case .image:
+                    throw NSError(
+                        domain: "SteamLiveTest",
+                        code: 8,
+                        userInfo: [NSLocalizedDescriptionKey: "Workshop import unexpectedly became an image"]
+                    )
+                }
+            } catch {
+                await coordinator.cleanupStaging(itemID: itemID, context: context)
+                throw error
             }
-            fflush(stdout)
-            for stagingID in Set([itemID] + download.stagingItemIDs) {
-                try? FileManager.default.removeItem(at: context.stagingDirectory.appendingPathComponent(stagingID))
-            }
+            await coordinator.cleanupStaging(itemID: itemID, context: context)
             try? FileManager.default.removeItem(at: tempRoot)
             print("STEAM_LIVE_DOWNLOAD_PASSED")
             exit(0)
@@ -5346,6 +5496,7 @@ func testLegacyPlaybackQueueWithoutAdvanceSettingDecodes() throws {
 func testNonVideoItemsFallBackToFixedIntervalInCompletionMode() throws {
     let completion = PlaybackQueue(name: "按视频结束", advanceMode: .videoCompletion)
     try expect(completion.usesCompletionAdvance(for: .video), "completion mode should wait for videos to end")
+    try expect(!completion.usesCompletionAdvance(for: .scene), "native Scene projects do not end like standalone video files")
     try expect(!completion.usesCompletionAdvance(for: .image), "images must fall back to the fixed interval")
     try expect(!completion.usesCompletionAdvance(for: .web), "web wallpapers must fall back to the fixed interval")
 
@@ -7161,29 +7312,80 @@ func testUpdateInstallLockExcludesOtherOwnersAndReleases() throws {
         .appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let target = root.appendingPathComponent("WallpaperMac.app")
+    let lockDirectory = root.appendingPathComponent("locks", isDirectory: true)
     try writeMiniApp(at: target, version: "1.0.0", marker: "old-complete")
 
-    var first: UpdateInstallLock? = try UpdateInstallLock(targetAppURL: target)
+    var first: UpdateInstallLock? = try UpdateInstallLock(targetAppURL: target, lockDirectory: lockDirectory)
     var rejected = false
     do {
-        _ = try UpdateInstallLock(targetAppURL: target)
+        _ = try UpdateInstallLock(targetAppURL: target, lockDirectory: lockDirectory)
     } catch UpdateInstallError.alreadyInstalling {
         rejected = true
     }
     try expect(rejected, "a second owner must receive alreadyInstalling")
     try expect(FileManager.default.fileExists(atPath: first!.lockURL.path), "the lock file should remain stable for contenders")
+    try expect(
+        first!.lockURL.deletingLastPathComponent().standardizedFileURL == lockDirectory.standardizedFileURL,
+        "the lock should be stored in its dedicated directory"
+    )
+    try expect(
+        !FileManager.default.fileExists(atPath: target.deletingLastPathComponent().appendingPathComponent("WallpaperMac.app.update-lock").path),
+        "the app's parent directory should not receive a lock file"
+    )
     let token = first!.ownerToken
     first = nil
-    var second: UpdateInstallLock? = try UpdateInstallLock(targetAppURL: target)
+    var second: UpdateInstallLock? = try UpdateInstallLock(targetAppURL: target, lockDirectory: lockDirectory)
     try expect(second != nil, "closing the first descriptor should release the lock")
     try expect(second!.ownerToken != token, "a new owner needs a fresh token")
     second = nil
 }
 
+func testUpdateInstallLockDefaultsOutsideAppDirectory() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WallpaperMacDefaultUpdateLockTests", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let target = root.appendingPathComponent("WallpaperMac.app", isDirectory: true)
+    var lock: UpdateInstallLock?
+    var lockURL: URL?
+    defer {
+        lock = nil
+        if let lockURL {
+            try? FileManager.default.removeItem(at: lockURL)
+        }
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+    lock = try UpdateInstallLock(targetAppURL: target)
+    let createdLockURL = lock!.lockURL
+    lockURL = createdLockURL
+
+    let supportRoot = try require(
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        "user Application Support directory should be available"
+    )
+    let expectedLockDirectory = supportRoot
+        .appendingPathComponent("WallpaperMac", isDirectory: true)
+        .appendingPathComponent("UpdateInstallLocks", isDirectory: true)
+    try expect(
+        createdLockURL.deletingLastPathComponent().standardizedFileURL,
+        equals: expectedLockDirectory.standardizedFileURL,
+        "default update locks belong in per-user Application Support"
+    )
+    try expect(
+        !FileManager.default.fileExists(atPath: target.deletingLastPathComponent().appendingPathComponent("WallpaperMac.app.update-lock").path),
+        "the default lock must not be created beside the app bundle"
+    )
+}
+
 func testInstallScriptUsesInheritedLockAndReleasesAfterHelperExit() throws {
     let fixture = try makeUpdateScriptFixture()
     defer { try? FileManager.default.removeItem(at: fixture.root) }
-    var lock: UpdateInstallLock? = try UpdateInstallLock(targetAppURL: fixture.targetApp)
+    let lockDirectory = fixture.root.appendingPathComponent("update-locks", isDirectory: true)
+    var lock: UpdateInstallLock? = try UpdateInstallLock(
+        targetAppURL: fixture.targetApp,
+        lockDirectory: lockDirectory
+    )
     let status = try runUpdateScript(
         fixture,
         ditto: "/usr/bin/ditto",
@@ -7202,7 +7404,7 @@ func testInstallScriptUsesInheritedLockAndReleasesAfterHelperExit() throws {
     try expect(status, equals: 0, "the helper should accept the inherited target lock")
     try expect(appMarker(fixture.targetApp), equals: "new-complete", "the locked helper should complete the install")
     lock = nil
-    let nextLock = try UpdateInstallLock(targetAppURL: fixture.targetApp)
+    let nextLock = try UpdateInstallLock(targetAppURL: fixture.targetApp, lockDirectory: lockDirectory)
     _ = nextLock
 }
 
@@ -7606,6 +7808,13 @@ func testUpdateMetadataPatchesOnlyEnrichmentFields() throws {
     let updated = try fixture.store.updateMetadata([item.id: patch])
     try expect(updated.count, equals: 1, "one patch should update one item")
 
+    let stale = WallpaperStore.MetadataPatch(
+        metadata: WallpaperMetadata(pixelWidth: 1, pixelHeight: 1),
+        sourceURL: root.appendingPathComponent("old.png")
+    )
+    let skipped = try fixture.store.updateMetadata([item.id: stale])
+    try expect(skipped.isEmpty, "a relocated resource must reject stale metadata")
+
     let reloaded = try WallpaperStore(libraryURL: fixture.library).items()
     try expect(reloaded.first?.name, equals: "重命名后", "metadata patch must not clobber a concurrent rename")
     try expect(reloaded.first?.metadata?.pixelWidth, equals: 1920, "metadata fields should be written")
@@ -7616,10 +7825,13 @@ func testRemovePersistsIndexBeforeDeletingFiles() throws {
     let fixture = try Fixture()
     let assets = fixture.library.appendingPathComponent("Assets", isDirectory: true)
     try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
-    let source = assets.appendingPathComponent("keepme.png")
+    // Only a recognized UUID layout authorizes deleting a managed file.
+    let id = UUID()
+    let source = assets.appendingPathComponent("\(id.uuidString)-keepme.png")
     try Data("png".utf8).write(to: source)
 
     let item = WallpaperItem(
+        id: id,
         name: "managed",
         type: .image,
         sourceURL: source,
@@ -9249,6 +9461,11 @@ func testLibraryMigrationRebasesResourceURLs() throws {
     externalWithThumbnail.thumbnailURL = externalThumbnail
     _ = try fixture.store.update(item: externalWithThumbnail)
 
+    let externalSceneSource = fixture.root.appendingPathComponent("external-scene", isDirectory: true)
+    try createSceneProject(at: externalSceneSource)
+    let externalScene = try fixture.store.importItem(at: externalSceneSource, storageMode: .externalReference)
+    try expect(externalScene.playbackURL, equals: nil, "external Scene uses the source project directly")
+
     let destination = fixture.root.appendingPathComponent("Migrated Library", isDirectory: true)
     _ = try WallpaperLibraryMigrator.migrate(from: fixture.library, to: destination)
     let migratedStore = WallpaperStore(libraryURL: destination)
@@ -9256,6 +9473,7 @@ func testLibraryMigrationRebasesResourceURLs() throws {
     let migratedImage = try require(migratedItems.first(where: { $0.id == managedImage.id }), "migrated item should exist")
     let migratedWeb = try require(migratedItems.first(where: { $0.id == managedWeb.id }), "migrated item should exist")
     let migratedExternal = try require(migratedItems.first(where: { $0.id == external.id }), "migrated item should exist")
+    let migratedScene = try require(migratedItems.first(where: { $0.id == externalScene.id }), "external Scene item should migrate")
 
     try expect(migratedImage.sourceURL.path.hasPrefix(destination.path + "/"), "managed source must move into the new library")
     try expect(migratedImage.thumbnailURL?.path.hasPrefix(destination.appendingPathComponent("Thumbnails").path + "/") == true, "managed thumbnail must move into the new Thumbnails directory")
@@ -9266,6 +9484,8 @@ func testLibraryMigrationRebasesResourceURLs() throws {
     try expect(fm.fileExists(atPath: migratedWeb.entryURL!.path), "the migrated web entry must exist")
     try expect(migratedExternal.sourceURL, equals: external.sourceURL, "external source references must not be rewritten")
     try expect(migratedExternal.thumbnailURL, equals: externalThumbnail, "an external thumbnail outside the library must not be rewritten")
+    try expect(migratedScene.sourceURL, equals: externalSceneSource, "external Scene source must not be rewritten")
+    try expect(migratedScene.playbackURL, equals: nil, "migrated external Scene retains its native source reference")
 
     let backupData = try Data(contentsOf: destination.appendingPathComponent("wallpapers.json.bak"))
     let backupDecoder = JSONDecoder()
@@ -9280,7 +9500,10 @@ func testLibraryMigrationRebasesResourceURLs() throws {
     let refreshed = try migratedStore.refreshAllAvailability()
     try expect(refreshed.first(where: { $0.id == managedImage.id })?.availability, equals: .available, "managed image remains available after old-library deletion")
     try expect(refreshed.first(where: { $0.id == managedWeb.id })?.availability, equals: .available, "managed web remains available after old-library deletion")
+    try expect(refreshed.first(where: { $0.id == externalScene.id })?.availability, equals: .available, "external Scene remains available after old-library deletion")
     try expect(fm.fileExists(atPath: migratedImage.thumbnailURL!.path), "thumbnail survives old-library deletion")
+    try migratedStore.remove(item: migratedScene)
+    try expect(fm.fileExists(atPath: externalSceneSource.path), "removing external Scene must preserve its source project")
 }
 
 func testLibraryMigrationPreservesExternalInsideAndBackupOnly() throws {

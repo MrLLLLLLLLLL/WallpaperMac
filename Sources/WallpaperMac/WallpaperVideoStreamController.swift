@@ -24,6 +24,7 @@ final class WallpaperVideoStreamController {
     private let width: Int
     private let height: Int
     private let frameSize: Int
+    private let framePool: VideoFramePool
     private let frameQueue = DispatchQueue(
         label: "com.wallpaper.mac.video-stream-frames",
         qos: .userInitiated
@@ -83,6 +84,7 @@ final class WallpaperVideoStreamController {
         self.width = plan.width
         self.height = plan.height
         self.frameSize = plan.width * plan.height * 3 / 2
+        self.framePool = VideoFramePool(width: plan.width, height: plan.height)
         self.bufferedData = VideoFrameBuffer(frameSize: plan.width * plan.height * 3 / 2)
         displayLayer.frame = frame
         presentationLayer = WallpaperLayerLayout.make(
@@ -396,6 +398,19 @@ final class WallpaperVideoStreamController {
                 return
             }
             guard displayLayer.isReadyForMoreMediaData else { return }
+            // Wait for downstream ownership to end before consuming any bytes.
+            // Yield the serial queue so pause, teardown and EOF can still run.
+            guard let pixelBuffer = framePool.acquire() else {
+                stopRequestingFrames()
+                frameQueue.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in
+                    guard let self else { return }
+                    let current = self.stateLock.withLock {
+                        self.generation == generation && self.isPlaying && !self.isTornDown
+                    }
+                    if current { self.startRequestingFrames() }
+                }
+                return
+            }
             guard let frame = readFrame() else {
                 stopRequestingFrames()
                 return
@@ -411,7 +426,7 @@ final class WallpaperVideoStreamController {
             let presentationIndex = frameIndex
             frameIndex += 1
             emittedFrameCount += 1
-            enqueue(frame, presentationIndex: presentationIndex, generation: generation)
+            enqueue(frame, into: pixelBuffer, presentationIndex: presentationIndex, generation: generation)
         }
     }
 
@@ -563,52 +578,13 @@ final class WallpaperVideoStreamController {
         return bufferedData.nextFrame()
     }
 
-    private func enqueue(_ data: Data, presentationIndex: Int64, generation: Int) {
+    private func enqueue(_ data: Data, into pixelBuffer: CVPixelBuffer, presentationIndex: Int64, generation: Int) {
         stateLock.lock()
         let cancelled = isTornDown || self.generation != generation
         stateLock.unlock()
         guard !cancelled else { return }
 
-        var pixelBuffer: CVPixelBuffer?
-        let attributes: [String: Any] = [
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
-        ]
-        CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            attributes as CFDictionary,
-            &pixelBuffer
-        )
-        guard let pixelBuffer else { return }
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-
-        data.withUnsafeBytes { rawBuffer in
-            guard let source = rawBuffer.baseAddress else { return }
-            if let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) {
-                let yBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-                for row in 0..<height {
-                    memcpy(
-                        yBase.advanced(by: row * yBytesPerRow),
-                        source.advanced(by: row * width),
-                        width
-                    )
-                }
-            }
-            let uvOffset = width * height
-            if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) {
-                let uvBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
-                for row in 0..<(height / 2) {
-                    memcpy(
-                        uvBase.advanced(by: row * uvBytesPerRow),
-                        source.advanced(by: uvOffset + row * width),
-                        width
-                    )
-                }
-            }
-        }
+        guard framePool.copyFrame(data, into: pixelBuffer) else { return }
 
         if formatDescription == nil {
             CMVideoFormatDescriptionCreateForImageBuffer(

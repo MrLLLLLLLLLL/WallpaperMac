@@ -1,8 +1,27 @@
 import AVFoundation
 import AppKit
 import CoreMedia
+import QuartzCore
+import SceneBridge
 import WebKit
 import WallpaperMacCore
+
+private final class SceneMetalHostView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        CAMetalLayer()
+    }
+
+    var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
+}
 
 final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private let item: WallpaperItem
@@ -41,12 +60,23 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private var isTornDown = false
     private var webContentReady = false
     private let onWebContentReady: (() -> Void)?
+    private var sceneMetalView: SceneMetalHostView?
+    private var sceneRenderer: Renderer?
+    private var sceneRendererTask: Task<Void, Never>?
+    private var sceneRendererGeneration = UUID()
+    private let sceneRendererDisplayID = UUID().uuidString
+    private var sceneErrorLabel: NSTextField?
+    private var sceneTrackingArea: NSTrackingArea?
 
     var playbackState: WallpaperManager.PlaybackState {
         switch item.type {
         case .image:
             return .staticImage
         case .video, .web:
+            return isPlaying && !isSystemSuspended
+                ? .playing(isMuted: isMuted)
+                : .paused(isMuted: isMuted)
+        case .scene:
             return isPlaying && !isSystemSuspended
                 ? .playing(isMuted: isMuted)
                 : .paused(isMuted: isMuted)
@@ -58,7 +88,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     @MainActor
     func lockScreenSnapshot() async throws -> NSImage? {
         guard item.type == .web, webContentReady, let webView else { return nil }
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSImage?, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSImage?, any Swift.Error>) in
             webView.takeSnapshot(with: nil) { image, error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -105,6 +135,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
 
     func teardown() {
         guard !isTornDown else { return }
+        SceneDesktopInteraction.shared.unregister(self)
         isTornDown = true
         webContentReady = false
         releasePlaybackResources()
@@ -115,6 +146,15 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     /// ffmpeg, AVPlayer). Does not touch AppKit layer/view hierarchy.
     private func releasePlaybackResources() {
         isPlaying = false
+        sceneRendererGeneration = UUID()
+        sceneRendererTask?.cancel()
+        sceneRendererTask = nil
+        if let sceneRenderer {
+            sceneRenderer.setVisible(visible: false)
+            sceneRenderer.detachLayer(displayId: sceneRendererDisplayID)
+            sceneRenderer.stop()
+            self.sceneRenderer = nil
+        }
         navigationAuthorizer.cancel()
         webView?.evaluateJavaScript(WebMouseEventScript.clearMouseState(), completionHandler: nil)
 
@@ -165,6 +205,10 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         webView = nil
         webErrorLabel?.removeFromSuperview()
         webErrorLabel = nil
+        sceneErrorLabel?.removeFromSuperview()
+        sceneErrorLabel = nil
+        sceneMetalView?.removeFromSuperview()
+        sceneMetalView = nil
     }
 
     deinit {
@@ -177,16 +221,21 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard item.type == .web else { return super.hitTest(point) }
+        guard item.type == .web || item.type == .scene else { return super.hitTest(point) }
         return self
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        item.type == .web
+        item.type == .web || item.type == .scene
     }
 
     override func mouseDown(with event: NSEvent) {
         guard item.type == .web else {
+            if item.type == .scene {
+                updateScenePointer(from: event)
+                sceneRenderer?.setPointerDown(down: true)
+                return
+            }
             super.mouseDown(with: event)
             return
         }
@@ -195,10 +244,20 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
 
     override func mouseUp(with event: NSEvent) {
         guard item.type == .web else {
+            if item.type == .scene {
+                updateScenePointer(from: event)
+                sceneRenderer?.setPointerDown(down: false)
+                return
+            }
             super.mouseUp(with: event)
             return
         }
         dispatchWebMouseEvent(event, phase: .mouseUp)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard item.type == .scene else { return }
+        updateScenePointer(from: event)
     }
 
     override func viewDidMoveToWindow() {
@@ -329,6 +388,10 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if item.type == .scene {
+            updateScenePointer(from: event)
+            return
+        }
         guard item.type == .web, let start = webMouseDownLocation else { return }
         let point = convert(event.locationInWindow, from: nil)
         let outside = point.x < 0 || point.x > bounds.width || point.y < 0 || point.y > bounds.height
@@ -340,8 +403,30 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     override func mouseExited(with event: NSEvent) {
-        guard item.type == .web else { return }
-        cancelWebMouseGesture()
+        switch item.type {
+        case .web:
+            cancelWebMouseGesture()
+        case .scene:
+            sceneRenderer?.setPointerDown(down: false)
+        case .image, .video:
+            break
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard item.type == .scene else { return }
+        if let sceneTrackingArea {
+            removeTrackingArea(sceneTrackingArea)
+        }
+        let trackingArea = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        sceneTrackingArea = trackingArea
+        addTrackingArea(trackingArea)
     }
 
     override func layout() {
@@ -357,6 +442,8 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         imageLayer?.frame = bounds
         playerPresentationLayer?.frame = bounds
         streamingController?.setFrame(bounds)
+        sceneMetalView?.frame = bounds
+        if sizeChanged { resizeSceneRenderer() }
         webView?.frame = bounds
         webErrorLabel?.frame = NSRect(
             x: bounds.minX + 24,
@@ -366,14 +453,13 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         )
     }
 
-    func togglePlayback() {
-        guard !isTornDown, item.type != .image else { return }
-        isPlaying.toggle()
-        applyPlaybackState()
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        resizeSceneRenderer()
     }
 
     func setPlaybackEnabled(_ isPlaying: Bool) {
-        guard !isTornDown, item.type != .image else { return }
+        guard !isTornDown, supportsPlaybackControl else { return }
         self.isPlaying = isPlaying
         applyPlaybackState()
     }
@@ -384,6 +470,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         rebuildImagePresentation()
         rebuildPlayerPresentation()
         streamingController?.setFitMode(fitMode)
+        sceneRenderer?.setFitMode(mode: sceneRendererFitMode)
     }
 
     func setWebInteractionEnabled(_ enabled: Bool) {
@@ -416,6 +503,15 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
                 player?.play()
             } else {
                 player?.pause()
+            }
+        case .scene:
+            if !shouldPlay { sceneRenderer?.setPointerDown(down: false) }
+            SceneDesktopInteraction.shared.refresh()
+            sceneRenderer?.setVisible(visible: !isSystemSuspended)
+            if shouldPlay {
+                sceneRenderer?.play()
+            } else {
+                sceneRenderer?.pause()
             }
         case .web:
             if !shouldPlay {
@@ -470,9 +566,10 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     func setMuted(_ muted: Bool) {
-        guard !isTornDown, item.type != .image else { return }
+        guard !isTornDown, supportsPlaybackControl else { return }
         isMuted = muted
         player?.isMuted = muted
+        sceneRenderer?.setMuted(muted: muted)
         if item.type == .web {
             let function = WebWallpaperAudioScript.nativeMuteFunctionName
             let value = muted ? "true" : "false"
@@ -483,21 +580,157 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private func configureContent() throws {
         switch item.type {
         case .image:
-            guard let image = NSImage(contentsOf: item.sourceURL),
-                  let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                throw WallpaperContentError.cannotLoadResource(item.sourceURL)
-            }
-            let imageLayer = CALayer()
-            imageLayer.contents = cgImage
-            imageLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
-            imageLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-            imageContentLayer = imageLayer
-            rebuildImagePresentation()
+            try configureImagePlayback(at: item.sourceURL)
         case .video:
             configureVideoPlayback(at: item.playbackURL ?? item.sourceURL)
         case .web:
             configureWebPlayback()
+        case .scene:
+            configureScenePlayback()
         }
+    }
+
+    private var supportsPlaybackControl: Bool {
+        switch item.type {
+        case .image: return false
+        case .video, .web: return true
+        case .scene: return true
+        }
+    }
+
+    private func configureImagePlayback(at url: URL) throws {
+        guard let image = NSImage(contentsOf: url),
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw WallpaperContentError.cannotLoadResource(url)
+        }
+        let imageLayer = CALayer()
+        imageLayer.contents = cgImage
+        imageLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        imageLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        imageContentLayer = imageLayer
+        rebuildImagePresentation()
+    }
+
+    private func configureScenePlayback() {
+        let host = SceneMetalHostView(frame: bounds)
+        host.autoresizingMask = [.width, .height]
+        sceneMetalView = host
+        addSubview(host)
+
+        let generation = UUID()
+        sceneRendererGeneration = generation
+        let sceneItem = item
+        sceneRendererTask = Task(priority: .userInitiated) { [weak self] in
+            do {
+                let box = try await ScenePreparation.shared.prepare(sceneItem)
+                guard !Task.isCancelled, let self, !self.isTornDown,
+                      self.sceneRendererGeneration == generation else {
+                    box.renderer.stop()
+                    return
+                }
+                self.installSceneRenderer(box.renderer)
+                guard self.sceneRenderer === box.renderer else { return }
+                let warnings = await box.diagnostics()
+                guard !Task.isCancelled, self.sceneRendererGeneration == generation else { return }
+                for warning in warnings {
+                    NSLog("WallpaperMac Scene renderer: %@: %@", sceneItem.name, warning)
+                }
+            } catch {
+                guard !Task.isCancelled, let self, !self.isTornDown,
+                      self.sceneRendererGeneration == generation else { return }
+                self.showSceneRendererError(error)
+            }
+        }
+    }
+
+    private func installSceneRenderer(_ renderer: Renderer) {
+        guard let metalLayer = sceneMetalView?.metalLayer else {
+            renderer.stop()
+            showSceneRendererError(WallpaperContentError.cannotLoadResource(item.sourceURL))
+            return
+        }
+        sceneRenderer = renderer
+        SceneDesktopInteraction.shared.register(self)
+        let (width, height) = sceneDrawableSize
+        metalLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        // The FFI entry point retains the layer synchronously before enqueue.
+        withExtendedLifetime(metalLayer) {
+            let pointer = UInt64(UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+            renderer.attachLayer(
+                displayId: sceneRendererDisplayID,
+                layerPtr: pointer,
+                width: width,
+                height: height
+            )
+        }
+        renderer.setFitMode(mode: sceneRendererFitMode)
+        renderer.setMuted(muted: isMuted)
+        renderer.setVisible(visible: !isSystemSuspended)
+        if isPlaying && !isSystemSuspended {
+            renderer.play()
+        } else {
+            renderer.pause()
+        }
+    }
+
+    private func updateScenePointer(from event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let x = Float(max(0, min(1, point.x / bounds.width)))
+        let y = Float(max(0, min(1, 1 - point.y / bounds.height)))
+        sceneRenderer?.setPointer(x: x, y: y)
+    }
+
+    var acceptsSceneDesktopInput: Bool {
+        item.type == .scene && !isTornDown && !isSystemSuspended && isPlaying && sceneRenderer != nil
+    }
+
+    func receiveSceneDesktopPointer(_ point: NSPoint, down: Bool? = nil) {
+        guard acceptsSceneDesktopInput, let window, bounds.width > 0, bounds.height > 0 else { return }
+        let local = convert(window.convertPoint(fromScreen: point), from: nil)
+        sceneRenderer?.setPointer(
+            x: Float(max(0, min(1, local.x / bounds.width))),
+            y: Float(max(0, min(1, 1 - local.y / bounds.height)))
+        )
+        if let down { sceneRenderer?.setPointerDown(down: down) }
+    }
+
+    private var sceneRendererFitMode: FitMode {
+        switch fitMode {
+        case .fill, .tile: return .fill
+        case .fit: return .fit
+        case .stretch: return .stretch
+        }
+    }
+
+    private var sceneDrawableSize: (width: UInt32, height: UInt32) {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        let width = max(1, Int((bounds.width * scale).rounded()))
+        let height = max(1, Int((bounds.height * scale).rounded()))
+        return (UInt32(clamping: width), UInt32(clamping: height))
+    }
+
+    private func resizeSceneRenderer() {
+        guard let sceneRenderer else { return }
+        let (width, height) = sceneDrawableSize
+        sceneRenderer.resize(width: width, height: height)
+    }
+
+    private func showSceneRendererError(_ error: any Swift.Error) {
+        let label = NSTextField(wrappingLabelWithString: "场景壁纸无法启动：\(error.localizedDescription)")
+        label.alignment = .center
+        label.textColor = .white
+        label.backgroundColor = NSColor.black.withAlphaComponent(0.72)
+        label.isBezeled = false
+        label.drawsBackground = true
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.maximumNumberOfLines = 3
+        label.frame = NSRect(x: 28, y: bounds.midY - 42, width: max(0, bounds.width - 56), height: 84)
+        label.autoresizingMask = [.minYMargin, .maxYMargin, .width]
+        sceneErrorLabel?.removeFromSuperview()
+        sceneErrorLabel = label
+        addSubview(label)
+        NSLog("WallpaperMac Scene renderer failed for %@: %@", item.name, error.localizedDescription)
     }
 
     private var displayContentScale: CGFloat {
@@ -967,21 +1200,21 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         scheduleWebRecovery()
     }
 
-    private func webNavigationDidFail(_ error: Error) {
+    private func webNavigationDidFail(_ error: any Swift.Error) {
         guard !isTornDown, (error as NSError).code != NSURLErrorCancelled else { return }
         setWebError("网页加载失败，正在尝试恢复…")
         NSLog("WallpaperMac web wallpaper failed to load: \(error.localizedDescription)")
         scheduleWebRecovery()
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Swift.Error) {
         webNavigationDidFail(error)
     }
 
     func webView(
         _ webView: WKWebView,
         didFailProvisionalNavigation navigation: WKNavigation!,
-        withError error: Error
+        withError error: any Swift.Error
     ) {
         self.webView(webView, didFail: navigation, withError: error)
     }

@@ -17,6 +17,7 @@ if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
 fi
 
 cd "$ROOT"
+"$ROOT/scripts/build-scene-renderer.sh"
 swift build -c release
 
 # Recreate the bundle from scratch so stale files from a previous build cannot
@@ -27,6 +28,18 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$BUILD" "$APP/Contents/MacOS/WallpaperMac"
 chmod +x "$APP/Contents/MacOS/WallpaperMac"
+
+# SceneRenderer is a static Rust library. Assert that its UniFFI entry point
+# landed in the app executable and did not become an external runtime library.
+if ! /usr/bin/nm -gU "$APP/Contents/MacOS/WallpaperMac" | /usr/bin/grep -F '_uniffi_scene_renderer_fn_constructor_renderer_new' >/dev/null; then
+    print -u2 "The packaged app does not contain the native Scene renderer entry point."
+    exit 1
+fi
+if /usr/bin/otool -L "$APP/Contents/MacOS/WallpaperMac" | /usr/bin/grep -i 'scene_renderer' >/dev/null; then
+    print -u2 "The packaged app has an external Scene renderer dependency."
+    exit 1
+fi
+
 "$ROOT/scripts/bundle-ffmpeg.sh"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

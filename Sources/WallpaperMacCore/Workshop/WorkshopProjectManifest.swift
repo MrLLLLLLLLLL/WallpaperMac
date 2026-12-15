@@ -93,7 +93,11 @@ public struct WorkshopPropertyDefinition: Codable, Equatable, Sendable, Identifi
     public var normalizedType: String { type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
     public var isEditable: Bool {
-        ["bool", "slider", "combo", "color", "file", "directory", "textinput"].contains(normalizedType)
+        ["bool", "slider", "combo", "color", "file", "directory", "scenetexture", "textinput"].contains(normalizedType)
+    }
+
+    public var effectiveFileType: String? {
+        normalizedType == "scenetexture" ? "image" : fileType
     }
 
     public init(
@@ -180,7 +184,7 @@ public enum WorkshopPropertyValues {
             case "slider": values[definition.key] = .number(definition.minimum.flatMap { $0.isFinite ? $0 : nil } ?? 0)
             case "combo": values[definition.key] = definition.options.first?.value ?? .null
             case "color": values[definition.key] = .string("1 1 1")
-            case "file", "directory", "textinput": values[definition.key] = .string("")
+            case "file", "directory", "scenetexture", "textinput": values[definition.key] = .string("")
             default: values[definition.key] = .null
             }
         }
@@ -232,7 +236,6 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
     public let dependencyID: String?
     /// Defaults from `general.properties`, overlaid with non-null `preset` values.
     public let propertyValues: [String: WorkshopJSONValue]
-    public let propertyTypes: [String: String]
     public let propertyDefinitions: [WorkshopPropertyDefinition]
 
     private struct Wire: Decodable {
@@ -313,7 +316,6 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
         tags: [String]? = nil,
         dependencyID: String? = nil,
         propertyValues: [String: WorkshopJSONValue] = [:],
-        propertyTypes: [String: String] = [:],
         propertyDefinitions: [WorkshopPropertyDefinition] = []
     ) {
         self.title = title
@@ -324,7 +326,6 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
         self.tags = tags.map(WallpaperTagFilter.normalized)
         self.dependencyID = dependencyID
         self.propertyValues = propertyValues
-        self.propertyTypes = propertyTypes
         self.propertyDefinitions = propertyDefinitions
     }
 
@@ -410,7 +411,6 @@ public struct WorkshopProjectManifest: Equatable, Sendable, Codable {
             tags: tags,
             dependencyID: dependencyID?.isEmpty == true ? nil : dependencyID,
             propertyValues: propertyValues,
-            propertyTypes: properties.compactMapValues(\.type),
             propertyDefinitions: propertyDefinitions
         )
     }
@@ -547,40 +547,19 @@ private extension String {
 public enum WorkshopImportPlan: Equatable, Sendable {
     /// Copy the single video file into the library as a managed asset.
     case video(sourceURL: URL, title: String)
+    /// Copy the Scene project for the native renderer.
+    case sceneProject(directory: URL, title: String)
     /// Copy the project directory as a web wallpaper with the given entry.
     case webProject(directory: URL, entryFile: String, title: String)
-    /// A preset applies property values to a separately downloaded web project.
-    case webPreset(
-        directory: URL,
-        entryFile: String,
-        title: String,
-        properties: [String: WorkshopJSONValue],
-        dependencyItemID: String,
-        stagingItemIDs: [String]
-    )
     case unsupported(WorkshopUnsupportedReason)
 
     public var isSupported: Bool {
         switch self {
-        case .video, .webProject, .webPreset: return true
+        case .video, .sceneProject, .webProject: return true
         case .unsupported: return false
         }
     }
 
-    /// Workshop title when it should replace the importer's filename-based name.
-    public var titleOverride: String? {
-        switch self {
-        case .video(_, let title), .webProject(_, _, let title), .webPreset(_, _, let title, _, _, _):
-            return title.isEmpty ? nil : title
-        case .unsupported:
-            return nil
-        }
-    }
-
-    public var stagingItemIDs: [String] {
-        if case .webPreset(_, _, _, _, _, let itemIDs) = self { return itemIDs }
-        return []
-    }
 }
 
 public enum WorkshopImportPlanner {
@@ -596,27 +575,36 @@ public enum WorkshopImportPlanner {
             resolvedManifest = manifest
         } else {
             let manifestURL = directory.appendingPathComponent("project.json")
-            if fileManager.fileExists(atPath: manifestURL.path),
-               let parsed = try? WorkshopProjectManifest.parse(at: manifestURL) {
-                resolvedManifest = parsed
-            } else {
-                // No (or unparseable) project.json: infer from content so a
-                // lone video or a conventional web project still imports.
+            guard fileManager.fileExists(atPath: manifestURL.path) else {
                 return inferPlan(for: directory, fileManager: fileManager)
             }
+            guard let parsed = try? WorkshopProjectManifest.parse(at: manifestURL) else {
+                return .unsupported(.unknownType(nil))
+            }
+            resolvedManifest = parsed
+        }
+
+        if resolvedManifest.dependencyID != nil
+            || resolvedManifest.tags?.contains(where: {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("Preset") == .orderedSame
+            }) == true {
+            return .unsupported(.preset)
         }
 
         let title = (resolvedManifest.title?.trimmingCharacters(in: .whitespacesAndNewlines))
             .flatMap { $0.isEmpty ? nil : $0 }
             ?? directory.lastPathComponent
 
-        if let dependencyID = resolvedManifest.dependencyID {
-            return .unsupported(.presetRequiresDependency(dependencyID))
-        }
-
         switch resolvedManifest.kind {
         case .scene:
-            return .unsupported(.scene)
+            guard WallpaperEngineSceneCompatibility.isValidSceneProject(
+                at: directory,
+                manifest: resolvedManifest,
+                fileManager: fileManager
+            ) else {
+                return .unsupported(.invalidSceneProject)
+            }
+            return .sceneProject(directory: directory, title: title)
         case .application:
             return .unsupported(.application)
         case .unknown:
@@ -654,7 +642,7 @@ public enum WorkshopImportPlanner {
         }
     }
 
-    /// Plans an import for a folder without a usable project.json: a lone
+    /// Plans an import for a folder without project.json: a lone
     /// video file, or a directory containing HTML, imports by convention.
     /// Anything else stays rejected as unknown.
     private static func inferPlan(
@@ -662,10 +650,14 @@ public enum WorkshopImportPlanner {
         fileManager: FileManager = .default
     ) -> WorkshopImportPlan {
         let title = directory.lastPathComponent
-        if let video = firstVideoFile(in: directory, fileManager: fileManager),
-           let source = Optional(resolveEntry(video, in: directory)),
-           fileManager.fileExists(atPath: source.path) {
-            return .video(sourceURL: source, title: title)
+        if WallpaperEngineSceneCompatibility.isValidSceneProject(at: directory, fileManager: fileManager) {
+            return .sceneProject(directory: directory, title: title)
+        }
+        if let video = firstVideoFile(in: directory, fileManager: fileManager) {
+            let source = resolveEntry(video, in: directory)
+            if fileManager.fileExists(atPath: source.path) {
+                return .video(sourceURL: source, title: title)
+            }
         }
         if WallpaperType.detect(from: directory, fileManager: fileManager) == .web,
            let html = firstHTMLFile(in: directory, fileManager: fileManager) {

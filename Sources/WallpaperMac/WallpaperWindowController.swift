@@ -7,6 +7,7 @@ import WallpaperMacCore
 final class WallpaperWindowController: NSWindowController {
     private let wallpaperContentView: WallpaperContentView
     private let isWebWallpaper: Bool
+    private let isSceneWallpaper: Bool
 
     var playbackState: WallpaperManager.PlaybackState {
         wallpaperContentView.playbackState
@@ -24,9 +25,11 @@ final class WallpaperWindowController: NSWindowController {
         onWebContentReady: (() -> Void)? = nil
     ) throws {
         isWebWallpaper = item.type == .web
+        isSceneWallpaper = item.type == .scene
         let window = WallpaperWindow(
             screen: screen,
-            allowsMouseEvents: item.type == .web && policy.webWallpaperInteractionEnabled
+            allowsMouseEvents: item.type == .scene
+                || (item.type == .web && policy.webWallpaperInteractionEnabled)
         )
         // Wallpaper content follows the system appearance, not the app chrome theme.
         window.appearance = SystemAppearance.current
@@ -51,10 +54,6 @@ final class WallpaperWindowController: NSWindowController {
         try await wallpaperContentView.lockScreenSnapshot()
     }
 
-    func togglePlayback() {
-        wallpaperContentView.togglePlayback()
-    }
-
     func setPlaybackEnabled(_ isPlaying: Bool) {
         wallpaperContentView.setPlaybackEnabled(isPlaying)
     }
@@ -68,7 +67,11 @@ final class WallpaperWindowController: NSWindowController {
     }
 
     func setWebInteractionEnabled(_ enabled: Bool) {
-        (window as? WallpaperWindow)?.setAllowsMouseEvents(isWebWallpaper && enabled)
+        if isWebWallpaper {
+            (window as? WallpaperWindow)?.setAllowsMouseEvents(enabled)
+        } else if isSceneWallpaper {
+            (window as? WallpaperWindow)?.setAllowsMouseEvents(true)
+        }
         wallpaperContentView.setWebInteractionEnabled(enabled)
     }
 

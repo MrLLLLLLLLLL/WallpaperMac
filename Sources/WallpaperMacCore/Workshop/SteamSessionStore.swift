@@ -6,7 +6,7 @@ import Foundation
 /// - The **password is never stored by this app**. SteamCMD keeps its own
 ///   machine-bound login cache under `steamHomeDirectory` after a successful
 ///   interactive login; later `+login <user>` runs reuse that cache without
-///   prompting. Deleting the home directory (logout) discards it.
+///   prompting. Logout clears the session files in this home.
 /// - Workshop bytes go to a separate per-item staging directory so a failed
 ///   download never touches the login cache.
 public struct SteamSessionConfiguration: Equatable, Sendable {
@@ -28,11 +28,22 @@ public struct SteamSessionConfiguration: Equatable, Sendable {
 
 /// Login / logout commands and state checks for the Steam account used to
 /// download Workshop items. Pure logic + filesystem; no UI.
-public struct SteamSessionStore: Sendable {
+public struct SteamSessionStore {
     public static let usernameDefaultsKey = "WallpaperMac.steamWorkshopAccount"
 
     private let defaults: UserDefaults
     private let fileManager: FileManager
+
+    public enum LogoutError: Error, LocalizedError {
+        case removalFailed(URL, String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .removalFailed(let url, let reason):
+                return "无法清理 Steam 登录文件 \(url.lastPathComponent)：\(reason)"
+            }
+        }
+    }
 
     public init(defaults: UserDefaults = .standard, fileManager: FileManager = .default) {
         self.defaults = defaults
@@ -54,56 +65,89 @@ public struct SteamSessionStore: Sendable {
     /// cache still counts. Checking only SteamCMD files is not enough right
     /// after login — SteamCMD may nest them where we do not look yet.
     public func isLoggedIn(configuration: SteamSessionConfiguration) -> Bool {
-        guard savedUsername != nil else { return false }
-        if hasSessionMarker(in: configuration.steamHomeDirectory) { return true }
+        guard let savedUsername, (try? validateHome(configuration)) != nil else { return false }
+        if hasSessionMarker(in: configuration.steamHomeDirectory) {
+            let marker = configuration.steamHomeDirectory.appendingPathComponent(Self.sessionMarkerName)
+            guard let info = try? fileManager.attributesOfItem(atPath: marker.path),
+                  info[.type] as? FileAttributeType == .typeRegular,
+                  let markerUsername = try? String(contentsOf: marker, encoding: .utf8) else { return false }
+            return markerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(savedUsername) == .orderedSame
+        }
         return Self.hasSteamLoginCache(in: configuration.steamHomeDirectory, fileManager: fileManager)
     }
 
     /// App-owned marker that a login completed for `username` in this home.
     public static let sessionMarkerName = ".wallpapermac-session"
 
-    public func writeSessionMarker(username: String, configuration: SteamSessionConfiguration) {
+    public func writeSessionMarker(username: String, configuration: SteamSessionConfiguration) throws {
+        try validateHome(configuration)
         let home = configuration.steamHomeDirectory
-        try? fileManager.createDirectory(at: home, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: home, withIntermediateDirectories: true)
         let url = home.appendingPathComponent(Self.sessionMarkerName)
-        try? Data(username.utf8).write(to: url, options: .atomic)
+        try Data(username.utf8).write(to: url, options: .atomic)
     }
 
     public func hasSessionMarker(in home: URL) -> Bool {
         fileManager.fileExists(atPath: home.appendingPathComponent(Self.sessionMarkerName).path)
     }
 
-    public func clearSessionMarker(configuration: SteamSessionConfiguration) {
-        try? fileManager.removeItem(
-            at: configuration.steamHomeDirectory.appendingPathComponent(Self.sessionMarkerName)
-        )
+    public static func hasSteamLoginCache(in home: URL, fileManager: FileManager = .default) -> Bool {
+        guard let files = try? sessionFiles(in: home, fileManager: fileManager) else { return false }
+        return files.contains {
+            let name = $0.lastPathComponent
+            return name == "config.vdf" || name == "steam.token" || name.hasPrefix("ssfn")
+        }
     }
 
-    /// SteamCMD writes `config.vdf` / `ssfn*` / `steam.token` style files under
-    /// HOME after a successful login. Any of these counts as a live cache.
-    public static func hasSteamLoginCache(in home: URL, fileManager: FileManager = .default) -> Bool {
-        guard fileManager.fileExists(atPath: home.path) else { return false }
-        // config.vdf appears after the first successful authenticated run.
-        let config = home.appendingPathComponent("config.vdf")
-        if fileManager.fileExists(atPath: config.path) { return true }
-        // Fallback: any ssfn* machine auth file at the home root.
-        if let entries = try? fileManager.contentsOfDirectory(atPath: home.path) {
-            if entries.contains(where: { $0.hasPrefix("ssfn") }) { return true }
-            // SteamCMD sometimes nests under .steam or steam.
-            for nested in [".steam", "steam", "Steam"] {
-                let dir = home.appendingPathComponent(nested)
-                if let sub = try? fileManager.contentsOfDirectory(atPath: dir.path),
-                   sub.contains(where: { $0.hasPrefix("ssfn") || $0 == "config.vdf" }) {
-                    return true
+    // Check each component before descending. A symlink could lead to the
+    // user's separate Steam installation. Never recursively remove a directory.
+    private static func sessionFiles(in home: URL, fileManager: FileManager) throws -> [URL] {
+        var files: [URL] = []
+        func visit(_ directory: URL, depth: Int) throws {
+            let attributes: [FileAttributeKey: Any]
+            do {
+                attributes = try fileManager.attributesOfItem(atPath: directory.path)
+            } catch CocoaError.fileReadNoSuchFile {
+                return
+            } catch CocoaError.fileNoSuchFile {
+                return
+            }
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw LogoutError.removalFailed(directory, "目录无效或是符号链接")
+            }
+            for name in try fileManager.contentsOfDirectory(atPath: directory.path) {
+                let url = directory.appendingPathComponent(name)
+                if (depth == 0 && [".steam", "steam", "Steam"].contains(name)) ||
+                    (depth == 1 && name == "steam" && directory.lastPathComponent != "config") ||
+                    (depth < 3 && name == "config" && directory.lastPathComponent != "config") {
+                    try visit(url, depth: depth + 1)
+                } else if name.hasPrefix("ssfn") || ["config.vdf", "config.vdf.old", "steam.token"].contains(name)
+                            || (depth == 0 && name == sessionMarkerName) {
+                    let type = try fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+                    guard type == .typeRegular else {
+                        throw LogoutError.removalFailed(url, "登录文件类型异常")
+                    }
+                    files.append(url)
                 }
-                // Deeper: .steam/steam/config/config.vdf
-                let deeper = dir.appendingPathComponent("steam/config/config.vdf")
-                if fileManager.fileExists(atPath: deeper.path) { return true }
-                let configNested = dir.appendingPathComponent("config/config.vdf")
-                if fileManager.fileExists(atPath: configNested.path) { return true }
             }
         }
-        return false
+        try visit(home, depth: 0)
+        return files
+    }
+
+    private func validateHome(_ configuration: SteamSessionConfiguration) throws {
+        let home = configuration.steamHomeDirectory
+        let root = home.deletingLastPathComponent()
+        let standard = SteamSessionConfiguration.standard(rootDirectory: root)
+        let rootAttributes = try? fileManager.attributesOfItem(atPath: root.path)
+        guard rootAttributes?[.type] as? FileAttributeType != .typeSymbolicLink,
+              standard.steamHomeDirectory.path == home.path,
+              standard.steamCMDDirectory.path == configuration.steamCMDDirectory.path,
+              root.resolvingSymlinksInPath().appendingPathComponent("SteamHome").path
+                == home.resolvingSymlinksInPath().path else {
+            throw LogoutError.removalFailed(home, "登录目录不属于应用")
+        }
     }
 
     public func saveUsername(_ username: String) {
@@ -113,38 +157,26 @@ public struct SteamSessionStore: Sendable {
 
     /// Forgets the account and deletes SteamCMD's cached login material.
     /// SteamCMD binaries and workshop staging are left intact.
-    public func logout(configuration: SteamSessionConfiguration) {
-        defaults.removeObject(forKey: Self.usernameDefaultsKey)
-        clearSessionMarker(configuration: configuration)
+    public func logout(configuration: SteamSessionConfiguration) throws {
+        try validateHome(configuration)
         let home = configuration.steamHomeDirectory
-        guard fileManager.fileExists(atPath: home.path) else { return }
-        // Remove only credential-bearing files, not the whole tree, so a
-        // partial failure cannot wipe unrelated SteamCMD state.
-        let targets = ["config.vdf", "config.vdf.old", "steam.token"]
-        for name in targets {
-            try? fileManager.removeItem(at: home.appendingPathComponent(name))
+        let files = try Self.sessionFiles(in: home, fileManager: fileManager)
+        // Keep the marker and account available for retry on a partial failure.
+        for url in files where url.lastPathComponent != Self.sessionMarkerName {
+            try fileManager.removeItem(at: url)
         }
-        if let entries = try? fileManager.contentsOfDirectory(atPath: home.path) {
-            for entry in entries where entry.hasPrefix("ssfn") {
-                try? fileManager.removeItem(at: home.appendingPathComponent(entry))
-            }
+        if let marker = files.first(where: { $0.lastPathComponent == Self.sessionMarkerName }) {
+            try fileManager.removeItem(at: marker)
         }
-        for nested in [".steam", "steam"] {
-            let dir = home.appendingPathComponent(nested)
-            if let sub = try? fileManager.contentsOfDirectory(atPath: dir.path) {
-                for entry in sub where entry.hasPrefix("ssfn") || entry == "config.vdf" {
-                    try? fileManager.removeItem(at: dir.appendingPathComponent(entry))
-                }
-                let deeper = dir.appendingPathComponent("steam/config/config.vdf")
-                try? fileManager.removeItem(at: deeper)
-                let nestedConfig = dir.appendingPathComponent("config/config.vdf")
-                try? fileManager.removeItem(at: nestedConfig)
-            }
+        guard try Self.sessionFiles(in: home, fileManager: fileManager).isEmpty else {
+            throw LogoutError.removalFailed(home, "仍存在登录缓存，请稍后重试")
         }
+        defaults.removeObject(forKey: Self.usernameDefaultsKey)
     }
 
     /// Ensures the persistent Steam home exists (SteamCMD needs a writable HOME).
     public func prepareHome(_ configuration: SteamSessionConfiguration) throws {
+        try validateHome(configuration)
         try fileManager.createDirectory(
             at: configuration.steamHomeDirectory,
             withIntermediateDirectories: true
@@ -169,9 +201,4 @@ public enum SteamLoginCommand {
         ]
     }
 
-    /// Logout probe is just deleting the cache; no command needed.
-    /// A no-op quit used to verify the runtime after install.
-    public static func quitProbe() -> [String] {
-        ["-inhibitbootstrap", "+quit"]
-    }
 }

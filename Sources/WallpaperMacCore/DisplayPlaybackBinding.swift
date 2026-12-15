@@ -108,10 +108,6 @@ public struct DisplayPlaybackBinding: Identifiable, Codable, Equatable, Sendable
         queueStates[queueID] ?? DisplayQueueState(queueID: queueID)
     }
 
-    public mutating func updateState(_ state: DisplayQueueState) {
-        queueStates[state.queueID] = state
-    }
-
     /// Marks a bound queue as requiring explicit reapplication after its
     /// contents or playback rules change. The last index is retained so the
     /// queue can resume from the same position when applied again.

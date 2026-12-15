@@ -63,6 +63,10 @@ final class MainWindowController: NSWindowController {
         }
     }
 
+    func flushForTermination() async throws {
+        try await model.wallpaperManager.drainLibrary()
+    }
+
     func dismissWorkshopBrowseForTermination() {
         model.shutdownWorkshopWorkspace()
     }

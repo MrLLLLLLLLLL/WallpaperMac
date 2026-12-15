@@ -43,17 +43,6 @@ public enum WorkshopAgeRating: String, CaseIterable, Identifiable, Sendable, Has
     }
 }
 
-/// Whether Workshop results should include preset projects. Presets are a
-/// separate facet because Steam expresses them with the same tag system used
-/// by the user's optional tag filters.
-public enum WorkshopPresetFilter: String, CaseIterable, Identifiable, Sendable, Hashable {
-    case all
-    case presets
-    case nonPresets
-
-    public var id: String { rawValue }
-}
-
 /// Everything the browse grid needs to describe a query. Kept pure so URL
 /// construction and default/exclusion rules are unit-testable.
 public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
@@ -62,7 +51,6 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     public var sort: WorkshopBrowseSort
     public var page: Int
     public var ageRatings: Set<WorkshopAgeRating>
-    public var presetFilter: WorkshopPresetFilter
     /// Server-side Workshop tags are conjunctive: an item must carry all of
     /// them. Type and age-rating options use exclusions for OR within a facet.
     public var requiredTags: Set<String>
@@ -70,8 +58,8 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     /// cannot express this in one browse URL, so matching happens after details
     /// are loaded.
     public var matchingAnyTags: Set<String>
-    /// Types to exclude when no explicit type selection is active. The app's
-    /// Workshop browser currently limits results to downloadable video items.
+    /// Types to exclude when no explicit type selection is active. By default,
+    /// video, Web and parseable Scene projects are available for import.
     public var excludedKinds: Set<WorkshopKind>
 
     /// Compatibility accessor for callers that still model a single type.
@@ -90,10 +78,9 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
         sort: WorkshopBrowseSort = .trending,
         page: Int = 1,
         ageRating: WorkshopAgeRating? = nil,
-        excludedKinds: Set<WorkshopKind> = [.web, .application, .scene],
+        excludedKinds: Set<WorkshopKind> = [.application],
         kindFilters: Set<WorkshopKind> = [],
         ageRatings: Set<WorkshopAgeRating> = [],
-        presetFilter: WorkshopPresetFilter = .all,
         requiredTags: Set<String> = [],
         matchingAnyTags: Set<String> = []
     ) {
@@ -102,14 +89,13 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
         self.sort = sort
         self.page = max(1, page)
         self.ageRatings = ageRatings.isEmpty ? ageRating.map { Set([$0]) } ?? [] : ageRatings
-        self.presetFilter = presetFilter
         let normalizedTags = requiredTags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0.caseInsensitiveCompare("Preset") != .orderedSame }
-        self.requiredTags = presetFilter == .all ? Set(normalizedTags) : []
-        self.matchingAnyTags = presetFilter == .all
-            ? Set(matchingAnyTags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-            : []
+        self.requiredTags = Set(normalizedTags)
+        self.matchingAnyTags = Set(matchingAnyTags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.caseInsensitiveCompare("Preset") != .orderedSame })
         self.excludedKinds = excludedKinds
     }
 
@@ -153,10 +139,6 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
             .sorted()
     }
 
-    public var excludedPresetTags: [String] {
-        presetFilter == .nonPresets ? ["Preset"] : []
-    }
-
     private static func tag(for kind: WorkshopKind) -> String? {
         switch kind {
         case .video: return "Video"
@@ -169,8 +151,9 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
 
     /// Tags accepted by Steam in `requiredtags[]`, sorted for stable URLs.
     public var requiredTagList: [String] {
-        var tags = requiredTags
-        if presetFilter == .presets { tags.insert("Preset") }
-        return tags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        requiredTags.filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("Preset") != .orderedSame
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 }

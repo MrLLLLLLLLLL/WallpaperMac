@@ -28,6 +28,14 @@ jobs:
       - name: Validate web wallpaper template
         run: ./scripts/validate-web-wallpaper-template.sh
 
+      - name: Build native Scene renderer and verify generated bindings
+        run: |
+          ./scripts/build-scene-renderer.sh
+          git diff --exit-code -- Sources/SceneRendererBridge
+
+      - name: Test Scene renderer
+        run: cargo test --locked --manifest-path Vendor/SceneRenderer/Cargo.toml -p scene_renderer
+
       - name: Build
         run: swift build
 

@@ -223,6 +223,12 @@ final class LockScreenWallpaperService: ObservableObject {
                 return nil
             }
             return LockScreenResourceResolver.existingImageURL(for: enriched)
+        case .scene:
+            guard let libraryURL = context?.libraryURL(),
+                  let enriched = await WallpaperResourceMetadataService.enrich(item: item, libraryURL: libraryURL) else {
+                return nil
+            }
+            return LockScreenResourceResolver.existingImageURL(for: enriched)
         case .web:
             guard let context,
                   let image = try await context.snapshot(display.id),

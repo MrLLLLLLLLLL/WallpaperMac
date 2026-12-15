@@ -117,9 +117,9 @@ private struct WorkshopTagFlowLayout: Layout {
     }
 }
 
-/// Browse the Wallpaper Engine Workshop with preview tiles, then download and
-/// import a selected video item. Browsing is anonymous; the login sheet
-/// appears only when a download needs a Steam session.
+/// Browse Wallpaper Engine Workshop wallpapers by type, then download and
+/// import supported items. Browsing is anonymous; the login sheet appears only
+/// when a download needs a Steam session.
 struct SteamWorkshopBrowseSheet: View {
     @Environment(\.locale) private var systemLocale
     @ObservedObject var model: LibraryViewModel
@@ -133,8 +133,8 @@ struct SteamWorkshopBrowseSheet: View {
     private var workshopDownloadRetryLimit = WorkshopDownloadRetryPolicy.defaultRetryLimit
     @State private var searchText = ""
     @FocusState private var isSearchFocused: Bool
+    @State private var selectedKindFilters: Set<WorkshopKind> = [.video, .web, .scene]
     @State private var selectedAgeRatings: Set<WorkshopAgeRating> = []
-    @State private var selectedPresetFilter: WorkshopPresetFilter = .all
     @State private var selectedTags: Set<String> = []
     @State private var selectedResolutionTags: Set<String> = []
     @State private var availableWorkshopTags: Set<String> = []
@@ -170,6 +170,10 @@ struct SteamWorkshopBrowseSheet: View {
     @State private var downloadProgress: WorkshopDownloadProgress?
     @State private var isDownloading = false
     @State private var isCheckingDownloadLogin = false
+    // An item can leave the queue and be added again before old callbacks arrive.
+    @State private var loginAttempt = UUID()
+    @State private var downloadAttempt = UUID()
+    @State private var retryAttempt = UUID()
     @State private var isDownloadCancelling = false
     @State private var downloadFailures: [String: DownloadFailurePresentation] = [:]
     @State private var cancelledDownloadItemIDs: Set<String> = []
@@ -223,10 +227,12 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private var activeFilterCount: Int {
-        selectedAgeRatings.count + selectedTags.count + selectedResolutionTags.count
-            + (selectedPresetFilter == .all ? 0 : 1)
+        (selectedKindFilters == Self.defaultKindFilters ? 0 : 1)
+            + selectedAgeRatings.count + selectedTags.count + selectedResolutionTags.count
             + (sort == .trending ? 0 : 1)
     }
+
+    private static let defaultKindFilters: Set<WorkshopKind> = [.video, .web, .scene]
 
     private var hasTagFilterSelection: Bool {
         !selectedTags.isEmpty || !selectedResolutionTags.isEmpty
@@ -235,11 +241,11 @@ struct SteamWorkshopBrowseSheet: View {
     private var currentQuery: WorkshopBrowseQuery {
         WorkshopBrowseQuery(
             search: searchText.trimmingCharacters(in: .whitespacesAndNewlines),
-            kindFilter: .video,
             sort: sort,
             page: page,
+            excludedKinds: [.application],
+            kindFilters: selectedKindFilters,
             ageRatings: selectedAgeRatings,
-            presetFilter: selectedPresetFilter,
             matchingAnyTags: selectedTags.union(selectedResolutionTags)
         )
     }
@@ -319,7 +325,10 @@ struct SteamWorkshopBrowseSheet: View {
             stopWorkshopWork()
         }
         .sheet(isPresented: $showDownloadLogin, onDismiss: {
+            let attempt = loginAttempt
+            guard !isClosing, pendingDownloadItem != nil, !isCheckingDownloadLogin else { return }
             Task { @MainActor in
+                guard !isClosing, attempt == loginAttempt else { return }
                 let succeeded = loginSheetCompleted
                 let wasRecovery = isSessionRecoveryLogin
                 loginSheetCompleted = false
@@ -341,8 +350,7 @@ struct SteamWorkshopBrowseSheet: View {
                     }
                     return
                 }
-                let loggedIn = await loginService.isLoggedIn
-                if succeeded || loggedIn, let item = pendingDownloadItem {
+                if succeeded, let item = pendingDownloadItem {
                     pendingDownloadItem = nil
                     retryDownload(item)
                 } else {
@@ -439,8 +447,8 @@ struct SteamWorkshopBrowseSheet: View {
                 .onChange(of: searchText) { _ in
                     // Debounced live search: pasted links are handled on submit.
                     let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard WorkshopLink.parse(trimmed) == nil else { return }
                     searchDebounce?.cancel()
+                    guard WorkshopLink.parse(trimmed) == nil else { return }
                     searchDebounce = Task {
                         try? await Task.sleep(for: .milliseconds(400))
                         guard !Task.isCancelled else { return }
@@ -593,41 +601,23 @@ struct SteamWorkshopBrowseSheet: View {
                 VStack(alignment: .leading, spacing: 15) {
                     filterSection(
                         filterText("类型", "Type"),
-                        selectedCount: selectedPresetFilter == .all ? 0 : 1,
+                        selectedCount: selectedKindFilters.count,
                         isExpanded: $isTypeSectionExpanded
                     ) {
-                        Label(filterText("视频", "Video"), systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(AppTheme.Palette.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(AppTheme.Palette.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
-
-                        Text(filterText("壁纸属性", "Wallpaper property"))
-                            .font(AppTheme.Typography.micro.weight(.semibold))
+                        Text(filterText("可多选，显示任一类型", "Select any types to include"))
+                            .font(AppTheme.Typography.micro)
                             .foregroundStyle(AppTheme.Palette.textTertiary)
-                            .padding(.top, 2)
-                        HStack(spacing: 4) {
-                            ForEach(WorkshopPresetFilter.allCases) { option in
-                                let isSelected = selectedPresetFilter == option
-                                Button {
-                                    setPresetFilter(option)
-                                } label: {
-                                    Text(presetFilterLabel(option))
-                                        .font(.caption.weight(isSelected ? .semibold : .regular))
-                                        .foregroundStyle(isSelected ? AppTheme.Palette.text : AppTheme.Palette.textSecondary)
-                                        .frame(maxWidth: .infinity, minHeight: 29)
-                                        .background(
-                                            isSelected ? AppTheme.Palette.accent.opacity(0.16) : AppTheme.Palette.raised,
-                                            in: RoundedRectangle(cornerRadius: 5)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(presetFilterLabel(option))
-                                .accessibilityValue(isSelected ? filterText("已选", "Selected") : filterText("未选", "Not selected"))
+                        ForEach([WorkshopKind.video, .web, .scene], id: \.self) { kind in
+                            let title = workshopBrowseLanguage.kindTitle(kind, unsupported: "", using: systemLocale)
+                            sidebarOption(
+                                title,
+                                isSelected: selectedKindFilters.contains(kind),
+                                accessibilityLabel: filterText("工坊类型筛选：\(title)", "Workshop type filter: \(title)")
+                            ) {
+                                toggleKindFilter(kind)
                             }
                         }
+
                     }
 
                     ThemeHairline()
@@ -652,34 +642,27 @@ struct SteamWorkshopBrowseSheet: View {
                         isExpanded: $isResolutionSectionExpanded,
                         subtitle: filterText("任一项匹配", "Any match")
                     ) {
-                        if selectedPresetFilter == .all {
-                            searchField(
-                                placeholder: filterText("搜索分辨率", "Search resolutions"),
-                                accessibilityLabel: filterText("搜索工坊分辨率", "Search Workshop resolutions"),
-                                text: $resolutionSearchText
-                            )
-                            if resolutionTagOptions.isEmpty {
-                                Text(isLoadingDetails
-                                     ? filterText("正在读取分辨率…", "Loading resolutions…")
-                                     : filterText("当前结果没有可筛选分辨率", "No resolution tags in these results"))
-                                    .font(AppTheme.Typography.micro)
-                                    .foregroundStyle(AppTheme.Palette.textTertiary)
-                                    .padding(.vertical, 3)
-                            } else {
-                                ForEach(resolutionTagOptions, id: \.self) { tag in
-                                    sidebarOption(
-                                        workshopBrowseLanguage.localizedTagTitle(tag),
-                                        isSelected: selectedResolutionTags.contains(tag)
-                                    ) {
-                                        toggleResolutionTag(tag)
-                                    }
-                                }
-                            }
-                        } else {
-                            Text(filterText("预设筛选已启用，分辨率筛选暂不可用", "Preset filtering is separate from resolution"))
+                        searchField(
+                            placeholder: filterText("搜索分辨率", "Search resolutions"),
+                            accessibilityLabel: filterText("搜索工坊分辨率", "Search Workshop resolutions"),
+                            text: $resolutionSearchText
+                        )
+                        if resolutionTagOptions.isEmpty {
+                            Text(isLoadingDetails
+                                 ? filterText("正在读取分辨率…", "Loading resolutions…")
+                                 : filterText("当前结果没有可筛选分辨率", "No resolution tags in these results"))
                                 .font(AppTheme.Typography.micro)
                                 .foregroundStyle(AppTheme.Palette.textTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 3)
+                        } else {
+                            ForEach(resolutionTagOptions, id: \.self) { tag in
+                                sidebarOption(
+                                    workshopBrowseLanguage.localizedTagTitle(tag),
+                                    isSelected: selectedResolutionTags.contains(tag)
+                                ) {
+                                    toggleResolutionTag(tag)
+                                }
+                            }
                         }
                     }
 
@@ -691,32 +674,25 @@ struct SteamWorkshopBrowseSheet: View {
                         isExpanded: $isTagsSectionExpanded,
                         subtitle: filterText("任一项匹配", "Any match")
                     ) {
-                        if selectedPresetFilter == .all {
-                            searchField(
-                                placeholder: filterText("搜索标签", "Search tags"),
-                                accessibilityLabel: filterText("搜索工坊标签", "Search Workshop tags"),
-                                text: $tagSearchText
-                            )
-                            if filterTagOptions.isEmpty {
-                                Text(filterText("没有匹配的标签", "No tags match this search"))
-                                    .font(AppTheme.Typography.micro)
-                                    .foregroundStyle(AppTheme.Palette.textTertiary)
-                                    .padding(.vertical, 3)
-                            } else {
-                                ForEach(filterTagOptions, id: \.self) { tag in
-                                    sidebarOption(
-                                        tagFilterLabel(tag),
-                                        isSelected: selectedTags.contains(tag)
-                                    ) {
-                                        toggleTag(tag)
-                                    }
-                                }
-                            }
-                        } else {
-                            Text(filterText("预设筛选已启用，普通标签暂不可选", "Preset filtering is separate from tags"))
+                        searchField(
+                            placeholder: filterText("搜索标签", "Search tags"),
+                            accessibilityLabel: filterText("搜索工坊标签", "Search Workshop tags"),
+                            text: $tagSearchText
+                        )
+                        if filterTagOptions.isEmpty {
+                            Text(filterText("没有匹配的标签", "No tags match this search"))
                                 .font(AppTheme.Typography.micro)
                                 .foregroundStyle(AppTheme.Palette.textTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 3)
+                        } else {
+                            ForEach(filterTagOptions, id: \.self) { tag in
+                                sidebarOption(
+                                    tagFilterLabel(tag),
+                                    isSelected: selectedTags.contains(tag)
+                                ) {
+                                    toggleTag(tag)
+                                }
+                            }
                         }
                     }
                 }
@@ -781,6 +757,7 @@ struct SteamWorkshopBrowseSheet: View {
     private func sidebarOption(
         _ title: String,
         isSelected: Bool,
+        accessibilityLabel: String? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -806,7 +783,7 @@ struct SteamWorkshopBrowseSheet: View {
         }
         .buttonStyle(.plain)
         .help(title)
-        .accessibilityLabel(title)
+        .accessibilityLabel(accessibilityLabel ?? title)
         .accessibilityValue(isSelected ? filterText("已选", "Selected") : filterText("未选", "Not selected"))
     }
 
@@ -833,11 +810,24 @@ struct SteamWorkshopBrowseSheet: View {
         HStack(spacing: 8) {
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
+                    if selectedKindFilters != Self.defaultKindFilters {
+                        if selectedKindFilters.isEmpty {
+                            filterChip(filterText("全部类型", "All types")) {
+                                selectedKindFilters = Self.defaultKindFilters
+                                applyFilters()
+                            }
+                        } else {
+                            ForEach([WorkshopKind.video, .web, .scene].filter { selectedKindFilters.contains($0) }, id: \.self) { kind in
+                                filterChip(
+                                    workshopBrowseLanguage.kindTitle(kind, unsupported: "", using: systemLocale)
+                                ) {
+                                    toggleKindFilter(kind)
+                                }
+                            }
+                        }
+                    }
                     ForEach(WorkshopAgeRating.allCases.filter { selectedAgeRatings.contains($0) }) { rating in
                         filterChip(workshopBrowseLanguage.ageRatingTitle(rating)) { toggleAgeRating(rating) }
-                    }
-                    if selectedPresetFilter != .all {
-                        filterChip(presetFilterLabel(selectedPresetFilter)) { setPresetFilter(.all) }
                     }
                     ForEach(selectedResolutionTags.sorted(), id: \.self) { tag in
                         filterChip(resolutionOptionTitle(tag)) { toggleResolutionTag(tag) }
@@ -1017,7 +1007,7 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func activeDownloadQueueRow(_ item: WorkshopBrowseItem) -> some View {
-        let progress = downloadProgress ?? WorkshopDownloadProgress(stage: .preparing, itemID: item.id)
+        let progress = downloadProgress ?? WorkshopDownloadProgress(stage: .preparing)
         let retryCount = downloadRetryPolicy.retryCount(for: item.id)
         let attemptTitle = retryCount == 0 ? downloadStageTitle(progress) : "自动重试第 \(retryCount) 次 · \(downloadStageTitle(progress))"
         return VStack(alignment: .leading, spacing: 7) {
@@ -1279,11 +1269,7 @@ struct SteamWorkshopBrowseSheet: View {
             Image(systemName: loadError == nil ? "square.stack.3d.up.slash" : "wifi.exclamationmark")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(AppTheme.Palette.textTertiary)
-            Text(loadError == nil
-                 ? (hasNext
-                    ? (hasTagFilterSelection ? "本页没有匹配所选任一分辨率或标签的项目" : "本页没有视频项目")
-                    : (hasTagFilterSelection ? "没有符合所选分辨率或标签的项目" : "没有可显示的视频项目"))
-                 : "暂时无法加载结果")
+            Text(emptyStateMessage)
                 .font(.callout.weight(.medium))
             if loadError == nil && hasNext {
                 Button("下一页") {
@@ -1301,6 +1287,23 @@ struct SteamWorkshopBrowseSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .padding(.vertical, 36)
+    }
+
+    private var emptyStateMessage: String {
+        guard loadError == nil else { return "暂时无法加载结果" }
+        if hasTagFilterSelection {
+            return hasNext
+                ? "本页没有匹配所选任一分辨率或标签的项目"
+                : "没有符合所选分辨率或标签的项目"
+        }
+
+        let kinds = [WorkshopKind.video, .web, .scene]
+            .filter { selectedKindFilters.contains($0) }
+            .map { workshopBrowseLanguage.kindTitle($0, unsupported: "", using: systemLocale) }
+        let typeDescription = kinds.isEmpty ? "任意类型" : kinds.joined(separator: "、")
+        return hasNext
+            ? "本页没有符合类型筛选（\(typeDescription)）的项目"
+            : "没有符合类型筛选（\(typeDescription)）的项目"
     }
 
     private var gridAndPager: some View {
@@ -1438,14 +1441,6 @@ struct SteamWorkshopBrowseSheet: View {
                                 .foregroundStyle(AppTheme.Palette.textTertiary)
                         }
                     }
-                    if item.metadataLoaded && item.isPreset {
-                        Label("预设依赖", systemImage: "link")
-                            .font(AppTheme.Typography.micro.weight(.semibold))
-                            .foregroundStyle(AppTheme.Palette.warning)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: 12, alignment: .leading)
-                            .help("下载时会同时获取必需的网页壁纸，并应用预设配置。")
-                    }
                     Group {
                         if downloadFailures[item.id] != nil {
                             Label("下载失败 · 选择此项查看原因", systemImage: "exclamationmark.triangle.fill")
@@ -1500,7 +1495,7 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func isDownloaded(_ item: WorkshopBrowseItem) -> Bool {
-        WorkshopDownloadMatcher.isDownloaded(item, in: model.wallpapers)
+        model.isWorkshopDownloaded(item)
     }
 
     private func workshopPreview(
@@ -1561,8 +1556,7 @@ struct SteamWorkshopBrowseSheet: View {
         switch progress.stage {
         case .preparing: return "准备中"
         case .installingSteamCMD: return "准备下载组件"
-        case .downloading: return progress.itemID != activeDownloadItem?.id ? "下载前置网页壁纸" : "下载中"
-        case .resolvingPresetDependency: return "读取预设依赖"
+        case .downloading: return "下载中"
         case .checkingProject: return "检查文件"
         case .importing: return "导入资料库"
         }
@@ -1571,9 +1565,9 @@ struct SteamWorkshopBrowseSheet: View {
     private func kindNote(_ item: WorkshopBrowseItem) -> String {
         switch item.kind {
         case .web:
-            return "创意工坊网页壁纸当前已关闭下载导入；本地壁纸库中的网页壁纸仍可使用。"
+            return "网页壁纸将下载完整项目并导入壁纸库，使用内置网页播放器播放。"
         case .scene:
-            return "场景壁纸依赖 Wallpaper Engine 渲染器，暂不支持导入。"
+            return "普通场景壁纸会由内置的原生场景播放器加载。"
         case .application:
             return "应用壁纸是 Windows 程序，无法在 macOS 运行。"
         default:
@@ -1621,11 +1615,6 @@ struct SteamWorkshopBrowseSheet: View {
 
                     HStack(spacing: 10) {
                         kindBadge(item.kind)
-                        if item.isPreset {
-                            Label("预设", systemImage: "slider.horizontal.3")
-                                .font(.caption)
-                                .foregroundStyle(AppTheme.Palette.warning)
-                        }
                         if let rating = item.ageRating {
                             Text(workshopBrowseLanguage.ageRatingTitle(rating))
                                 .font(.caption)
@@ -1666,13 +1655,6 @@ struct SteamWorkshopBrowseSheet: View {
                             .foregroundStyle(AppTheme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
-                    }
-
-                    if item.metadataLoaded && item.isPreset {
-                        Label("这是依赖预设，必须配合另一项网页壁纸使用。创意工坊网页壁纸当前不支持下载导入。", systemImage: "link")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.Palette.warning)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if !item.isImportable {
@@ -1898,16 +1880,13 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func downloadStageTitle(_ progress: WorkshopDownloadProgress) -> String {
-        let isDependency = progress.itemID != nil && progress.itemID != activeDownloadItem?.id
         switch progress.stage {
         case .preparing:
-            return isDependency ? "准备前置网页壁纸" : "准备下载"
+            return "准备下载"
         case .installingSteamCMD:
             return "准备下载组件"
         case .downloading:
-            return isDependency ? "下载前置网页壁纸" : "下载工坊壁纸"
-        case .resolvingPresetDependency:
-            return "读取预设依赖"
+            return "下载工坊壁纸"
         case .checkingProject:
             return "检查壁纸文件"
         case .importing:
@@ -1917,20 +1896,13 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func downloadProgressDetail(_ progress: WorkshopDownloadProgress) -> String {
         if let detail = progress.detail { return detail }
-        if progress.stage == .resolvingPresetDependency, let itemID = progress.itemID {
-            return "必需的前置网页壁纸 · \(itemID)"
-        }
         if progress.stage == .installingSteamCMD, let packageName = progress.packageName {
             return "SteamCMD 组件 · \(packageName)"
-        }
-        if progress.itemID != nil, progress.itemID != activeDownloadItem?.id, let itemID = progress.itemID {
-            return "前置网页壁纸 · \(itemID)"
         }
         switch progress.stage {
         case .preparing: return "正在检查下载环境"
         case .installingSteamCMD: return "正在准备 Steam 下载组件"
         case .downloading: return "正在从 Steam 获取内容"
-        case .resolvingPresetDependency: return "正在读取预设配置"
         case .checkingProject: return "正在验证入口文件与资源"
         case .importing: return "正在复制文件并更新资料库"
         }
@@ -2047,8 +2019,17 @@ struct SteamWorkshopBrowseSheet: View {
         applyFilters()
     }
 
+    private func toggleKindFilter(_ kind: WorkshopKind) {
+        guard [.video, .web, .scene].contains(kind) else { return }
+        if selectedKindFilters.contains(kind) {
+            selectedKindFilters.remove(kind)
+        } else {
+            selectedKindFilters.insert(kind)
+        }
+        applyFilters()
+    }
+
     private func toggleTag(_ tag: String) {
-        guard selectedPresetFilter == .all else { return }
         if selectedTags.contains(tag) {
             selectedTags.remove(tag)
         } else {
@@ -2058,22 +2039,10 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func toggleResolutionTag(_ tag: String) {
-        guard selectedPresetFilter == .all else { return }
         if selectedResolutionTags.contains(tag) {
             selectedResolutionTags.remove(tag)
         } else {
             selectedResolutionTags.insert(tag)
-        }
-        applyFilters()
-    }
-
-    private func toggleResolutionGroup(_ group: WorkshopResolutionGroup, tags: [String]) {
-        guard selectedPresetFilter == .all, let firstTag = tags.first else { return }
-        let selectedInGroup = selectedResolutionTags.filter { WorkshopResolutionGroup.classify($0) == group }
-        if selectedInGroup.isEmpty {
-            selectedResolutionTags.insert(firstTag)
-        } else {
-            selectedResolutionTags.subtract(selectedInGroup)
         }
         applyFilters()
     }
@@ -2087,29 +2056,9 @@ struct SteamWorkshopBrowseSheet: View {
             : workshopBrowseLanguage.resolutionGroupTitle(group)
     }
 
-    private func setPresetFilter(_ filter: WorkshopPresetFilter) {
-        guard selectedPresetFilter != filter else { return }
-        selectedPresetFilter = filter
-        if filter != .all {
-            selectedTags.removeAll()
-            selectedResolutionTags.removeAll()
-            tagSearchText = ""
-            resolutionSearchText = ""
-        }
-        applyFilters()
-    }
-
-    private func presetFilterLabel(_ filter: WorkshopPresetFilter) -> String {
-        switch filter {
-        case .all: return filterText("全部", "All")
-        case .presets: return filterText("预设", "Presets")
-        case .nonPresets: return filterText("常规壁纸", "Regular wallpapers")
-        }
-    }
-
     private func clearAllFilters() {
+        selectedKindFilters = Self.defaultKindFilters
         selectedAgeRatings.removeAll()
-        selectedPresetFilter = .all
         selectedTags.removeAll()
         selectedResolutionTags.removeAll()
         tagSearchText = ""
@@ -2123,6 +2072,8 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func reload(preservingSelection: Bool = false) {
+        searchDebounce?.cancel()
+        searchDebounce = nil
         let queryText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         // Pasted link / bare id jumps straight to that item.
         if let link = WorkshopLink.parse(queryText) {
@@ -2296,22 +2247,22 @@ struct SteamWorkshopBrowseSheet: View {
               pausedDownloadItemID == nil,
               automaticRetryTask == nil,
               automaticRetryItemID == nil,
-              !queueNeedsLogin,
-              let item = nextRunnableDownloadItem else { return }
+              !queueNeedsLogin else { return }
 
-        if isDownloaded(item) {
+        while let item = nextRunnableDownloadItem, isDownloaded(item) {
             downloadQueue.remove(item.id)
             downloadFailures[item.id] = nil
             downloadRetryPolicy.reset(for: item.id)
-            startNextQueuedDownload()
-            return
         }
+        guard let item = nextRunnableDownloadItem else { return }
 
+        let attempt = UUID()
+        loginAttempt = attempt
         pendingDownloadItem = item
         isCheckingDownloadLogin = true
         Task { @MainActor in
             let loggedIn = await loginService.isLoggedIn
-            guard !isClosing, pendingDownloadItem?.id == item.id else { return }
+            guard !isClosing, loginAttempt == attempt, pendingDownloadItem?.id == item.id else { return }
             isCheckingDownloadLogin = false
             if loggedIn {
                 pendingDownloadItem = nil
@@ -2327,13 +2278,16 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func startDownload(_ item: WorkshopBrowseItem) {
+        guard !isClosing, downloadTask == nil else { return }
+        let attempt = UUID()
+        downloadAttempt = attempt
         activeDownloadItem = item
         isDownloading = true
         isCheckingDownloadLogin = false
         isDownloadCancelling = false
         downloadFailures[item.id] = nil
         cancelledDownloadItemIDs.remove(item.id)
-        downloadProgress = WorkshopDownloadProgress(stage: .preparing, itemID: item.id)
+        downloadProgress = WorkshopDownloadProgress(stage: .preparing)
         pendingDownloadItem = nil
         downloadTask = Task { @MainActor in
             do {
@@ -2345,17 +2299,24 @@ struct SteamWorkshopBrowseSheet: View {
                     tags: item.metadataLoaded ? item.tags : nil
                 ) { progress in
                     Task { @MainActor in
-                        guard isDownloading, activeDownloadItem?.id == item.id else { return }
+                        guard !isClosing, downloadAttempt == attempt, isDownloading, activeDownloadItem?.id == item.id else { return }
                         downloadProgress = progress
                     }
                 }
+                guard downloadAttempt == attempt else { return }
+                // The store may already have committed when cancellation arrived.
+                stagingCleanupAfterCancellation.remove(item.id)
                 isDownloading = false
                 isDownloadCancelling = false
                 downloadProgress = nil
                 downloadTask = nil
                 pendingDownloadItem = nil
-                switch result.requestedPlan {
-                case .video, .webProject, .webPreset:
+                guard !isClosing else {
+                    activeDownloadItem = nil
+                    return
+                }
+                switch result {
+                case .video, .sceneProject, .webProject:
                     activeDownloadItem = nil
                     downloadFailures[item.id] = nil
                     downloadRetryPolicy.reset(for: item.id)
@@ -2372,11 +2333,18 @@ struct SteamWorkshopBrowseSheet: View {
                     )
                 }
             } catch is CancellationError {
+                guard downloadAttempt == attempt else { return }
                 finishDownloadCancellation()
             } catch let error as SteamCMDSession.SessionError where error == .cancelled {
+                guard downloadAttempt == attempt else { return }
                 finishDownloadCancellation()
             } catch {
-                finishDownloadFailure(item, error: error)
+                guard downloadAttempt == attempt else { return }
+                if Task.isCancelled {
+                    finishDownloadCancellation()
+                } else {
+                    finishDownloadFailure(item, error: error)
+                }
             }
         }
     }
@@ -2410,6 +2378,8 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func scheduleAutomaticRetry(for item: WorkshopBrowseItem, retryNumber: Int) {
         cancelAutomaticRetry()
+        let attempt = UUID()
+        retryAttempt = attempt
         automaticRetryItemID = item.id
         let delaySeconds = min(30, 1 << min(max(0, retryNumber), 5))
         automaticRetryTask = Task { @MainActor in
@@ -2418,7 +2388,8 @@ struct SteamWorkshopBrowseSheet: View {
             } catch {
                 return
             }
-            guard !isClosing, automaticRetryItemID == item.id else { return }
+            guard !isClosing, !Task.isCancelled, retryAttempt == attempt,
+                  automaticRetryItemID == item.id, downloadQueue.contains(item.id) else { return }
             automaticRetryTask = nil
             automaticRetryItemID = nil
             startNextQueuedDownload()
@@ -2479,6 +2450,7 @@ struct SteamWorkshopBrowseSheet: View {
         if !downloadRetryPolicy.isAutomaticallySkipped(item.id) {
             pausedDownloadItemID = item.id
         }
+        loginAttempt = UUID()
         pendingDownloadItem = item
         isSessionRecoveryLogin = true
         loginSheetCompleted = false
@@ -2487,6 +2459,7 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func beginQueuedDownloadLogin(for item: WorkshopBrowseItem) {
         guard nextRunnableDownloadItem?.id == item.id else { return }
+        loginAttempt = UUID()
         pendingDownloadItem = item
         isSessionRecoveryLogin = false
         loginSheetCompleted = false
@@ -2518,6 +2491,7 @@ struct SteamWorkshopBrowseSheet: View {
         cancelledDownloadItemIDs.remove(item.id)
         if pendingDownloadItem?.id == item.id {
             pendingDownloadItem = nil
+            loginAttempt = UUID()
             isCheckingDownloadLogin = false
             showDownloadLogin = false
         }
@@ -2538,6 +2512,7 @@ struct SteamWorkshopBrowseSheet: View {
         cancelAutomaticRetry()
         if let pendingDownloadItem, downloadQueue.contains(pendingDownloadItem.id) {
             self.pendingDownloadItem = nil
+            loginAttempt = UUID()
             isCheckingDownloadLogin = false
             showDownloadLogin = false
         }
@@ -2586,6 +2561,8 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func stopWorkshopWork() {
         isClosing = true
+        loginAttempt = UUID()
+        showDownloadLogin = false
         searchDebounce?.cancel()
         browseTask?.cancel()
         prefetchTask?.cancel()

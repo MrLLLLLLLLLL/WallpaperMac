@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum WallpaperStoreError: Error, LocalizedError, Equatable {
@@ -55,9 +56,32 @@ public struct PlaybackQueueLoadResult: Equatable, Sendable {
 public final class WallpaperStore {
     public let libraryURL: URL
     private let fileManager: FileManager
+    private var resources: LibraryResourcePaths { LibraryResourcePaths(libraryURL: libraryURL) }
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var queuePersistenceGate = LibraryPersistenceGate()
+
+    // This in-memory cache lives only as long as this library and this build
+    // of the normalization rules. Never trust the index for file identity.
+    private final class VideoRevision {
+        let info: stat
+
+        init?(_ url: URL) {
+            var current = stat()
+            guard lstat(url.path, &current) == 0, current.st_mode & S_IFMT == S_IFREG else { return nil }
+            info = current
+        }
+
+        func matches(_ other: VideoRevision) -> Bool {
+            info.st_dev == other.info.st_dev && info.st_ino == other.info.st_ino &&
+            info.st_size == other.info.st_size && info.st_mtimespec.tv_sec == other.info.st_mtimespec.tv_sec &&
+            info.st_mtimespec.tv_nsec == other.info.st_mtimespec.tv_nsec &&
+            info.st_ctimespec.tv_sec == other.info.st_ctimespec.tv_sec &&
+            info.st_ctimespec.tv_nsec == other.info.st_ctimespec.tv_nsec
+        }
+    }
+
+    private let checkedVideos = NSCache<NSURL, VideoRevision>()
 
     private var metadataURL: URL {
         libraryURL.appendingPathComponent("wallpapers.json")
@@ -114,6 +138,7 @@ public final class WallpaperStore {
     public init(libraryURL: URL, fileManager: FileManager = .default) {
         self.libraryURL = libraryURL
         self.fileManager = fileManager
+        checkedVideos.countLimit = 10_000
         self.encoder = JSONEncoder()
         self.decoder = JSONDecoder()
         self.encoder.dateEncodingStrategy = .iso8601
@@ -560,8 +585,61 @@ public final class WallpaperStore {
         at sourceURL: URL,
         storageMode: StorageMode,
         entryURL: URL? = nil,
-        tags: [String]? = nil
+        tags: [String]? = nil,
+        workshopItemID: String? = nil,
+        workshopTitle: String? = nil,
+        workshopProperties: [String: WorkshopJSONValue]? = nil
     ) throws -> WallpaperItem {
+        let pending = try prepareImport(
+            at: sourceURL, storageMode: storageMode, entryURL: entryURL, tags: tags,
+            workshopItemID: workshopItemID, workshopTitle: workshopTitle, workshopProperties: workshopProperties
+        )
+        do {
+            try commitImports([pending])
+            return pending.item
+        } catch {
+            rollbackImport(pending)
+            throw error
+        }
+    }
+
+    // Only creations belong to this transaction. A Scene preview may be
+    // borrowed directly from an external project, including on rollback.
+    struct PreparedImport {
+        let item: WallpaperItem
+        let directory: URL?
+        let thumbnail: URL?
+    }
+
+    func commitImports(_ batch: [PreparedImport]) throws {
+        guard !batch.isEmpty else { return }
+        var latest = try items()
+        latest.append(contentsOf: batch.map(\.item))
+        try save(latest)
+    }
+
+    func rollbackImport(_ pending: PreparedImport) {
+        cleanupImport(id: pending.item.id, directory: pending.directory, thumbnail: pending.thumbnail)
+    }
+
+    private func cleanupImport(id: UUID, directory: URL?, thumbnail: URL?) {
+        if let thumbnail, resources.ownsGeneratedFile(thumbnail, directory: "Thumbnails", id: id) {
+            try? fileManager.removeItem(at: thumbnail)
+        }
+        if let directory, directory == managedAssetDirectory(for: id), resources.contains(directory) {
+            try? fileManager.removeItem(at: directory)
+        }
+    }
+
+    func prepareImport(
+        at sourceURL: URL,
+        storageMode: StorageMode,
+        entryURL: URL? = nil,
+        tags: [String]? = nil,
+        workshopItemID: String? = nil,
+        workshopTitle: String? = nil,
+        workshopProperties: [String: WorkshopJSONValue]? = nil
+    ) throws -> PreparedImport {
         guard sourceURL.isFileURL else {
             throw WallpaperStoreError.unsupportedSource(sourceURL)
         }
@@ -580,11 +658,12 @@ public final class WallpaperStore {
         let managedCopySourceURL = sourceURL
         let storedURL: URL
         var thumbnailURL: URL?
+        var createdDirectory: URL?
+        var createdThumbnail: URL?
 
         switch storageMode {
         case .managedCopy:
             let assetDirectory = managedAssetDirectory(for: id)
-            try fileManager.createDirectory(at: assetDirectory, withIntermediateDirectories: true)
             // Each wallpaper owns one UUID directory. The original filename is
             // retained inside it, so Assets never mixes unrelated wallpapers
             // or requires UUID-prefix parsing to find an item's contents.
@@ -592,7 +671,6 @@ public final class WallpaperStore {
                 managedCopySourceURL.lastPathComponent,
                 isDirectory: managedCopySourceURL.isExistingDirectory
             )
-            try fileManager.copyItem(at: managedCopySourceURL, to: storedURL)
         case .externalReference:
             storedURL = sourceURL
         }
@@ -600,6 +678,16 @@ public final class WallpaperStore {
         var playbackURL: URL?
         var relativeEntryPath: String?
         do {
+            if storageMode == .managedCopy {
+                let directory = managedAssetDirectory(for: id)
+                guard resources.contains(storedURL), resources.layout(of: storedURL, id: id) == .current else {
+                    throw WallpaperStoreError.permissionDenied(storedURL)
+                }
+                try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+                createdDirectory = directory
+                try fileManager.copyItem(at: managedCopySourceURL, to: storedURL)
+            }
+
             let resolvedEntryURL: URL?
             if type == .web {
                 let selectedEntry = entryURL ?? webEntryURL(for: sourceURL)
@@ -637,13 +725,28 @@ public final class WallpaperStore {
                 )
             }
 
+            if type == .scene, storedURL.isExistingDirectory {
+                guard WallpaperEngineSceneCompatibility.isValidSceneProject(
+                    at: storedURL,
+                    fileManager: fileManager
+                ) else {
+                    throw WallpaperStoreError.unsupportedSource(storedURL)
+                }
+                playbackURL = nil
+                let previewRoot = storageMode == .managedCopy ? storedURL : sourceURL
+                thumbnailURL = WorkshopImportPlanner.previewImageURL(in: previewRoot, fileManager: fileManager)
+            }
+
             if type == .web, sourceIsDirectory {
-                thumbnailURL = copyWebPreviewThumbnail(from: sourceURL, itemID: id)
+                createdThumbnail = copyWebPreviewThumbnail(from: sourceURL, itemID: id)
+                thumbnailURL = createdThumbnail
             }
 
             let item = WallpaperItem(
                 id: id,
-                name: displayName(for: sourceURL),
+                name: (workshopTitle?.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                    ?? displayName(for: sourceURL),
                 type: type,
                 sourceURL: storedURL,
                 playbackURL: playbackURL,
@@ -651,25 +754,16 @@ public final class WallpaperStore {
                 relativeEntryPath: relativeEntryPath,
                 storageMode: storageMode,
                 thumbnailURL: thumbnailURL,
+                workshopItemID: workshopItemID,
                 tags: tags ?? (sourceIsDirectory
                     ? (try? WorkshopProjectManifest.parse(at: sourceURL.appendingPathComponent("project.json")))?.tags
-                    : nil)
+                    : nil),
+                workshopProperties: workshopProperties,
+                workshopPropertyDefaults: workshopProperties
             )
-            var currentItems = try items()
-            currentItems.append(item)
-            try save(currentItems)
-            return item
+            return PreparedImport(item: item, directory: createdDirectory, thumbnail: createdThumbnail)
         } catch {
-            if let thumbnailURL {
-                try? fileManager.removeItem(at: thumbnailURL)
-            }
-            if storageMode == .managedCopy {
-                if fileManager.fileExists(atPath: storedURL.path) {
-                    try? fileManager.removeItem(at: storedURL)
-                }
-                removeEmptyManagedAssetDirectory(for: id)
-            }
-            removePlaybackProxyIfOwned(at: playbackURL)
+            cleanupImport(id: id, directory: createdDirectory, thumbnail: createdThumbnail)
             throw error
         }
     }
@@ -824,6 +918,8 @@ public final class WallpaperStore {
         var updated: [WallpaperItem] = []
         for index in currentItems.indices {
             guard let patch = patches[currentItems[index].id] else { continue }
+            if let source = patch.sourceURL,
+               source != currentItems[index].sourceURL || patch.entryURL != currentItems[index].entryURL { continue }
             if let metadata = patch.metadata {
                 currentItems[index].metadata = metadata
             }
@@ -841,7 +937,12 @@ public final class WallpaperStore {
         public var metadata: WallpaperMetadata?
         public var thumbnailURL: URL?
 
-        public init(metadata: WallpaperMetadata? = nil, thumbnailURL: URL? = nil) {
+        public let sourceURL: URL?
+        public let entryURL: URL?
+
+        public init(metadata: WallpaperMetadata? = nil, thumbnailURL: URL? = nil, sourceURL: URL? = nil, entryURL: URL? = nil) {
+            self.sourceURL = sourceURL
+            self.entryURL = entryURL
             self.metadata = metadata
             self.thumbnailURL = thumbnailURL
         }
@@ -915,7 +1016,14 @@ public final class WallpaperStore {
     }
 
     @discardableResult
-    public func relocate(item: WallpaperItem, to replacementURL: URL) throws -> WallpaperItem {
+    public func relocate(item requested: WallpaperItem, to replacementURL: URL) throws -> WallpaperItem {
+        guard let item = try items().first(where: { $0.id == requested.id }) else {
+            throw WallpaperStoreError.itemNotFound(requested.id)
+        }
+        guard item.sourceURL == requested.sourceURL,
+              item.storageMode != .managedCopy || resources.ownsAsset(item) else {
+            throw WallpaperStoreError.permissionDenied(item.sourceURL)
+        }
         guard fileManager.fileExists(atPath: replacementURL.path) else {
             throw WallpaperStoreError.sourceMissing(replacementURL)
         }
@@ -962,6 +1070,16 @@ public final class WallpaperStore {
                 }
             }
 
+            if item.type == .scene {
+                guard WallpaperEngineSceneCompatibility.isValidSceneProject(
+                    at: updated.sourceURL,
+                    fileManager: fileManager
+                ) else {
+                    throw WallpaperStoreError.unsupportedSource(updated.sourceURL)
+                }
+                updated.playbackURL = nil
+            }
+
             // The replacement may have different dimensions, duration, or artwork.
             // Keep existing previews intact until the new record is durable.
             updated.metadata = nil
@@ -996,15 +1114,15 @@ public final class WallpaperStore {
             removeThumbnailIfOwned(by: item)
             removeLockScreenOverrideIfOwned(by: item)
             if item.playbackURL != persisted.playbackURL {
-                removePlaybackProxyIfOwned(at: item.playbackURL)
+                removePlaybackProxyIfOwned(at: item.playbackURL, for: item.id)
             }
             return persisted
         } catch {
-            if copiedReplacement, fileManager.fileExists(atPath: item.sourceURL.path) {
+            if copiedReplacement, resources.ownsAsset(item), fileManager.fileExists(atPath: item.sourceURL.path) {
                 try? fileManager.removeItem(at: item.sourceURL)
             }
             if generatedPlaybackURL != item.playbackURL {
-                removePlaybackProxyIfOwned(at: generatedPlaybackURL)
+                removePlaybackProxyIfOwned(at: generatedPlaybackURL, for: item.id)
             }
             throw error
         }
@@ -1036,40 +1154,34 @@ public final class WallpaperStore {
         guard let index = currentItems.firstIndex(where: { $0.id == item.id }) else {
             throw WallpaperStoreError.itemNotFound(item.id)
         }
-        currentItems.remove(at: index)
+        let removed = currentItems.remove(at: index)
         try save(currentItems)
-        removeManagedResources(for: item)
-        return item
+        removeManagedResources(for: removed)
+        return removed
     }
 
     /// Best-effort resource cleanup after the index no longer references the item.
     /// Failures are logged as orphans; they must not roll back the index write.
     private func removeManagedResources(for item: WallpaperItem) {
-        if item.sourceURL.isFileURL,
-           item.storageMode == .managedCopy,
-           fileManager.fileExists(atPath: item.sourceURL.path) {
+        if resources.ownsAsset(item), fileManager.fileExists(atPath: item.sourceURL.path) {
             do {
                 try fileManager.removeItem(at: item.sourceURL)
-                removeEmptyManagedAssetDirectory(for: item)
             } catch {
                 NSLog("WallpaperMac: orphaned managed asset \(item.sourceURL.path): \(error.localizedDescription)")
             }
         }
-        if item.storageMode == .managedCopy {
+        if resources.ownsAsset(item) {
             removeEmptyManagedAssetDirectory(for: item)
         }
         removeLockScreenOverrideIfOwned(by: item)
         removeThumbnailIfOwned(by: item)
-        removePlaybackProxyIfOwned(at: item.playbackURL)
+        removePlaybackProxyIfOwned(at: item.playbackURL, for: item.id)
     }
 
     private func removeLockScreenOverrideIfOwned(by item: WallpaperItem) {
-        guard let override = item.lockScreenOverrideURL, override.isFileURL else { return }
-        let directory = libraryURL.appendingPathComponent("LockScreen", isDirectory: true).standardizedFileURL
-        let candidate = override.standardizedFileURL
-        let prefix = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
-        guard candidate.path.hasPrefix(prefix), fileManager.fileExists(atPath: candidate.path) else { return }
-        try? fileManager.removeItem(at: candidate)
+        guard let override = item.lockScreenOverrideURL,
+              resources.ownsGeneratedFile(override, directory: "LockScreen", id: item.id) else { return }
+        try? fileManager.removeItem(at: override)
     }
 
     /// Normalizes the pre-0.2.16 flat layout
@@ -1078,69 +1190,42 @@ public final class WallpaperStore {
     /// updated in the same save. Existing destination files are never
     /// overwritten; if both layouts exist, the UUID-directory form wins and
     /// the legacy file is left untouched for manual reconciliation.
-    private func migrateLegacyManagedAssetsIfNeeded() {
-        guard fileManager.fileExists(atPath: metadataURL.path) else { return }
-        let currentItems: [WallpaperItem]
-        do {
-            currentItems = try items()
-        } catch {
-            return
-        }
-        // A backup recovery may be older than assets on disk. Do not save a
-        // layout migration (which would clear .recover) until a fresh,
-        // reconciled save has explicitly re-enabled orphan cleanup.
+    private func migrateLegacyManagedAssetsIfNeeded(_ items: inout [WallpaperItem]) throws {
         guard !fileManager.fileExists(atPath: indexNeedsReconcileURL.path) else { return }
-        let assetsURL = libraryURL.appendingPathComponent("Assets", isDirectory: true)
-        var updatedItems: [WallpaperItem] = []
-        var didChange = false
-        for item in currentItems where item.storageMode == .managedCopy {
-            let target = managedAssetURL(for: item)
-            let targetDirectory = managedAssetDirectory(for: item.id)
-            let oldSource = item.sourceURL
-            var updated = item
-            if !fileManager.fileExists(atPath: target.path),
-               !fileManager.fileExists(atPath: oldSource.path) {
-                // A record written by an older version may have lost its
-                // original URL. Only use the legacy fallback if it exists.
-                let legacy = assetsURL.appendingPathComponent("\(item.id.uuidString)-\(oldSource.lastPathComponent)")
-                guard fileManager.fileExists(atPath: legacy.path) else {
-                    updatedItems.append(item)
-                    continue
+        var moves: [(from: URL, to: URL)] = []
+        var changed = false
+        do {
+            for i in items.indices {
+                let item = items[i]
+                let old = item.sourceURL
+                guard item.storageMode == .managedCopy,
+                      resources.layout(of: old, id: item.id) == .legacy,
+                      resources.contains(old) else { continue }
+                let target = managedAssetURL(for: item)
+                guard resources.contains(target) else { continue }
+                // The old index and deterministic UUID destination form a replay
+                // record if a previous process exited between move and save.
+                if !fileManager.fileExists(atPath: target.path) {
+                    guard fileManager.fileExists(atPath: old.path) else { continue }
+                    try fileManager.createDirectory(at: managedAssetDirectory(for: item.id), withIntermediateDirectories: true)
+                    try fileManager.moveItem(at: old, to: target)
+                    moves.append((old, target))
                 }
-                do {
-                    try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
-                    try fileManager.moveItem(at: legacy, to: target)
-                    updated.sourceURL = target
-                } catch {
-                    updatedItems.append(item)
-                    continue
+                items[i].sourceURL = target
+                if item.type == .web {
+                    items[i].entryURL = migratedEntryURL(for: item, oldSource: old, newSource: target)
                 }
-            } else if !fileManager.fileExists(atPath: target.path),
-                      fileManager.fileExists(atPath: oldSource.path) {
-                do {
-                    try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
-                    try fileManager.moveItem(at: oldSource, to: target)
-                    updated.sourceURL = target
-                } catch {
-                    updatedItems.append(item)
-                    continue
-                }
-            } else {
-                // The new layout already exists (or both layouts exist).
-                updated.sourceURL = target
+                changed = true
             }
-
-            if item.type == .web {
-                updated.entryURL = migratedEntryURL(for: item, oldSource: oldSource, newSource: target)
+            if changed { try save(items) }
+        } catch {
+            for move in moves.reversed() where resources.contains(move.from) && resources.contains(move.to) {
+                // Never overwrite a file that appeared during recovery.
+                if !fileManager.fileExists(atPath: move.from.path) {
+                    try? fileManager.moveItem(at: move.to, to: move.from)
+                }
             }
-            if updated != item { didChange = true }
-            updatedItems.append(updated)
-        }
-        if didChange {
-            // Include non-managed items unchanged; save also refreshes .bak.
-            let managedIDs = Set(updatedItems.map(\.id))
-            let untouched = currentItems.filter { !managedIDs.contains($0.id) }
-            try? save(updatedItems + untouched)
+            throw error
         }
     }
 
@@ -1162,10 +1247,14 @@ public final class WallpaperStore {
 
     @discardableResult
     public func refreshAllAvailability() throws -> [WallpaperItem] {
-        removeLegacyVideoProxies()
-        migrateLegacyManagedAssetsIfNeeded()
-        cleanupOrphanedManagedAssets()
-        let currentItems = try items()
+        var currentItems = try items()
+        try migrateLegacyManagedAssetsIfNeeded(&currentItems)
+        let hasAmbiguousPaths = currentItems.contains {
+            $0.storageMode == .managedCopy && resources.layout(of: $0.sourceURL, id: $0.id) == nil
+        }
+        if !hasAmbiguousPaths {
+            cleanupOrphanedManagedAssets(knownIDs: Set(currentItems.map { $0.id.uuidString }))
+        }
         var refreshed: [WallpaperItem] = []
         refreshed.reserveCapacity(currentItems.count)
         var didChange = false
@@ -1182,7 +1271,8 @@ public final class WallpaperStore {
         if didChange {
             try save(refreshed)
         }
-        return refreshed.sorted { $0.createdAt > $1.createdAt }
+        // items() already sorted these rows. Availability and migration preserve order.
+        return refreshed
     }
 
     @discardableResult
@@ -1229,6 +1319,7 @@ public final class WallpaperStore {
     }
 
     private func availability(for item: WallpaperItem) -> WallpaperAvailability {
+        if item.storageMode == .managedCopy && !resources.ownsAsset(item) { return .unsupported }
         if !item.sourceURL.isFileURL {
             return item.type == .web && WebWallpaperURL.isValid(item.sourceURL) ? .available : .unsupported
         }
@@ -1249,17 +1340,13 @@ public final class WallpaperStore {
 
     private func removeThumbnailIfOwned(by item: WallpaperItem) {
         guard let thumbnailURL = item.thumbnailURL else { return }
-        let thumbnailDirectory = libraryURL.appendingPathComponent("Thumbnails", isDirectory: true).standardizedFileURL
-        let candidate = thumbnailURL.standardizedFileURL
-        let directoryPath = thumbnailDirectory.path.hasSuffix("/")
-            ? thumbnailDirectory.path
-            : thumbnailDirectory.path + "/"
-        guard candidate.path.hasPrefix(directoryPath), fileManager.fileExists(atPath: candidate.path) else { return }
-        try? fileManager.removeItem(at: candidate)
+        guard resources.ownsGeneratedFile(thumbnailURL, directory: "Thumbnails", id: item.id) else { return }
+        try? fileManager.removeItem(at: thumbnailURL)
     }
 
     private func ensureLibraryDirectories() throws {
         let assetsURL = libraryURL.appendingPathComponent("Assets", isDirectory: true)
+        guard resources.contains(assetsURL) else { throw WallpaperStoreError.permissionDenied(assetsURL) }
         try fileManager.createDirectory(at: assetsURL, withIntermediateDirectories: true)
     }
 
@@ -1271,12 +1358,12 @@ public final class WallpaperStore {
         let destination = thumbnailDirectory.appendingPathComponent(
             "\(itemID.uuidString).\(source.pathExtension.lowercased())"
         )
+        guard resources.ownsGeneratedFile(destination, directory: "Thumbnails", id: itemID) else { return nil }
         do {
             try fileManager.createDirectory(at: thumbnailDirectory, withIntermediateDirectories: true)
             try fileManager.copyItem(at: source, to: destination)
             return destination
         } catch {
-            try? fileManager.removeItem(at: destination)
             return nil
         }
     }
@@ -1331,33 +1418,36 @@ public final class WallpaperStore {
 
     private func refreshVideoPlaybackURL(for item: inout WallpaperItem) throws {
         guard item.type == .video else { return }
+        if item.storageMode == .managedCopy && !resources.ownsAsset(item) { return }
         if item.storageMode == .externalReference {
-            removePlaybackProxyIfOwned(at: item.playbackURL)
+            removePlaybackProxyIfOwned(at: item.playbackURL, for: item.id)
             item.playbackURL = nil
             return
         }
 
-        removePlaybackProxyIfOwned(at: item.playbackURL)
+        removePlaybackProxyIfOwned(at: item.playbackURL, for: item.id)
         item.playbackURL = nil
         guard fileManager.fileExists(atPath: item.sourceURL.path),
               fileManager.isReadableFile(atPath: item.sourceURL.path) else { return }
+        let key = item.sourceURL as NSURL
+        let revision = VideoRevision(item.sourceURL)
+        if let revision, checkedVideos.object(forKey: key)?.matches(revision) == true { return }
         item.playbackURL = try prepareVideoPlaybackURL(
             sourceURL: item.sourceURL,
             storageMode: item.storageMode
         )
-    }
-
-    private func removeLegacyVideoProxies() {
-        let proxiesURL = libraryURL.appendingPathComponent("VideoProxies", isDirectory: true)
-        guard fileManager.fileExists(atPath: proxiesURL.path) else { return }
-        try? fileManager.removeItem(at: proxiesURL)
+        // Normalization can itself replace the file. Cache only a version
+        // that was stable across the entire inspection.
+        if let revision, let after = VideoRevision(item.sourceURL), revision.matches(after) {
+            checkedVideos.setObject(after, forKey: key)
+        }
     }
 
     /// Removes managed assets under `Assets/` whose UUID ownership marker does
     /// not match an indexed item. Both the current UUID-directory layout and
     /// the legacy `{UUID}-filename` layout are recognized. Files without that
     /// namespace are never touched.
-    private func cleanupOrphanedManagedAssets() {
+    private func cleanupOrphanedManagedAssets(knownIDs: Set<String>) {
         // Never clean when the index is missing: items() returns [] for a
         // missing file, which would make every managed asset look orphaned and
         // wipe the user's whole library. Only an index that exists and decodes
@@ -1374,18 +1464,11 @@ public final class WallpaperStore {
             return
         }
         let assetsURL = libraryURL.appendingPathComponent("Assets", isDirectory: true)
-        guard let entries = try? fileManager.contentsOfDirectory(
+        guard resources.contains(assetsURL), let entries = try? fileManager.contentsOfDirectory(
             at: assetsURL,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else { return }
-
-        let knownIDs: Set<String>
-        do {
-            knownIDs = Set(try items().map { $0.id.uuidString })
-        } catch {
-            return
-        }
 
         // An empty index with managed assets still present is an inconsistent
         // state (e.g. a restored-but-stale index). Refuse to delete in that
@@ -1398,8 +1481,10 @@ public final class WallpaperStore {
             return
         }
 
-        for entry in entries {
-            guard let uuid = managedAssetUUID(from: entry), !knownIDs.contains(uuid.uuidString) else { continue }
+        for listed in entries {
+            // Directory enumeration may return /private/var for a /var root.
+            let entry = assetsURL.appendingPathComponent(listed.lastPathComponent)
+            guard let uuid = managedAssetUUID(from: entry), !knownIDs.contains(uuid.uuidString), resources.contains(entry) else { continue }
             do {
                 // UUID directories are removed as a unit; legacy flat files
                 // and legacy project directories use the same ownership rule.
@@ -1424,13 +1509,21 @@ public final class WallpaperStore {
         return uuid
     }
 
-    private func removePlaybackProxyIfOwned(at url: URL?) {
-        guard let url else { return }
-        let proxiesURL = libraryURL.appendingPathComponent("VideoProxies", isDirectory: true).standardizedFileURL
-        let candidate = url.standardizedFileURL
-        let directoryPath = proxiesURL.path.hasSuffix("/") ? proxiesURL.path : proxiesURL.path + "/"
-        guard candidate.path.hasPrefix(directoryPath), fileManager.fileExists(atPath: candidate.path) else { return }
-        try? fileManager.removeItem(at: candidate)
+    private func removePlaybackProxyIfOwned(at url: URL?, for id: UUID) {
+        guard let url, resources.contains(url) else { return }
+        let parent = url.deletingLastPathComponent()
+        let proxies = libraryURL.appendingPathComponent("VideoProxies")
+        // Old transcoded videos used independent UUIDs rather than item IDs.
+        if parent.path == proxies.path, UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+            try? fileManager.removeItem(at: url)
+            return
+        }
+        let scene = libraryURL.appendingPathComponent("SceneProxies").appendingPathComponent(id.uuidString)
+        guard parent.path == scene.path else { return }
+        try? fileManager.removeItem(at: url)
+        if let contents = try? fileManager.contentsOfDirectory(atPath: parent.path), contents.isEmpty {
+            try? fileManager.removeItem(at: parent)
+        }
     }
 
     private func save(_ items: [WallpaperItem]) throws {

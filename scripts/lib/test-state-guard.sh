@@ -21,8 +21,10 @@ WM_DEFAULTS_BACKED_UP=0
 WM_CONFIG_DIR="$HOME/Library/Application Support/WallpaperMac/Configuration"
 WM_CONFIG_BACKUP=""
 WM_CONFIG_EXISTED=0
+WM_STATE_GUARD_RESTORED=0
 
 wm_state_guard_init() {
+    WM_STATE_GUARD_RESTORED=0
     WM_STATE_GUARD_DIR="$1"
     WM_DEFAULTS_BACKUP="$WM_STATE_GUARD_DIR/defaults.plist"
     WM_CONFIG_BACKUP="$WM_STATE_GUARD_DIR/configuration-backup"
@@ -40,6 +42,11 @@ wm_state_guard_init() {
 }
 
 wm_state_guard_restore() {
+    if (( WM_STATE_GUARD_RESTORED )); then
+        return 0
+    fi
+    WM_STATE_GUARD_RESTORED=1
+
     # Restore defaults from a non-empty backup, otherwise remove only the keys
     # the tests commonly write so a clean machine is not left polluted.
     if (( WM_DEFAULTS_BACKED_UP )) && [[ -s "$WM_DEFAULTS_BACKUP" ]]; then

@@ -194,9 +194,7 @@ public struct PlaybackQueue: Identifiable, Codable, Equatable, Sendable {
 
     /// Whether this item ends by itself and drives the next switch.
     ///
-    /// Only videos have a completion event. In a video-completion queue an
-    /// image or web wallpaper falls back to the fixed interval instead of
-    /// stalling the queue forever.
+    /// Scene projects are live compositions and do not end like a video file.
     public func usesCompletionAdvance(for type: WallpaperType) -> Bool {
         advanceMode == .videoCompletion && type == .video
     }

@@ -2,53 +2,122 @@ import AppKit
 import Foundation
 import ImageIO
 
-/// Decoded-image cache keyed by path + mtime + size.
-///
-/// Thumbnail rendering runs inside SwiftUI `body` evaluation; a synchronous
-/// `NSImage(contentsOf:)` there stalls the main thread on every grid redraw.
-/// This cache turns those reads into one decode per file version.
+/// Decoded-image cache keyed by path, file version, and requested pixel size.
 public final class ThumbnailCache: @unchecked Sendable {
     public static let shared = ThumbnailCache()
 
-    // NSCache evicts under pressure; a parallel "inflight" dict would pin
-    // every decoded bitmap for the lifetime of the process.
-    private let cache = NSCache<NSString, NSImage>()
+    private final class Entry {
+        let full: NSImage?
+        let preview: CGImage?
+
+        init(full: NSImage? = nil, preview: CGImage? = nil) {
+            self.full = full
+            self.preview = preview
+        }
+    }
+
+    private struct InFlight {
+        let task: Task<CGImage?, Never>
+        var subscribers: Set<UUID>
+    }
+
+    private let cache = NSCache<NSString, Entry>()
+    private let lock = NSLock()
+    private var inFlight: [String: InFlight] = [:]
 
     public init(countLimit: Int = 256) {
         cache.countLimit = countLimit
+        cache.totalCostLimit = 128 * 1024 * 1024
     }
 
     public func image(at url: URL) -> NSImage? {
         let key = Self.cacheKey(for: url) as NSString
-        if let hit = cache.object(forKey: key) {
-            return hit
-        }
+        if let hit = cache.object(forKey: key)?.full { return hit }
         guard let image = NSImage(contentsOf: url) else { return nil }
-        cache.setObject(image, forKey: key)
+        cache.setObject(Entry(full: image), forKey: key, cost: Self.memoryCost(of: image))
         return image
     }
 
-    /// Aspect check without decoding pixels when possible.
-    public func isPortrait(at url: URL) -> Bool {
-        // ImageIO reads only the header — no full-bitmap decode.
-        if let size = ImageDimensions.pixelSize(at: url) {
-            return size.height > size.width
+    /// Coalesce only identical versions and sizes. SwiftUI may cancel a row
+    /// while a second row is still waiting for the same immutable bitmap.
+    public func image(at url: URL, targetPixelSize: CGSize) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let pixels = max(1, Int(ceil(max(targetPixelSize.width, targetPixelSize.height))))
+        let key = Self.cacheKey(for: url, maxPixelSize: pixels)
+        if let hit = cache.object(forKey: key as NSString)?.preview { return Task.isCancelled ? nil : hit }
+        let subscriber = UUID()
+        let task: Task<CGImage?, Never> = lock.withLock {
+            if let hit = cache.object(forKey: key as NSString)?.preview { return Task { hit } }
+            if let existing = inFlight[key] {
+                inFlight[key]?.subscribers.insert(subscriber)
+                return existing.task
+            }
+            let task = Task.detached(priority: .utility) { () -> CGImage? in
+                guard !Task.isCancelled else { return nil }
+                return Self.decodePreview(at: url, maxPixelSize: pixels)
+            }
+            inFlight[key] = InFlight(task: task, subscribers: [subscriber])
+            return task
         }
-        if let cached = image(at: url) {
-            return cached.size.height > cached.size.width
+        return await withTaskCancellationHandler {
+            let image = await task.value
+            release(key: key, subscriber: subscriber, image: image)
+            return Task.isCancelled || task.isCancelled ? nil : image
+        } onCancel: {
+            self.release(key: key, subscriber: subscriber, image: nil)
         }
-        return false
+    }
+
+    private func release(key: String, subscriber: UUID, image: CGImage?) {
+        let task = lock.withLock { () -> Task<CGImage?, Never>? in
+            guard inFlight[key]?.subscribers.remove(subscriber) != nil else { return nil }
+            if let image {
+                cache.setObject(Entry(preview: image), forKey: key as NSString, cost: image.bytesPerRow * image.height)
+            }
+            guard inFlight[key]?.subscribers.isEmpty == true else { return nil }
+            return inFlight.removeValue(forKey: key)?.task
+        }
+        if image == nil { task?.cancel() }
     }
 
     public func removeAll() {
-        cache.removeAllObjects()
+        let pending = lock.withLock {
+            cache.removeAllObjects()
+            let tasks = inFlight.values.map(\.task)
+            inFlight.removeAll()
+            return tasks
+        }
+        pending.forEach { $0.cancel() }
     }
 
-    static func cacheKey(for url: URL) -> String {
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        let mtime = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
-        let size = values?.fileSize ?? 0
-        return "\(url.path)|\(mtime)|\(size)"
+    static func cacheKey(for url: URL, maxPixelSize: Int = 0) -> String {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let mtime = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = attributes?[.size] as? NSNumber ?? 0
+        let file = attributes?[.systemFileNumber] as? NSNumber ?? 0
+        return "\(url.standardizedFileURL.path)|\(file)|\(mtime)|\(size)|\(maxPixelSize)"
+    }
+
+    private static func decodePreview(at url: URL, maxPixelSize: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return image
+        }
+        guard !Task.isCancelled else { return nil }
+        return NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    private static func memoryCost(of image: NSImage) -> Int {
+        guard let representation = image.representations.compactMap({ $0 as? NSBitmapImageRep }).first else {
+            return 0
+        }
+        return max(0, representation.bytesPerRow * representation.pixelsHigh)
     }
 }
 
@@ -66,8 +135,4 @@ public enum ImageDimensions {
         return (width, height)
     }
 
-    public static func isPortrait(at url: URL) -> Bool {
-        guard let size = pixelSize(at: url) else { return false }
-        return size.height > size.width
-    }
 }

@@ -30,6 +30,8 @@ struct WorkshopPropertyEditor: View {
         savingItemIDs.contains(item.id)
     }
 
+    private var supportsProperties: Bool { item.type == .web || item.type == .scene }
+
     private var hasChanges: Bool {
         values != baseline || !selectedFiles.isEmpty
     }
@@ -49,7 +51,7 @@ struct WorkshopPropertyEditor: View {
 
     var body: some View {
         Group {
-            if item.type == .web, isLoading {
+            if supportsProperties, isLoading {
                 HStack(spacing: 7) {
                     ProgressView().controlSize(.small)
                     Text("正在读取壁纸配置…")
@@ -57,9 +59,9 @@ struct WorkshopPropertyEditor: View {
                         .foregroundStyle(AppTheme.Palette.textSecondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-            } else if item.type == .web, !definitions.isEmpty {
+            } else if supportsProperties, !definitions.isEmpty {
                 editorContent
-            } else if item.type == .web {
+            } else if supportsProperties {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("自定义配置")
                         .font(AppTheme.Typography.section)
@@ -70,6 +72,7 @@ struct WorkshopPropertyEditor: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if item.type == .scene { SceneInteractionPermissionView() }
         }
         .task(id: item.id) {
             await loadDefinitions(for: item)
@@ -96,7 +99,7 @@ struct WorkshopPropertyEditor: View {
                     .buttonStyle(.plain)
                     .font(AppTheme.Typography.caption)
                     .disabled(values == defaults && selectedFiles.isEmpty)
-                Button {
+                if item.type == .web { Button {
                     isLivePreviewVisible.toggle()
                 } label: {
                     Label("实时预览", systemImage: "play.rectangle")
@@ -104,9 +107,10 @@ struct WorkshopPropertyEditor: View {
                 .buttonStyle(QuietButtonStyle(compact: true))
                 .disabled(!selectedFiles.isEmpty)
                 .help(selectedFiles.isEmpty ? "在独立静音网页中预览当前配置" : "先应用所选文件，再打开实时预览")
+                }
             }
 
-            if isLivePreviewVisible {
+            if item.type == .web, isLivePreviewVisible {
                 WorkshopPropertyPreview(item: item, definitions: definitions, values: values)
                     .id(item.id)
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -163,7 +167,7 @@ struct WorkshopPropertyEditor: View {
                 Label(
                     model.playbackDisplayIDs(for: item).isEmpty
                         ? "应用到显示器后即可查看效果。"
-                        : "应用配置会重新加载当前网页壁纸。",
+                        : "应用配置会重新加载当前\(item.type == .scene ? "场景" : "网页")壁纸。",
                     systemImage: "arrow.clockwise"
                 )
                 .font(AppTheme.Typography.micro)
@@ -249,7 +253,7 @@ struct WorkshopPropertyEditor: View {
                 .controlSize(.small)
             }
 
-        case "file", "directory":
+        case "file", "directory", "scenetexture":
             let isDirectory = definition.normalizedType == "directory"
             VStack(alignment: .leading, spacing: 5) {
                 propertyLabel(definition)
@@ -411,6 +415,7 @@ struct WorkshopPropertyEditor: View {
         configurationMessage = nil
         search = ""
         selectedFiles.removeAll()
+        guard supportsProperties else { isLoading = false; return }
         let source = item.sourceURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
@@ -489,7 +494,7 @@ struct WorkshopPropertyEditor: View {
         panel.canChooseDirectories = definition.normalizedType == "directory"
         panel.allowsMultipleSelection = false
         if definition.normalizedType != "directory" {
-            let contentTypes = WorkshopPropertyFileTypes.extensions(for: definition.fileType)
+            let contentTypes = WorkshopPropertyFileTypes.extensions(for: definition.effectiveFileType)
                 .compactMap { UTType(filenameExtension: $0) }
             panel.allowedContentTypes = contentTypes.isEmpty ? [.data] : contentTypes
         }

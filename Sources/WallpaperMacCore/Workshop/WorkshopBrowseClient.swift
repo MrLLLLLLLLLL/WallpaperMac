@@ -2,6 +2,12 @@ import Foundation
 
 /// One tile in the Workshop browse grid.
 public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
+    /// Presets and authoring-oriented items are hidden from the macOS browser.
+    public static let hiddenBrowseTagNames = ["Preset", "Customizable", "Customisable", "Interactive"]
+    private static let hiddenBrowseTags: Set<String> = Set(
+        hiddenBrowseTagNames.map(Self.normalizedTag)
+    )
+
     public let id: String
     public let title: String
     public let previewURL: URL?
@@ -44,16 +50,28 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
         return nil
     }
 
-    public var isPreset: Bool {
-        tags.contains {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                .caseInsensitiveCompare("Preset") == .orderedSame
-        }
+    public var isHiddenFromBrowse: Bool {
+        tags.contains { Self.hiddenBrowseTags.contains(Self.normalizedTag($0)) }
     }
 
-    /// The Workshop browser only exposes video projects in this release.
+    /// Supported standalone wallpaper kinds shown in the Workshop browser.
+    public var isBrowseable: Bool {
+        (kind == .video || kind == .web || kind == .scene) && !isHiddenFromBrowse
+    }
+
+    /// Tag-level download eligibility; the import planner validates the
+    /// downloaded project's manifest and entry files.
     public var isImportable: Bool {
-        kind == .video && !isPreset
+        isBrowseable
+    }
+
+    private static func normalizedTag(_ tag: String) -> String {
+        tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
     }
 }
 
@@ -95,7 +113,7 @@ public actor WorkshopBrowseClient {
             case .detailsUnavailable:
                 return "已找到此页工坊条目，但 Steam 暂未返回条目详情。请重试，当前页不会被当作末页。"
             case .videoProjectsOnly:
-                return "创意工坊当前仅显示视频项目；该条目不会加入结果列表。"
+                return "创意工坊当前仅显示普通视频、网页和场景壁纸，不显示预设、可自定义或可交互项目。"
             }
         }
     }
@@ -133,21 +151,17 @@ public actor WorkshopBrowseClient {
             ("numperpage", String(pageSize)),
             ("l", "english")
         ]
-        // The app's Workshop surface is video-only. Keep this invariant in
-        // the request builder too, so a caller cannot use a broader or stale
-        // type selection to expose other project kinds.
-        items.append(("requiredtags[]", "Video"))
+        if let kindTag = query.kindTag {
+            items.append(("requiredtags[]", kindTag))
+        }
         if let rating = query.ageRating {
             items.append(("requiredtags[]", rating.rawValue))
         }
-        items.append(contentsOf: query.requiredTagList
-            .filter { $0.caseInsensitiveCompare("Video") != .orderedSame }
-            .map { ("requiredtags[]", $0) })
+        items.append(contentsOf: query.requiredTagList.map { ("requiredtags[]", $0) })
         items.append(contentsOf: query.excludedKindTags
-            .filter { $0.caseInsensitiveCompare("Video") != .orderedSame }
             .map { ("excludedtags[]", $0) })
         items.append(contentsOf: query.excludedAgeRatingTags.map { ("excludedtags[]", $0) })
-        items.append(contentsOf: query.excludedPresetTags.map { ("excludedtags[]", $0) })
+        items.append(contentsOf: WorkshopBrowseItem.hiddenBrowseTagNames.map { ("excludedtags[]", $0) })
         let unreserved = CharacterSet(
             charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
         )
@@ -160,19 +174,6 @@ public actor WorkshopBrowseClient {
                 + (value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? "")
         }.joined(separator: "&")
         return components.url!
-    }
-
-    /// Convenience wrapper kept for call sites that only need type filtering.
-    public static func browseURL(
-        search: String,
-        page: Int,
-        kindFilter: WorkshopKind?
-    ) -> URL {
-        browseURL(for: WorkshopBrowseQuery(
-            search: search,
-            kindFilter: kindFilter,
-            page: page
-        ))
     }
 
     /// Extracts published-file ids from a browse page in document order.
@@ -233,15 +234,6 @@ public actor WorkshopBrowseClient {
         return resultCount > 0
     }
 
-    /// One browse page: fetch HTML → ids → enrich via details API.
-    public func browse(
-        search: String,
-        page: Int,
-        kindFilter: WorkshopKind?
-    ) async throws -> WorkshopBrowsePage {
-        try await browse(for: WorkshopBrowseQuery(search: search, kindFilter: kindFilter, page: page))
-    }
-
     /// One browse page for a full query (sort, age rating, exclusions).
     public func browse(
         for query: WorkshopBrowseQuery
@@ -250,7 +242,7 @@ public actor WorkshopBrowseClient {
             return cached.value
         }
         let listing = try await browseListing(for: query)
-        let result = try await loadDetails(for: listing)
+        let result = try await loadDetails(for: listing, query: query)
         cache(result, for: query)
         return result
     }
@@ -299,13 +291,17 @@ public actor WorkshopBrowseClient {
             let byID = Dictionary(uniqueKeysWithValues: details.map { ($0.id, $0) })
             enrichedItems = listing.items.map { byID[$0.id] ?? $0 }
         }
-        // The HTML listing contains candidates before their type metadata is
-        // known. Only enriched Video projects that pass the optional facet
-        // filter may leave this boundary.
-        let importableItems = enrichedItems.filter(\.isImportable)
+        // Candidate types are unknown until details arrive. Apply the same
+        // standalone-project policy to every listing and direct lookup.
+        let browseableItems = enrichedItems.filter(\.isBrowseable)
         let matchingItems = query.map { query in
-            importableItems.filter { query.matchesAnySelectedTag(in: $0.tags) }
-        } ?? importableItems
+            browseableItems.filter { item in
+                let matchesKind = query.kindFilters.isEmpty
+                    ? !query.excludedKinds.contains(item.kind)
+                    : query.kindFilters.contains(item.kind)
+                return matchesKind && query.matchesAnySelectedTag(in: item.tags)
+            }
+        } ?? browseableItems
         let result = WorkshopBrowsePage(
             items: matchingItems,
             page: listing.page,
@@ -462,7 +458,7 @@ public actor WorkshopBrowseClient {
     public func lookup(itemID: String) async throws -> WorkshopBrowseItem {
         let meta = try await metadataClient.fetch(itemID: itemID)
         let item = Self.tile(from: meta)
-        guard meta.isAvailable, meta.isWallpaperEngineItem, item.isImportable else {
+        guard meta.isAvailable, meta.isWallpaperEngineItem, item.isBrowseable else {
             throw BrowseError.videoProjectsOnly
         }
         return item
@@ -526,11 +522,6 @@ public actor WorkshopBrowseClient {
             itemDescription: metadata.itemDescription,
             metadataLoaded: true
         )
-    }
-
-    private struct Summary {
-        let title: String
-        let previewURL: URL?
     }
 
     /// Extracts the title and preview already present in Steam's SSR tile.
@@ -624,6 +615,45 @@ public actor WorkshopBrowseClient {
 }
 
 public enum WorkshopDownloadMatcher {
+    public struct Index: Sendable {
+        private struct LegacyNameKey: Hashable, Sendable {
+            let type: WallpaperType
+            let name: String
+        }
+
+        private let workshopIDs: Set<String>
+        private let pathComponents: Set<String>
+        private let legacyNames: Set<LegacyNameKey>
+
+        public init(library: [WallpaperItem]) {
+            var workshopIDs = Set<String>()
+            var pathComponents = Set<String>()
+            var legacyNames = Set<LegacyNameKey>()
+            for wallpaper in library {
+                if let id = wallpaper.workshopItemID { workshopIDs.insert(id) }
+                pathComponents.formUnion(wallpaper.sourceURL.pathComponents)
+                if wallpaper.workshopItemID == nil {
+                    legacyNames.insert(LegacyNameKey(
+                        type: wallpaper.type,
+                        name: WorkshopDownloadMatcher.normalized(wallpaper.name)
+                    ))
+                }
+            }
+            self.workshopIDs = workshopIDs
+            self.pathComponents = pathComponents
+            self.legacyNames = legacyNames
+        }
+
+        public func contains(_ item: WorkshopBrowseItem) -> Bool {
+            if workshopIDs.contains(item.id) || pathComponents.contains(item.id) { return true }
+            guard let type = WorkshopDownloadMatcher.wallpaperType(for: item.kind) else { return false }
+            return legacyNames.contains(LegacyNameKey(
+                type: type,
+                name: WorkshopDownloadMatcher.normalized(item.title)
+            ))
+        }
+    }
+
     public static func isDownloaded(_ workshopItem: WorkshopBrowseItem, in library: [WallpaperItem]) -> Bool {
         library.contains { wallpaper in
             if wallpaper.workshopItemID == workshopItem.id { return true }
@@ -638,7 +668,8 @@ public enum WorkshopDownloadMatcher {
         switch kind {
         case .video: return .video
         case .web: return .web
-        case .scene, .application, .unknown: return nil
+        case .scene: return .scene
+        case .application, .unknown: return nil
         }
     }
 

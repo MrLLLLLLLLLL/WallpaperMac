@@ -26,6 +26,7 @@ case "$MODE" in
     core)
         (( $# <= 1 )) || { usage >&2; exit 2; }
         cd "$ROOT"
+        ./scripts/build-scene-renderer.sh
         if (( $# == 1 )); then
             swift run WallpaperMacCoreTests --filter "$1"
         else
@@ -36,6 +37,7 @@ case "$MODE" in
         (( $# <= 1 )) || { usage >&2; exit 2; }
         cd "$ROOT"
         ./scripts/validate-web-wallpaper-template.sh
+        ./scripts/build-scene-renderer.sh
         swift build
         if (( $# == 1 )); then
             "$ROOT/.build/debug/WallpaperMacCoreTests" --filter "$1"
@@ -46,6 +48,7 @@ case "$MODE" in
     list)
         (( $# == 0 )) || { usage >&2; exit 2; }
         cd "$ROOT"
+        ./scripts/build-scene-renderer.sh
         swift run WallpaperMacCoreTests --list
         ;;
     ui)

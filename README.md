@@ -1,8 +1,8 @@
 # WallpaperMac
 
-WallpaperMac 是一个原生 macOS 壁纸引擎与壁纸库管理器。**0.3.0 重磅接入 Wallpaper Engine Steam 创意工坊**，可浏览并导入视频壁纸；创意工坊列表仅显示视频项目。0.3.1 在创意工坊加入默认折叠的下载队列，可直接恢复暂停或失败的下载；分辨率和标签按任一匹配筛选，并按队列顺序逐项下载。0.3.2 优化所有壁纸卡片的预览图适应方式，增加可设置上限的下载失败自动重试，并修复文本框剪贴板快捷键、在创意工坊详情栏显示全部标签；默认重试 3 次，耗尽后保留失败项目并继续队列。0.3.3 为创意工坊视频壁纸下载保留 SteamCMD 的有效中断状态，重试同一条目时尝试续传；设置中可切换到已有壁纸库。0.3.4 优化 Steam 登录失败识别、有限网络重试和登录进度提示。0.3.5 增加导入、搜索与设置快捷键，改善首次设置时修复壁纸库权限的流程，并支持隐藏壁纸密码明文显示、修改和忘记后重置。0.3.6 增加壁纸库首页标签筛选，并支持在队列中查看壁纸详情。壁纸库支持图片、视频、本地 HTML 项目和 HTTP/HTTPS 网页壁纸，并提供多显示器、播放队列、隐藏壁纸、主题、自动更新和锁屏图片同步。
+WallpaperMac 是一款原生 macOS 壁纸引擎与壁纸库管理器，支持图片、视频、网页和 Wallpaper Engine 场景壁纸。你可以为不同显示器设置独立的壁纸与播放队列，也可以从 Steam 创意工坊浏览、下载并导入壁纸。
 
-当前发布版本：**0.3.6（2026-12-13）** · 平台：**macOS 13+** · 构建：**Swift Package Manager** · 许可证：**GPL-3.0-or-later**
+当前发布版本：**0.3.7（2026-12-16）** · 平台：**macOS 13+** · 构建：**Swift Package Manager** · 许可证：**GPL-3.0-or-later**
 
 ## 文档导航
 
@@ -20,7 +20,7 @@ WallpaperMac 是一个原生 macOS 壁纸引擎与壁纸库管理器。**0.3.0 �
 
 | 领域 | 当前能力 |
 | --- | --- |
-| 素材导入 | 本地图片、视频、单个 `.html` 文件、完整 HTML 项目目录，以及 HTTP/HTTPS 网址。目录项目可选择入口，优先识别 `index.html`。 |
+| 素材导入 | 本地图片、视频、Scene 场景项目、单个 `.html` 文件、完整 HTML 项目目录，以及 HTTP/HTTPS 网址。目录项目可选择入口，优先识别 `index.html`。 |
 | 播放 | 图片使用静态图层；视频使用 `AVPlayer`，AV1/VP9 等不兼容编码使用内置 ffmpeg 流式解码；网页使用 `WKWebView`。视频和网页默认静音。HEVC `hev1` MP4 的托管副本可将容器标记改为 `hvc1`（不重编码），外部源文件不改写。 |
 | 壁纸库 | 搜索、类型/状态筛选、标签搜索与多选筛选（匹配任一标签）、排序、网格/列表、分页、收藏、批量操作、分组、失效资源检查、缩略图与元数据补全。标签随工坊壁纸和带标签的本地项目导入保存，已有工坊壁纸在后台补充。 |
 | 存储 | “复制到应用库”或“引用原文件”。每个 managed 壁纸拥有独立 UUID 资源目录，外部引用只记录路径。 |
@@ -29,9 +29,11 @@ WallpaperMac 是一个原生 macOS 壁纸引擎与壁纸库管理器。**0.3.0 �
 | 隐藏壁纸 | 密码保护应用内可见性，默认关闭显示；混合队列自动跳过不可见项。可修改密码或忘记后重置；密码不加密文件。 |
 | 界面 | 六个“一天光线”主题、三栏素材库、显示器总览/详情、队列工作区、设置窗口和常驻菜单栏。 |
 | 系统集成 | 自定义隐藏快捷键、登录时启动、电池/全屏/睡眠/锁屏暂停、每日更新检查、可选自动安装、可选锁屏图片同步。 |
-| Wallpaper Engine 工坊 | 匿名浏览与搜索 Steam 创意工坊，使用 SteamCMD 登录下载并导入视频项目；结果列表只呈现视频壁纸，其他类型不会显示。 |
+| Wallpaper Engine 工坊 | 匿名浏览与搜索 Steam 创意工坊，使用 SteamCMD 登录下载并导入视频、普通网页和可解析的 Scene 项目；预设、可自定义和可交互项目不显示。 |
 
-工坊导入目前只支持 Wallpaper Engine 视频项目。Wallpaper Engine 网页属性配置和运行时兼容用于本地导入的网页壁纸；不会从创意工坊下载网页项目或预设。
+工坊导入支持 Wallpaper Engine 视频项目、独立网页项目和可解析的 Scene 场景项目。网页项目会完整复制到壁纸库，并保留 HTML 入口及相对资源。预设、可自定义和可交互项目会被过滤。实际导入还会检查下载后的项目清单和入口文件。
+
+**Scene 场景壁纸**使用 Rust 与 Metal 原生渲染，支持多图层、材质、粒子、文字、部分脚本和着色器。部分作品需要 Wallpaper Engine 的共享资源，资源缺失或效果暂未适配时，画面可能与原作有差异。可在“设置 → 交互 → 场景壁纸”中授权辅助功能，使用桌面空白处的左键与支持交互的场景互动。
 
 ## 安装与升级
 
@@ -116,7 +118,7 @@ Library/
 
 - 队列成员可增删、拖拽排序、设置单项时长。
 - 播放方式支持顺序和随机；随机模式暂不提供“播放一轮后停止”，该选项会禁用并说明。
-- “视频播完后切换”只对视频使用完成事件，图片/网页按固定时长推进；“固定时长切换”适用于所有类型。
+- “视频播完后切换”只对视频使用完成事件，图片、网页和场景壁纸按固定时长推进；“固定时长切换”适用于所有类型。
 - 手动暂停不会取消队列的启用状态；系统电池、全屏、睡眠或锁屏挂起也不会改写保存的用户播放意图。
 - 视频完成队列有帧心跳 watchdog 和不可延长的硬上限，避免卡死时永不推进。
 - 删除正在使用的队列会回退到默认队列并清理旧呈现；隐藏模式槽位不匹配时保持空白，不播放另一种队列。
@@ -179,26 +181,30 @@ Library/
 
 - macOS 13+
 - 兼容的 Xcode / Command Line Tools 和 Swift 工具链
+- Rust stable 和 Cargo。首次准备 Scene 渲染器需要获取 `Vendor/SceneRenderer/Cargo.lock` 锁定的依赖。缓存齐全时可设置 `OFFLINE=1` 离线构建。
 - 构建发布 App 时，默认需要 `/opt/homebrew/bin/ffmpeg`，可用 `WALLPAPERMAC_FFMPEG_SOURCE` 覆盖。
 
 ### 日常命令
 
 ```bash
+# 准备原生静态库和 Swift 绑定，再直接使用 SwiftPM
+./scripts/build-scene-renderer.sh
 swift build
-swift run WallpaperMacCoreTests
-./scripts/validate-web-wallpaper-template.sh
 swift run WallpaperMac
+
+# 包含网页模板校验、渲染器准备、Swift 构建和核心测试
+./scripts/test.sh quick
 
 # 生成可启动的 App Bundle
 ./scripts/package-release.sh
 open dist/WallpaperMac.app
 ```
 
-核心测试是 `WallpaperMacCoreTests` 可执行 target，不使用 XCTest；新增核心行为应在 `Sources/WallpaperMacCoreTests/main.swift` 添加实现并注册到测试数组。
+修改 Rust 源码或 UniFFI 接口后应重新执行渲染器准备脚本。核心测试统一使用 `WallpaperMacCoreTests` 可执行目标。用例可按职责放在 `Sources/WallpaperMacCoreTests/` 下，并在 `main.swift` 的测试数组中注册。
 
 ### 验证层级
 
-- GitHub Actions：模板校验、`swift build`、核心测试、空白检查。
+- GitHub Actions：模板校验、Scene 渲染器准备、`swift build`、核心测试、空白检查。
 - 本地发布闸门：核心测试、Debug/Release 构建、App/ZIP/DMG、签名与清单、同源一致性、播放器/适配/隐藏/视频/队列/网页/更新事务矩阵、内存回归和 App 冒烟。
 - 真实桌面验证需要图形会话、显示器、ffmpeg、录屏和辅助功能权限；CI 不覆盖这些场景。
 
@@ -227,7 +233,9 @@ export WALLPAPERMAC_UPDATE_SIGNING_PUBLIC_KEY="$PWD/secrets/WallpaperMac.update.
 Sources/
 ├── WallpaperMac/             # SwiftUI/AppKit 应用、播放器、设置和系统集成
 ├── WallpaperMacCore/         # 模型、JSON 存储、队列、布局、更新与纯策略
+├── SceneRendererBridge/      # UniFFI 生成的 Swift 与 C 接口
 └── WallpaperMacCoreTests/    # 可执行核心回归测试
+Vendor/SceneRenderer/         # Rust 与 Metal 场景渲染器
 scripts/                      # 构建、签名、发布和真实运行时验证
 Templates/SimpleWebWallpaper/ # 离线网页模板
 Assets/                       # 应用图标与品牌资源

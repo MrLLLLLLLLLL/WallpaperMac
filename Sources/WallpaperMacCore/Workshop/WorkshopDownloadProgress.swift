@@ -5,13 +5,11 @@ public struct WorkshopDownloadProgress: Equatable, Sendable {
         case preparing
         case installingSteamCMD
         case downloading
-        case resolvingPresetDependency
         case checkingProject
         case importing
     }
 
     public let stage: Stage
-    public let itemID: String?
     public let packageName: String?
     public let detail: String?
     public let receivedBytes: Int64?
@@ -20,7 +18,6 @@ public struct WorkshopDownloadProgress: Equatable, Sendable {
 
     public init(
         stage: Stage,
-        itemID: String? = nil,
         packageName: String? = nil,
         detail: String? = nil,
         receivedBytes: Int64? = nil,
@@ -28,7 +25,6 @@ public struct WorkshopDownloadProgress: Equatable, Sendable {
         fraction: Double? = nil
     ) {
         self.stage = stage
-        self.itemID = itemID
         self.packageName = packageName
         self.detail = detail
         self.receivedBytes = receivedBytes.map { max(0, $0) }

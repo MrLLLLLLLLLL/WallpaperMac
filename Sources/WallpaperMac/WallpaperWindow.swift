@@ -37,9 +37,16 @@ final class WallpaperWindow: NSWindow {
     }
 
     private static func wallpaperLevel(interactive: Bool) -> NSWindow.Level {
-        let key: CGWindowLevelKey = interactive ? .desktopIconWindow : .desktopWindow
-        let offset = interactive ? 1 : 0
-        return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(key)) + offset)
+        let desktopLevel = Int(CGWindowLevelForKey(.desktopWindow))
+        guard interactive else {
+            return NSWindow.Level(rawValue: desktopLevel)
+        }
+
+        let iconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
+        guard iconLevel > desktopLevel + 1 else {
+            return NSWindow.Level(rawValue: desktopLevel)
+        }
+        return NSWindow.Level(rawValue: desktopLevel + (iconLevel - desktopLevel) / 2)
     }
 
     override var canBecomeKey: Bool {

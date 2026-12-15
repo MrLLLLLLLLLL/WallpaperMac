@@ -231,17 +231,31 @@ public enum WallpaperLibraryMigrator {
                     thumbnailsOnly: false
                 )
             }
+        } else if item.type == .scene {
+            // External Scene projects keep their source path, while extracted
+            // media proxies belong to the library and must move with it.
+            updated.playbackURL = item.playbackURL.map {
+                rebaseLibraryURL(
+                    $0,
+                    storedSource: storedSource,
+                    resolvedSource: resolvedSource,
+                    storedDestination: storedDestination,
+                    thumbnailsOnly: false
+                )
+            }
         }
-        // Thumbnails are app-owned even for external-reference items. Only
-        // files under the old library's Thumbnails directory move; an external
-        // source or an arbitrary external thumbnail is never rewritten.
-        updated.thumbnailURL = item.thumbnailURL.map {
-            rebaseLibraryURL(
-                $0,
+        // A managed Scene can reference artwork inside its own copied
+        // project. Other previews move only if generated under Thumbnails.
+        updated.thumbnailURL = item.thumbnailURL.map { thumbnail in
+            let projectPreview = item.storageMode == .managedCopy && item.type == .scene
+                && thumbnail.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+                    .starts(with: item.sourceURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents)
+            return rebaseLibraryURL(
+                thumbnail,
                 storedSource: storedSource,
                 resolvedSource: resolvedSource,
                 storedDestination: storedDestination,
-                thumbnailsOnly: true
+                thumbnailsOnly: !projectPreview
             )
         }
         updated.lockScreenOverrideURL = item.lockScreenOverrideURL.map {

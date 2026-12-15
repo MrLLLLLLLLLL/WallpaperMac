@@ -43,9 +43,6 @@ public struct DisplayProfileDocument: Codable, Equatable, Sendable {
             try container.decodeIfPresent([DisplayPlaybackBinding].self, forKey: .unmatchedLegacyBindings) ?? []
     }
 
-    public func profile(withID profileID: String) -> DisplayProfile? {
-        profiles.first { $0.profileID == profileID }
-    }
 }
 
 public struct DisplayProfileMigrationResult: Equatable, Sendable {

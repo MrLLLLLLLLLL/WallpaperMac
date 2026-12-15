@@ -25,6 +25,7 @@ actor SteamLoginService {
     }
 
     private struct AttemptResult {
+        let exitedSuccessfully: Bool
         let signInAccepted: Bool
         let failure: SteamCMDFailure?
         let guardCodeWasSubmitted: Bool
@@ -84,14 +85,13 @@ actor SteamLoginService {
 
             // A recognized failure must win over an earlier sign-in milestone
             // or an old Steam cache; otherwise a failed attempt can look logged in.
-            let cachedSessionMatchesUser = sessionStore.savedUsername?.caseInsensitiveCompare(trimmedUser) == .orderedSame
-                && SteamSessionStore.hasSteamLoginCache(in: context.steamHomeDirectory)
-            if result.failure == nil && (result.signInAccepted || cachedSessionMatchesUser) {
-                sessionStore.saveUsername(trimmedUser)
-                sessionStore.writeSessionMarker(
+            try Task.checkCancellation()
+            if result.failure == nil && result.signInAccepted && result.exitedSuccessfully {
+                try sessionStore.writeSessionMarker(
                     username: trimmedUser,
                     configuration: context.sessionConfiguration
                 )
+                sessionStore.saveUsername(trimmedUser)
                 return
             }
 
@@ -112,12 +112,12 @@ actor SteamLoginService {
         throw LoginError.exitedWithoutConfirmation
     }
 
-    func logout() {
+    func logout() throws {
         let context = WorkshopDownloadCoordinator.Context(
             rootDirectory: WorkshopDownloadCoordinator.defaultRootDirectory(),
             credentials: nil
         )
-        sessionStore.logout(configuration: context.sessionConfiguration)
+        try sessionStore.logout(configuration: context.sessionConfiguration)
     }
 
     private func runLoginAttempt(
@@ -239,6 +239,7 @@ actor SteamLoginService {
 
         if process.isRunning {
             Self.terminate(process)
+            process.waitUntilExit()
         }
         _ = await stdoutReader.value
         _ = await stderrReader.value
@@ -254,6 +255,7 @@ actor SteamLoginService {
             ?? stderrSnapshot.failure
             ?? (didTimeOut ? .timeout : nil)
         return AttemptResult(
+            exitedSuccessfully: process.terminationReason == .exit && process.terminationStatus == 0,
             signInAccepted: stdoutSnapshot.signInAccepted || stderrSnapshot.signInAccepted,
             failure: failure,
             guardCodeWasSubmitted: answered.guardCodeWasSubmitted,

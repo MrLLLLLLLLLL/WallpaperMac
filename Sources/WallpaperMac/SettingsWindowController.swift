@@ -342,10 +342,13 @@ private struct SettingsView: View {
             }
 
         case .interaction:
+            settingsSection("场景壁纸") {
+                SceneInteractionPermissionView()
+            }
             settingsSection("网页壁纸") {
                 settingsToggle(
                     "壁纸点击效果",
-                    description: "启用后网页壁纸会移动到桌面图标层上方，以便直接点击网页；图片和视频壁纸保持点击穿透。",
+                    description: "启用网页壁纸的点击效果。网页和场景显示在系统壁纸上方、Finder 图标下方。",
                     binding: $webWallpaperInteractionEnabled
                 )
             }
@@ -443,7 +446,7 @@ private struct SettingsView: View {
                             .font(AppTheme.Typography.body)
                             .foregroundStyle(AppTheme.Palette.text)
                         Spacer()
-                        if steamLoggedIn {
+                        if steamLoggedIn || steamLoginError != nil {
                             Button("退出登录") {
                                 Task { await steamLogout() }
                             }
@@ -641,9 +644,14 @@ private struct SettingsView: View {
 
     @MainActor
     private func steamLogout() async {
-        await steamLoginService.logout()
+        do {
+            try await steamLoginService.logout()
+            steamUsername = ""
+            steamLoginError = nil
+        } catch {
+            steamLoginError = error.localizedDescription
+        }
         await refreshSteamLoginState()
-        steamLoginError = nil
     }
 
     private func settingsSection<Content: View>(

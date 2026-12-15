@@ -18,10 +18,6 @@ public enum HTTPRequestParser {
         /// Need more bytes before `\r\n\r\n`.
         case incomplete
 
-        var isSuccess: Bool {
-            if case .ok = self { return true }
-            return false
-        }
     }
 
     public enum Method: Equatable, Sendable {

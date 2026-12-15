@@ -23,6 +23,7 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/wallpapermac-install-restart.XXXXXX")"
 TARGET_PARENT="$TEST_ROOT/Applications"
 TARGET="$TARGET_PARENT/WallpaperMac.app"
+LOCK_DIRECTORY="$TEST_ROOT/update-locks"
 # LaunchServices resolves /var to /private/var, so match the unique test
 # directory name instead of the absolute bundle path.
 TARGET_MATCH="$(basename "$TEST_ROOT")/Applications/WallpaperMac.app/Contents/MacOS/WallpaperMac"
@@ -199,7 +200,7 @@ replace_old_helper_with_stub
 make_payload "$STAGING1" 9.9.9
 
 "$PROBE" --launch-detached-probe \
-    "$TARGET" "$STAGING1/extracted/WallpaperMac.app" "$STAGING1" 9.9.9 "$RESULT1" \
+    "$TARGET" "$STAGING1/extracted/WallpaperMac.app" "$STAGING1" 9.9.9 "$RESULT1" "$LOCK_DIRECTORY" \
     > "$PHASE1/probe.log" 2>&1 || {
         cat "$PHASE1/probe.log" >&2
         die 'the production launch handoff failed'
@@ -253,7 +254,7 @@ make_payload "$STAGING2" 9.9.9
 rm -rf "$STAGING2/extracted/WallpaperMac.app/Contents/_CodeSignature"
 
 "$PROBE" --launch-detached-probe \
-    "$TARGET" "$STAGING2/extracted/WallpaperMac.app" "$STAGING2" 9.9.9 "$RESULT2" \
+    "$TARGET" "$STAGING2/extracted/WallpaperMac.app" "$STAGING2" 9.9.9 "$RESULT2" "$LOCK_DIRECTORY" \
     > "$PHASE2/probe.log" 2>&1 || {
         cat "$PHASE2/probe.log" >&2
         die 'the production launch handoff failed for the failure scenario'
@@ -302,7 +303,7 @@ make_payload "$STAGING3" 9.9.9
 mkdir -p "$STAGING3/install.log"
 HANDSHAKE_STATUS=0
 "$PROBE" --launch-detached-probe \
-    "$TARGET" "$STAGING3/extracted/WallpaperMac.app" "$STAGING3" 9.9.9 "$RESULT3" \
+    "$TARGET" "$STAGING3/extracted/WallpaperMac.app" "$STAGING3" 9.9.9 "$RESULT3" "$LOCK_DIRECTORY" \
     > "$PHASE3/probe.log" 2>&1 || HANDSHAKE_STATUS=$?
 [[ "$HANDSHAKE_STATUS" -ne 0 ]] || die 'the probe must fail when the installer cannot start'
 grep -q '^DETACHED_FAILED' "$PHASE3/probe.log" || {

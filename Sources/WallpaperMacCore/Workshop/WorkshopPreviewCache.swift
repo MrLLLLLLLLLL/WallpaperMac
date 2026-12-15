@@ -51,7 +51,17 @@ public actor WorkshopPreviewCache {
     private let session: URLSession
     private let fileManager: FileManager
     private var maximumBytes: Int64
-    private var inFlight: [String: Task<Data, Error>] = [:]
+    private struct PendingRequest {
+        let token: UUID
+        let generation: Int
+        let task: Task<Data, Error>
+    }
+    private var inFlight: [String: PendingRequest] = [:]
+    private var cacheGeneration = 0
+    private var cacheIndexLoaded = false
+    private var indexedDirectoryDate: Date?
+    private var entriesByName: [String: CacheEntry] = [:]
+    private var indexedBytes: Int64 = 0
 
     public init(
         directory: URL? = nil,
@@ -71,97 +81,155 @@ public actor WorkshopPreviewCache {
         }
 
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        loadCacheIndexIfNeeded()
         let key = Self.cacheKey(for: remoteURL)
         let fileURL = directory.appendingPathComponent(key, isDirectory: false)
-        if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+        if maximumBytes > 0, let data = try? Data(contentsOf: fileURL), !data.isEmpty {
             if WorkshopPreviewImageDecoder.isDecodableImageData(data) {
-                touch(fileURL)
+                touchAndIndex(fileURL)
                 return data
             }
         }
-        try? fileManager.removeItem(at: fileURL)
+        if entriesByName[key] != nil {
+            removeIndexedFileIfPossible(fileURL)
+        }
 
         if let pending = inFlight[key] {
-            return try await pending.value
+            return try await pending.task.value
         }
 
         let session = self.session
         let task = Task.detached(priority: .utility) {
             try await fetchPreviewImageData(from: remoteURL, using: session)
         }
-        inFlight[key] = task
+        let pending = PendingRequest(token: UUID(), generation: cacheGeneration, task: task)
+        inFlight[key] = pending
 
         do {
             let data = try await task.value
-            inFlight[key] = nil
+            if inFlight[key]?.token == pending.token { inFlight[key] = nil }
+            guard pending.generation == cacheGeneration else { return data }
             if maximumBytes > 0 {
+                loadCacheIndexIfNeeded()
                 try data.write(to: fileURL, options: .atomic)
+                indexedDirectoryDate = directoryDate
+                updateIndex(for: fileURL)
                 evictIfNeeded()
                 NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
             }
             return data
         } catch {
-            inFlight[key] = nil
+            if inFlight[key]?.token == pending.token { inFlight[key] = nil }
             throw error
         }
     }
 
     public func setMaximumBytes(_ value: Int64) {
+        loadCacheIndexIfNeeded()
         maximumBytes = max(0, value)
         evictIfNeeded()
         NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
     }
 
     public func snapshot() -> Snapshot {
-        let entries = cacheEntries()
-        return Snapshot(
-            usedBytes: entries.reduce(Int64.zero) { $0 + $1.size },
-            itemCount: entries.count,
-            maximumBytes: maximumBytes
-        )
+        loadCacheIndexIfNeeded()
+        return Snapshot(usedBytes: indexedBytes, itemCount: entriesByName.count, maximumBytes: maximumBytes)
     }
 
     public func clear() throws {
-        for task in inFlight.values { task.cancel() }
+        cacheGeneration &+= 1
+        for pending in inFlight.values { pending.task.cancel() }
         inFlight.removeAll()
-        if fileManager.fileExists(atPath: directory.path) {
-            for url in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-                try fileManager.removeItem(at: url)
-            }
+        defer {
+            // A partial delete still changes the byte count.
+            cacheIndexLoaded = false
+            loadCacheIndexIfNeeded()
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
         }
-        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        guard fileManager.fileExists(atPath: directory.path) else { return }
+        for url in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            try fileManager.removeItem(at: url)
+        }
     }
 
     private func evictIfNeeded() {
-        var entries = cacheEntries().sorted { $0.modifiedAt < $1.modifiedAt }
-        var usedBytes = entries.reduce(Int64.zero) { $0 + $1.size }
-        while usedBytes > maximumBytes, let oldest = entries.first {
-            try? fileManager.removeItem(at: oldest.url)
-            usedBytes -= oldest.size
-            entries.removeFirst()
+        guard indexedBytes > maximumBytes else { return }
+        let oldestFirst = entriesByName.values.sorted { $0.modifiedAt < $1.modifiedAt }
+        for entry in oldestFirst where indexedBytes > maximumBytes {
+            removeIndexedFileIfPossible(entry.url)
         }
     }
 
-    private func cacheEntries() -> [CacheEntry] {
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey]
-        ) else { return [] }
+    private var directoryDate: Date? {
+        (try? fileManager.attributesOfItem(atPath: directory.path))?[.modificationDate] as? Date
+    }
 
-        return urls.compactMap { url in
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-                  let attributes = try? fileManager.attributesOfItem(atPath: url.path),
-                  let size = attributes[.size] as? NSNumber else { return nil }
-            return CacheEntry(
-                url: url,
-                size: size.int64Value,
-                modifiedAt: attributes[.modificationDate] as? Date ?? .distantPast
+    private func loadCacheIndexIfNeeded() {
+        let date = directoryDate
+        guard !cacheIndexLoaded || indexedDirectoryDate != date else { return }
+        let urls: [URL]
+        do {
+            urls = try fileManager.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
             )
+        } catch CocoaError.fileReadNoSuchFile {
+            urls = []
+        } catch {
+            cacheIndexLoaded = false
+            return
         }
+        var entries: [String: CacheEntry] = [:]
+        var bytes: Int64 = 0
+        for url in urls {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  values.isRegularFile == true, let size = values.fileSize else { continue }
+            entries[url.lastPathComponent] = CacheEntry(url: url, size: Int64(size), modifiedAt: values.contentModificationDate ?? .distantPast)
+            bytes += Int64(size)
+        }
+        entriesByName = entries
+        indexedBytes = bytes
+        indexedDirectoryDate = date
+        cacheIndexLoaded = true
     }
 
-    private func touch(_ url: URL) {
-        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+    private func touchAndIndex(_ url: URL) {
+        do {
+            try fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        } catch {
+            NSLog("WallpaperMac: could not update Workshop preview usage time %@: %@", url.path, error.localizedDescription)
+        }
+        updateIndex(for: url)
+    }
+
+    private func updateIndex(for url: URL) {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber else { return }
+        let name = url.lastPathComponent
+        if let previous = entriesByName[name] { indexedBytes -= previous.size }
+        let entry = CacheEntry(
+            url: url,
+            size: size.int64Value,
+            modifiedAt: attributes[.modificationDate] as? Date ?? .distantPast
+        )
+        entriesByName[name] = entry
+        indexedBytes += entry.size
+        cacheIndexLoaded = true
+    }
+
+    private func removeIndexedFileIfPossible(_ url: URL) {
+        do {
+            try fileManager.removeItem(at: url)
+        } catch CocoaError.fileNoSuchFile {
+            // An external cleanup already removed this entry.
+        } catch {
+            NSLog("WallpaperMac: could not remove Workshop preview %@: %@", url.lastPathComponent, error.localizedDescription)
+            return
+        }
+        indexedDirectoryDate = directoryDate
+        if let removed = entriesByName.removeValue(forKey: url.lastPathComponent) {
+            indexedBytes = max(0, indexedBytes - removed.size)
+        }
     }
 
     private static func cacheKey(for url: URL) -> String {

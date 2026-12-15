@@ -36,8 +36,4 @@ final class DisplayService: ObservableObject {
             return Display(id: identity.profileID, name: name, screen: screen, identity: identity)
         }
     }
-
-    func currentIdentities() -> [DisplayIdentity] {
-        NSScreen.screens.map(DisplayIdentityProvider.identity(for:))
-    }
 }

@@ -36,24 +36,6 @@ public enum WorkshopBrowseLanguage: String, CaseIterable, Identifiable, Sendable
         return Self.simplifiedChineseTagNames[trimmed.lowercased()] ?? trimmed
     }
 
-    public func tagGroupTitle(_ group: WorkshopTagGroup, using locale: Locale = .current) -> String {
-        let chinese = resolved(using: locale) == .simplifiedChinese
-        switch (group, chinese) {
-        case (.subject, true): return "题材"
-        case (.subject, false): return "Subject"
-        case (.styleAndMood, true): return "风格与氛围"
-        case (.styleAndMood, false): return "Style & mood"
-        case (.visualAndProduction, true): return "视觉与制作方式"
-        case (.visualAndProduction, false): return "Visual & production"
-        case (.scenesAndSeasons, true): return "场景与季节"
-        case (.scenesAndSeasons, false): return "Scenes & seasons"
-        case (.interactionAndPlayback, true): return "互动与播放"
-        case (.interactionAndPlayback, false): return "Interaction & playback"
-        case (.other, true): return "其他标签"
-        case (.other, false): return "Other tags"
-        }
-    }
-
     public func resolutionGroupTitle(_ group: WorkshopResolutionGroup, using locale: Locale = .current) -> String {
         let chinese = resolved(using: locale) == .simplifiedChinese
         switch (group, chinese) {
@@ -83,8 +65,8 @@ public enum WorkshopBrowseLanguage: String, CaseIterable, Identifiable, Sendable
         case (.video, false): return "Video"
         case (.web, true): return "网页"
         case (.web, false): return "Web"
-        case (.scene, true): return "场景（\(unsupported)）"
-        case (.scene, false): return "Scene (\(unsupported))"
+        case (.scene, true): return "场景"
+        case (.scene, false): return "Scene"
         case (.application, true): return "应用（\(unsupported)）"
         case (.application, false): return "Application (\(unsupported))"
         case (.unknown, true): return "其他"

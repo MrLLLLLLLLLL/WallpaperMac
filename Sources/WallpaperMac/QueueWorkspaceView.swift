@@ -527,6 +527,7 @@ struct QueueWorkspaceView: View {
         case .image: return "图片"
         case .video: return "视频"
         case .web: return "网页"
+        case .scene: return "场景"
         }
     }
 

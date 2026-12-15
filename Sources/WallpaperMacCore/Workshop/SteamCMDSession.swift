@@ -161,8 +161,8 @@ public actor SteamCMDSession {
         let credentialsCopy = credentials
         let stdinHandle = stdinPipe.fileHandleForWriting
         let answered = AnsweredPrompts()
-        let missingGuard = MissingGuardFlag()
-        let missingPassword = MissingGuardFlag()
+        let missingGuard = OneShotFlag()
+        let missingPassword = OneShotFlag()
         let activity = ActivityStamp()
 
         let eventsTask = Task {
@@ -176,7 +176,7 @@ public actor SteamCMDSession {
                     // clear message instead of sending a blank line.
                     if credentialsCopy.password.isEmpty {
                         if answered.markPasswordSent() {
-                            missingPassword.mark()
+                            _ = missingPassword.mark()
                         }
                     } else if answered.markPasswordSent() {
                         try? writeLine(credentialsCopy.password, to: stdinHandle)
@@ -384,7 +384,7 @@ private final class AnsweredPrompts: @unchecked Sendable {
     }
 }
 
-private final class MissingGuardFlag: @unchecked Sendable {
+private final class OneShotFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var set = false
 

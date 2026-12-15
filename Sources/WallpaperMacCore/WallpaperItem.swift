@@ -4,6 +4,7 @@ public enum WallpaperType: String, Codable, CaseIterable, Equatable, Sendable {
     case image
     case video
     case web
+    case scene
 
     public static func detect(from url: URL, fileManager: FileManager = .default) -> WallpaperType? {
         var isDirectory: ObjCBool = false
@@ -12,6 +13,9 @@ public enum WallpaperType: String, Codable, CaseIterable, Equatable, Sendable {
         }
 
         if isDirectory.boolValue {
+            if WallpaperEngineSceneCompatibility.isSceneProject(at: url, fileManager: fileManager) {
+                return .scene
+            }
             guard let enumerator = fileManager.enumerator(
                 at: url,
                 includingPropertiesForKeys: [.isDirectoryKey],

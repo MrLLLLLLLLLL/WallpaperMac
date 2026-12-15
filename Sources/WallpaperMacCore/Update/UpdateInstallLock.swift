@@ -1,9 +1,12 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// Cross-process ownership for one target app's update transaction. The lock
-/// file is deliberately not unlinked: every contender must flock the same
-/// inode, and the kernel releases the lock when the last descriptor closes.
+/// lives in the user's Application Support directory so installing an update
+/// never creates a loose file beside the signed app bundle. It is deliberately
+/// not unlinked: every contender must flock the same inode, and the kernel
+/// releases the lock when the last descriptor closes.
 public final class UpdateInstallLock {
     public let targetAppURL: URL
     public let lockURL: URL
@@ -11,11 +14,28 @@ public final class UpdateInstallLock {
 
     private let fd: Int32
 
-    public init(targetAppURL: URL, fileManager: FileManager = .default) throws {
+    public init(
+        targetAppURL: URL,
+        fileManager: FileManager = .default,
+        lockDirectory: URL? = nil
+    ) throws {
         let normalized = targetAppURL.standardizedFileURL
         self.targetAppURL = normalized
-        self.lockURL = normalized.deletingLastPathComponent()
-            .appendingPathComponent("\(normalized.lastPathComponent).update-lock")
+        let directory = lockDirectory ?? Self.defaultLockDirectory(fileManager: fileManager)
+        do {
+            try fileManager.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            throw UpdateInstallError.scriptFailed("无法创建更新锁目录：\(error.localizedDescription)")
+        }
+        let pathHash = SHA256.hash(data: Data(normalized.path.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let lockURL = directory.appendingPathComponent("\(pathHash).lock", isDirectory: false)
+        self.lockURL = lockURL
         self.ownerToken = UUID().uuidString
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else {
@@ -31,6 +51,14 @@ public final class UpdateInstallLock {
         self.fd = descriptor
         _ = ftruncate(descriptor, 0)
         _ = ownerToken.withCString { pwrite(descriptor, $0, strlen($0), 0) }
+    }
+
+    private static func defaultLockDirectory(fileManager: FileManager) -> URL {
+        let supportRoot = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
+        return supportRoot
+            .appendingPathComponent("WallpaperMac", isDirectory: true)
+            .appendingPathComponent("UpdateInstallLocks", isDirectory: true)
     }
 
     /// Used by the detached helper's standardInput. Sharing this descriptor

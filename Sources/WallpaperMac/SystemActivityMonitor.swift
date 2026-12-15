@@ -13,6 +13,8 @@ final class SystemActivityMonitor {
     private let onChange: (PlaybackActivityState) -> Void
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var timer: Timer?
+    private var checkBattery = false
+    private var checkFullScreen = false
     private var lastState: PlaybackActivityState?
     private var isScreenAsleep = false
     private var isSessionInactive = false
@@ -91,10 +93,22 @@ final class SystemActivityMonitor {
         }
         observers.append((NotificationCenter.default, screenToken))
 
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.evaluate()
+        evaluate()
+    }
+
+    // Sleep and session notifications always remain active. Poll only for
+    // policies which need a fallback between workspace notifications.
+    func configure(for policy: PlaybackPolicy) {
+        guard checkBattery != policy.pauseOnBattery || checkFullScreen != policy.pauseInFullScreenApps else { return }
+        checkBattery = policy.pauseOnBattery
+        checkFullScreen = policy.pauseInFullScreenApps
+        timer?.invalidate()
+        timer = nil
+        if checkBattery || checkFullScreen {
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.evaluate() }
             }
+            timer?.tolerance = 0.1
         }
         evaluate()
     }
@@ -106,8 +120,8 @@ final class SystemActivityMonitor {
 
     func evaluate() {
         let state = PlaybackActivityState(
-            isOnBattery: isUsingBatteryPower(),
-            fullScreenDisplayIDs: frontmostFullScreenDisplayIDs(),
+            isOnBattery: checkBattery && isUsingBatteryPower(),
+            fullScreenDisplayIDs: checkFullScreen ? frontmostFullScreenDisplayIDs() : [],
             isScreenAsleep: isScreenAsleep,
             isSessionInactive: isSessionInactive
         )

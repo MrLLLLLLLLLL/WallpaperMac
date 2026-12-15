@@ -27,7 +27,4 @@ public struct WebContentRecoveryState: Equatable, Sendable {
         attempts = 0
     }
 
-    public mutating func reset() {
-        attempts = 0
-    }
 }

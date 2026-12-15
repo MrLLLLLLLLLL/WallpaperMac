@@ -116,8 +116,6 @@ public final class SteamCMDOutputParser: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = ""
     private var snapshot = Snapshot()
-    private var consumedPromptLines = Set<String>()
-
     public init() {}
 
     public var current: Snapshot {

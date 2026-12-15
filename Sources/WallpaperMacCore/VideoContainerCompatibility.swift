@@ -52,31 +52,6 @@ public enum VideoContainerCompatibility {
         }
     }
 
-    /// Copies a video and rewrites its `hev1` sample-entry tags in the copy.
-    /// The original source is never modified. If no normalization is needed,
-    /// the source is copied unchanged and the method returns `false`.
-    @discardableResult
-    public static func copyNormalizedVideo(
-        from sourceURL: URL,
-        to destinationURL: URL,
-        fileManager: FileManager = .default
-    ) throws -> Bool {
-        let positions = try hev1Positions(in: sourceURL, fileManager: fileManager)
-        try fileManager.createDirectory(
-            at: destinationURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try fileManager.copyItem(at: sourceURL, to: destinationURL)
-        guard !positions.isEmpty else { return false }
-        do {
-            try patch(positions: positions, in: destinationURL)
-            return true
-        } catch {
-            try? fileManager.removeItem(at: destinationURL)
-            throw error
-        }
-    }
-
     private static func hev1Positions(
         in url: URL,
         fileManager: FileManager

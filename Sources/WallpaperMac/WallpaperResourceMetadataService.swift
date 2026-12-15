@@ -5,6 +5,59 @@ import ImageIO
 import WallpaperMacCore
 
 struct WallpaperResourceMetadataService {
+    // Nonisolated async work inherits cancellation without running file probes on MainActor.
+    static func batches(items: [WallpaperItem], visible: [WallpaperItem]) async -> [[WallpaperItem]] {
+        let visibleIDs = Set(visible.map(\.id))
+        var batches = [visible]
+        var pending: [WallpaperItem] = []
+        for item in items where !visibleIDs.contains(item.id) {
+            if Task.isCancelled { return [] }
+            pending.append(item)
+            if pending.count == 250 {
+                batches.append(pending)
+                pending = []
+            }
+        }
+        if !pending.isEmpty { batches.append(pending) }
+        return batches
+    }
+
+    static func patches(for items: [WallpaperItem], libraryURL: URL) async -> [UUID: WallpaperStore.MetadataPatch] {
+        var result: [UUID: WallpaperStore.MetadataPatch] = [:]
+        for item in items {
+            guard !Task.isCancelled else { return [:] }
+            guard needsEnrichment(item), let updated = await enrich(item: item, libraryURL: libraryURL),
+                  updated.metadata != item.metadata || updated.thumbnailURL != item.thumbnailURL else { continue }
+            result[item.id] = .init(metadata: updated.metadata, thumbnailURL: updated.thumbnailURL,
+                                    sourceURL: item.sourceURL, entryURL: item.entryURL)
+        }
+        return result
+    }
+
+    private static func needsEnrichment(_ item: WallpaperItem) -> Bool {
+        guard item.availability == .available else { return false }
+        if item.type == .web {
+            return item.thumbnailURL == nil
+                || !FileManager.default.fileExists(atPath: item.thumbnailURL!.path)
+        }
+        guard let metadata = item.metadata else { return true }
+        guard metadata.fileSizeBytes != nil, metadata.fileExtension != nil else { return true }
+        switch item.type {
+        case .image:
+            return metadata.pixelWidth == nil || metadata.pixelHeight == nil
+        case .video:
+            return metadata.pixelWidth == nil
+                || metadata.pixelHeight == nil
+                || metadata.durationSeconds == nil
+                || item.thumbnailURL == nil
+                || !FileManager.default.fileExists(atPath: item.thumbnailURL!.path)
+        case .scene:
+            return metadata.fileSizeBytes == nil || metadata.fileExtension == nil
+        case .web:
+            return false
+        }
+    }
+
     static func enrich(item: WallpaperItem, libraryURL: URL) async -> WallpaperItem? {
         guard item.availability == .available, item.sourceURL.isFileURL else { return nil }
         let fileURL: URL
@@ -17,13 +70,18 @@ struct WallpaperResourceMetadataService {
             fileURL = item.playbackURL ?? item.sourceURL
         case .image:
             fileURL = item.sourceURL
+        case .scene:
+            guard let project = WallpaperEngineSceneCompatibility.resolvedProject(at: item.sourceURL) else { return nil }
+            fileURL = project.url
         }
         guard FileManager.default.isReadableFile(atPath: fileURL.path) else { return nil }
 
         var updated = item
         var metadata = item.metadata ?? WallpaperMetadata()
-        metadata.fileSizeBytes = fileSize(at: item.sourceURL)
-        metadata.fileExtension = fileURL.pathExtension.isEmpty ? nil : fileURL.pathExtension.lowercased()
+        metadata.fileSizeBytes = fileSize(at: item.type == .scene ? fileURL : item.sourceURL)
+        metadata.fileExtension = item.type == .scene
+            ? "scene"
+            : (fileURL.pathExtension.isEmpty ? nil : fileURL.pathExtension.lowercased())
 
         switch item.type {
         case .image:
@@ -31,7 +89,7 @@ struct WallpaperResourceMetadataService {
             metadata.pixelWidth = imageInfo.width
             metadata.pixelHeight = imageInfo.height
         case .video:
-            guard let videoInfo = await videoInfo(at: fileURL) else { return nil }
+            guard let videoInfo = await videoInfo(at: fileURL), !Task.isCancelled else { return nil }
             metadata.pixelWidth = videoInfo.width
             metadata.pixelHeight = videoInfo.height
             metadata.durationSeconds = videoInfo.duration
@@ -56,6 +114,8 @@ struct WallpaperResourceMetadataService {
                     updated.thumbnailURL = thumbnailURL
                 }
             }
+        case .scene:
+            break
         }
 
         updated.metadata = metadata
@@ -92,12 +152,14 @@ struct WallpaperResourceMetadataService {
 
     private static func makeVideoThumbnail(assetURL: URL, itemID: UUID, libraryURL: URL) async -> URL? {
         let thumbnailDirectory = libraryURL.appendingPathComponent("Thumbnails", isDirectory: true)
+        guard LibraryResourcePaths(libraryURL: libraryURL).contains(thumbnailDirectory) else { return nil }
         do {
             try FileManager.default.createDirectory(at: thumbnailDirectory, withIntermediateDirectories: true)
         } catch {
             return nil
         }
         let destination = thumbnailDirectory.appendingPathComponent("\(itemID.uuidString).jpg")
+        guard LibraryResourcePaths(libraryURL: libraryURL).contains(destination) else { return nil }
         if FileManager.default.fileExists(atPath: destination.path) { return destination }
 
         let asset = AVURLAsset(url: assetURL)
@@ -125,6 +187,7 @@ struct WallpaperResourceMetadataService {
             itemID: itemID
         ) {
             do {
+                guard !Task.isCancelled, LibraryResourcePaths(libraryURL: libraryURL).contains(destination) else { return nil }
                 try fallbackData.write(to: destination, options: .atomic)
                 return destination
             } catch {
@@ -135,6 +198,7 @@ struct WallpaperResourceMetadataService {
         let rep = NSBitmapImageRep(cgImage: image)
         guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) else { return nil }
         do {
+            guard !Task.isCancelled, LibraryResourcePaths(libraryURL: libraryURL).contains(destination) else { return nil }
             try data.write(to: destination, options: .atomic)
             return destination
         } catch {
@@ -147,12 +211,12 @@ struct WallpaperResourceMetadataService {
         let destination = thumbnailDirectory.appendingPathComponent(
             "\(itemID.uuidString).\(sourceURL.pathExtension.lowercased())"
         )
+        guard !Task.isCancelled, LibraryResourcePaths(libraryURL: libraryURL).contains(destination) else { return nil }
         do {
             try FileManager.default.createDirectory(at: thumbnailDirectory, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: sourceURL, to: destination)
             return destination
         } catch {
-            try? FileManager.default.removeItem(at: destination)
             return nil
         }
     }

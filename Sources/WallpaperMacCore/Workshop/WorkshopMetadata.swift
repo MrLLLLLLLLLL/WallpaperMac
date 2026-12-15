@@ -21,7 +21,6 @@ public struct WorkshopMetadata: Equatable, Sendable {
     public let fileSizeBytes: Int64?
     public let previewURL: URL?
     public let consumerAppID: Int?
-    public let timeUpdated: Date?
     /// `result == 1` from Steam; false means removed/hidden/nonexistent.
     public let isAvailable: Bool
 
@@ -33,7 +32,6 @@ public struct WorkshopMetadata: Equatable, Sendable {
         fileSizeBytes: Int64?,
         previewURL: URL?,
         consumerAppID: Int?,
-        timeUpdated: Date?,
         isAvailable: Bool
     ) {
         self.itemID = itemID
@@ -43,84 +41,37 @@ public struct WorkshopMetadata: Equatable, Sendable {
         self.fileSizeBytes = fileSizeBytes
         self.previewURL = previewURL
         self.consumerAppID = consumerAppID
-        self.timeUpdated = timeUpdated
         self.isAvailable = isAvailable
-    }
-
-    /// Best-effort kind from the type tags Steam attaches (exact names from
-    /// Wallpaper Engine's own filter list). Nil when no type tag matches.
-    public var kindFromTags: WorkshopKind? {
-        // Fail closed when Steam supplies conflicting type tags. Any known
-        // non-video type wins over Video, so a mislabeled web item cannot
-        // enter the video-only Workshop browser.
-        if tags.contains("Application") { return .application }
-        if tags.contains("Scene") { return .scene }
-        if tags.contains("Web") { return .web }
-        if tags.contains("Video") { return .video }
-        return nil
     }
 
     public var isWallpaperEngineItem: Bool {
         consumerAppID == 431960
     }
-
-    /// True when metadata rules the item out of the video-only import flow.
-    public var unsupportedReason: WorkshopUnsupportedReason? {
-        guard isAvailable else { return .unavailable }
-        if let app = consumerAppID, app != 431960 {
-            return .wrongApp(app)
-        }
-        if let kind = kindFromTags {
-            switch kind {
-            case .scene: return .scene
-            case .application: return .application
-            case .web, .unknown: return .videoProjectsOnly
-            case .video: break
-            }
-        } else {
-            return .videoProjectsOnly
-        }
-        return nil
-    }
 }
 
 public enum WorkshopUnsupportedReason: Error, Equatable, Sendable, LocalizedError {
-    case unavailable
-    case videoProjectsOnly
-    case scene
+    case invalidSceneProject
     case application
-    case wrongApp(Int)
     case unknownType(String?)
     case missingEntryFile(String)
     case entryFileMissingOnDisk(String)
-    case presetRequiresDependency(String)
-    case invalidPresetDependency(String)
-    case presetDependencyNotWeb(String)
+    case preset
 
     public var userMessage: String {
         switch self {
-        case .unavailable:
-            return "该工坊条目不存在、已隐藏或已被作者移除。"
-        case .videoProjectsOnly:
-            return "创意工坊当前只支持 Wallpaper Engine 视频壁纸。"
-        case .scene:
-            return "场景（Scene）壁纸依赖 Wallpaper Engine 的私有渲染器，当前版本只支持视频壁纸。"
+        case .invalidSceneProject:
+            return "该 Scene 壁纸项目无法解析，或缺少 scene.json。"
         case .application:
             return "应用（Application）壁纸是 Windows 程序，无法在 macOS 上运行。"
-        case .wrongApp(let app):
-            return "该条目属于其他 Steam 应用（appid \(app)），不是 Wallpaper Engine 壁纸。"
         case .unknownType(let type):
-            return "无法识别的壁纸类型（\(type ?? "缺失")），创意工坊当前只支持视频壁纸。"
+            return "无法识别的壁纸类型（\(type ?? "缺失")），创意工坊当前支持普通视频、网页和可解析的 Scene 壁纸。"
         case .missingEntryFile(let file):
             return "工坊项目缺少入口文件（\(file)）。"
         case .entryFileMissingOnDisk(let file):
             return "下载完成但找不到入口文件（\(file)），请重试下载。"
-        case .presetRequiresDependency(let id):
-            return "这是预设，需要先下载并加载网页壁纸 \(id)。"
-        case .invalidPresetDependency(let id):
-            return "预设中的前置壁纸 ID 无效（\(id)），无法安全下载。"
-        case .presetDependencyNotWeb(let id):
-            return "预设依赖 \(id) 不是可用的网页壁纸，无法套用该配置。"
+        case .preset:
+            return "创意工坊不提供预设壁纸的下载导入。"
+
         }
     }
 
@@ -138,7 +89,6 @@ struct WorkshopDetailsResponse: Decodable {
         let file_size: String?
         let preview_url: String?
         let consumer_app_id: Int?
-        let time_updated: Double?
         let tags: [Tag]?
 
         struct Tag: Decodable {
@@ -193,7 +143,6 @@ public enum WorkshopMetadataParser {
         }
         let preview = details.preview_url.flatMap { URL(string: $0) }
         let size = details.file_size.flatMap { Int64($0) }
-        let updated = details.time_updated.map { Date(timeIntervalSince1970: $0) }
         return WorkshopMetadata(
             itemID: id,
             title: details.title ?? "",
@@ -202,7 +151,6 @@ public enum WorkshopMetadataParser {
             fileSizeBytes: size,
             previewURL: preview,
             consumerAppID: details.consumer_app_id,
-            timeUpdated: updated,
             isAvailable: result == 1
         )
     }
