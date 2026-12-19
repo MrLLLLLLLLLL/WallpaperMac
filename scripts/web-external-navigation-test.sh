@@ -96,6 +96,7 @@ now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00
 item_id = str(uuid.uuid4()).upper()
 item = {
     'id': item_id, 'name': 'Automatic navigation fixture', 'type': 'web',
+    'webInteractionEnabled': True,
     'sourceURL': site.as_uri(), 'entryURL': (site / 'index.html').as_uri(),
     'storageMode': 'externalReference', 'availability': 'available',
     'createdAt': now, 'isFavorite': False,
@@ -109,7 +110,6 @@ PY
 
 defaults write com.wallpaper.mac 'WallpaperMac.libraryPath' -string "$LIBRARY"
 defaults write com.wallpaper.mac 'WallpaperMac.onboardingCompleted' -bool YES
-defaults write com.wallpaper.mac 'WallpaperMac.webWallpaperInteractionEnabled' -bool YES
 env WALLPAPERMAC_EXTERNAL_OPEN_LOG="$TEST_ROOT/opener.log" WALLPAPERMAC_WEBNAV_SELFTEST=1 "$EXEC" >"$TEST_ROOT/app.log" 2>&1 &
 RUN_PID=$!
 sleep 4

@@ -30,7 +30,7 @@ final class WallpaperWindowController: NSWindowController {
             screen: screen,
             allowsMouseEvents: item.type == .scene
                 ? SceneDesktopInteraction.shared.hasPermission
-                : (item.type == .web && policy.webWallpaperInteractionEnabled),
+                : item.allowsWebInteraction,
             interactionLayer: item.type == .web ? .webContent : .desktop
         )
         // Wallpaper content follows the system appearance, not the app chrome theme.
@@ -69,11 +69,8 @@ final class WallpaperWindowController: NSWindowController {
     }
 
     func setWebInteractionEnabled(_ enabled: Bool) {
-        if isWebWallpaper {
-            (window as? WallpaperWindow)?.setAllowsMouseEvents(enabled)
-        } else if isSceneWallpaper {
-            (window as? WallpaperWindow)?.setAllowsMouseEvents(SceneDesktopInteraction.shared.hasPermission)
-        }
+        guard isWebWallpaper else { return }
+        (window as? WallpaperWindow)?.setAllowsMouseEvents(enabled)
         wallpaperContentView.setWebInteractionEnabled(enabled)
     }
 
@@ -96,6 +93,7 @@ final class WallpaperWindowController: NSWindowController {
         window?.setFrame(screen.frame, display: true)
         wallpaperContentView.frame = NSRect(origin: .zero, size: screen.frame.size)
         wallpaperContentView.needsLayout = true
+        if isSceneWallpaper { wallpaperContentView.receiveSceneDesktopPointer(NSEvent.mouseLocation) }
     }
 
     /// Explicitly releases the resources owned by a wallpaper window before it

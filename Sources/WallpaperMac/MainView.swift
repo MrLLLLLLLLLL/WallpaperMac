@@ -14,12 +14,13 @@ enum SidebarDestination: Hashable {
     case web
     case favorites
     case recent
+    case ungrouped
     case group(UUID)
     case displaysOverview
     case display(String)
     case queue(UUID)
 
-    var libraryQueryDestination: WallpaperLibraryQueryDestination {
+    func libraryQueryDestination(groups: [WallpaperGroup]) -> WallpaperLibraryQueryDestination {
         switch self {
         case .workshop: .workshop
         case .all: .all
@@ -29,6 +30,7 @@ enum SidebarDestination: Hashable {
         case .web: .web
         case .favorites: .favorites
         case .recent: .recent
+        case .ungrouped: .ungrouped(knownGroupIDs: Set(groups.map(\.id)))
         case .group(let id): .group(id)
         case .displaysOverview: .displaysOverview
         case .display(let id): .display(id)
@@ -38,7 +40,7 @@ enum SidebarDestination: Hashable {
 
     var isLibraryWorkspace: Bool {
         switch self {
-        case .all, .images, .videos, .scenes, .web, .favorites, .recent, .group:
+        case .all, .images, .videos, .scenes, .web, .favorites, .recent, .ungrouped, .group:
             return true
         case .workshop, .displaysOverview, .display, .queue:
             return false
@@ -1102,25 +1104,32 @@ private struct SidebarView: View {
             SidebarRow(title: "收藏", icon: "star", isSelected: model.destination == .favorites, trailing: "\(visibleItems.filter(\.isFavorite).count)") { model.destination = .favorites }
             SidebarRow(title: "最近使用", icon: "clock", isSelected: model.destination == .recent) { model.destination = .recent }
 
-            if !model.groups.isEmpty || model.destination.isLibraryWorkspace {
-                sectionHeader("分组") {
-                    Button { model.beginCreateGroup(for: []) } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(AppTheme.Palette.textSecondary)
-                    .help("新建分组")
+            sectionHeader("分组") {
+                Button { model.beginCreateGroup(for: []) } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                ForEach(model.groups) { group in
-                    SidebarRow(
-                        title: group.name,
-                        icon: "folder",
-                        isSelected: model.destination == .group(group.id),
-                        trailing: "\(groupCount(group.id))"
-                    ) {
-                        model.destination = .group(group.id)
-                    }
+                .buttonStyle(.borderless)
+                .foregroundStyle(AppTheme.Palette.textSecondary)
+                .help("新建分组")
+            }
+            let groupIDs = Set(model.groups.map(\.id))
+            SidebarRow(
+                title: WallpaperGroup.ungroupedName,
+                icon: "tray",
+                isSelected: model.destination == .ungrouped,
+                trailing: "\(visibleItems.filter { $0.isUngrouped(in: groupIDs) }.count)"
+            ) {
+                model.destination = .ungrouped
+            }
+            ForEach(model.groups) { group in
+                SidebarRow(
+                    title: group.displayName,
+                    icon: "folder",
+                    isSelected: model.destination == .group(group.id),
+                    trailing: "\(groupCount(group.id))"
+                ) {
+                    model.destination = .group(group.id)
                 }
             }
         } else if model.destination.isDisplayWorkspace {
@@ -1494,15 +1503,15 @@ private struct LibraryContentView: View {
             .font(AppTheme.Typography.caption)
             .foregroundStyle(AppTheme.Palette.textSecondary)
         Menu {
-            Button("移出分组") { model.assignSelected(to: nil) }
+            Button(WallpaperGroup.ungroupedName) { model.assignSelected(to: nil) }
             if !model.groups.isEmpty {
                 Divider()
                 ForEach(model.groups) { group in
-                    Button(group.name) { model.assignSelected(to: group.id) }
+                    Button(group.displayName) { model.assignSelected(to: group.id) }
                 }
             }
             Divider()
-            Button("新建分组…") { model.beginCreateGroup(for: []) }
+            Button("新建分组…") { model.beginCreateGroup(for: model.selectedWallpaperIDs) }
         } label: {
             Label("分组", systemImage: "folder")
                 .font(AppTheme.Typography.caption)
@@ -1745,7 +1754,8 @@ private struct LibraryContentView: View {
         case .web: return "网页"
         case .favorites: return "收藏"
         case .recent: return "最近使用"
-        case .group(let id): return model.groups.first(where: { $0.id == id })?.name ?? "分组"
+        case .ungrouped: return WallpaperGroup.ungroupedName
+        case .group(let id): return model.groups.first(where: { $0.id == id })?.displayName ?? "分组"
         case .displaysOverview: return "显示器"
         case .display(let id): return model.displayRows.first(where: { $0.id == id })?.name ?? "显示器"
         case .queue(let id): return model.queueLibrary.first(where: { $0.id == id })?.name ?? "播放队列"

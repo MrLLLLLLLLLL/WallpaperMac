@@ -286,6 +286,11 @@ void uniffi_scene_renderer_fn_method_renderer_apply_property(void*_Nonnull ptr, 
 void uniffi_scene_renderer_fn_method_renderer_attach_layer(void*_Nonnull ptr, RustBuffer display_id, uint64_t layer_ptr, uint32_t width, uint32_t height, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_FN_METHOD_RENDERER_CLEAR_POINTER
+#define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_FN_METHOD_RENDERER_CLEAR_POINTER
+void uniffi_scene_renderer_fn_method_renderer_clear_pointer(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_FN_METHOD_RENDERER_DETACH_LAYER
 #define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_FN_METHOD_RENDERER_DETACH_LAYER
 void uniffi_scene_renderer_fn_method_renderer_detach_layer(void*_Nonnull ptr, RustBuffer display_id, RustCallStatus *_Nonnull out_status
@@ -697,6 +702,12 @@ uint16_t uniffi_scene_renderer_checksum_method_renderer_apply_property(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_ATTACH_LAYER
 #define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_ATTACH_LAYER
 uint16_t uniffi_scene_renderer_checksum_method_renderer_attach_layer(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_CLEAR_POINTER
+#define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_CLEAR_POINTER
+uint16_t uniffi_scene_renderer_checksum_method_renderer_clear_pointer(void
 
 );
 #endif

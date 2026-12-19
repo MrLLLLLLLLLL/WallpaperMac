@@ -66,6 +66,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private var sceneMetalView: SceneMetalHostView?
     private var sceneRenderer: Renderer?
     private var sceneRendererBox: SceneRendererBox?
+    private var scenePointerInside = false
     private var scenePropertyValues: [String: WorkshopJSONValue] = [:]
     private var sceneUsesAudio = false
     private var sceneAudioToken: UUID?
@@ -121,7 +122,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     ) throws {
         self.item = item
         self.isPlaying = policy.isPlaying
-        self.webInteractionEnabled = policy.webWallpaperInteractionEnabled
+        self.webInteractionEnabled = item.allowsWebInteraction
         self.reloadWebContentOnResume = policy.reloadWebContentOnResume
         self.isMuted = policy.isMuted
         self.fitMode = item.effectiveFitMode(global: policy.fitMode)
@@ -248,8 +249,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     override func mouseDown(with event: NSEvent) {
         guard item.type == .web else {
             if item.type == .scene {
-                updateScenePointer(from: event)
-                sceneRenderer?.setPointerDown(down: true)
+                updateScenePointer(from: event, down: true)
                 return
             }
             super.mouseDown(with: event)
@@ -261,8 +261,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     override func mouseUp(with event: NSEvent) {
         guard item.type == .web else {
             if item.type == .scene {
-                updateScenePointer(from: event)
-                sceneRenderer?.setPointerDown(down: false)
+                updateScenePointer(from: event, down: false)
                 return
             }
             super.mouseUp(with: event)
@@ -291,7 +290,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         } else {
             isWindowOccluded = false
         }
-        if item.type == .web, let webView {
+        if webInteractionEnabled, let webView {
             window?.makeFirstResponder(webView)
         }
         if item.type == .scene {
@@ -359,7 +358,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func dispatchWebMouseEvent(_ event: NSEvent, phase: WebMouseEventPhase) {
-        guard let webView else { return }
+        guard webInteractionEnabled, let webView else { return }
         let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
         if !event.modifierFlags.intersection(disallowedModifiers).isEmpty {
             cancelWebMouseGesture()
@@ -440,7 +439,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         case .web:
             cancelWebMouseGesture()
         case .scene:
-            sceneRenderer?.setPointerDown(down: false)
+            clearSceneDesktopPointer()
         case .image, .video:
             break
         }
@@ -525,10 +524,13 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     func setWebInteractionEnabled(_ enabled: Bool) {
+        guard item.type == .web, !isTornDown, webInteractionEnabled != enabled else { return }
         webInteractionEnabled = enabled
-        if !enabled {
-            navigationAuthorizer.cancel()
-            webView?.evaluateJavaScript(WebMouseEventScript.clearMouseState(), completionHandler: nil)
+        if enabled {
+            window?.makeFirstResponder(webView)
+        } else {
+            cancelWebMouseGesture()
+            window?.makeFirstResponder(nil)
         }
     }
 
@@ -556,7 +558,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
                 player?.pause()
             }
         case .scene:
-            if !shouldPlay { sceneRenderer?.setPointerDown(down: false) }
+            receiveSceneDesktopPointer(NSEvent.mouseLocation)
             SceneDesktopInteraction.shared.refresh()
             applySceneVisibility()
             updateSceneAudioCapture()
@@ -703,6 +705,8 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
             return
         }
         sceneRenderer = renderer
+        renderer.clearPointer()
+        scenePointerInside = false
         sceneRendererBox = box
         if let project = WallpaperEngineSceneCompatibility.resolvedProject(at: item.sourceURL) {
             scenePropertyValues = WorkshopPropertyValues.merging(
@@ -726,9 +730,6 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
                 (self.window as? WallpaperWindow)?.setAllowsMouseEvents(trusted)
             }
         SceneDesktopInteraction.shared.register(self)
-        if !SceneDesktopInteraction.shared.hasPermission {
-            NotificationCenter.default.post(name: .wallpaperMacScenePermissionNeeded, object: nil)
-        }
         let (width, height) = sceneDrawableSize
         metalLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
         // The FFI entry point retains the layer synchronously before enqueue.
@@ -812,12 +813,9 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    private func updateScenePointer(from event: NSEvent) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        let x = Float(max(0, min(1, point.x / bounds.width)))
-        let y = Float(max(0, min(1, 1 - point.y / bounds.height)))
-        sceneRenderer?.setPointer(x: x, y: y)
+    private func updateScenePointer(from event: NSEvent, down: Bool? = nil) {
+        guard let window else { return }
+        receiveSceneDesktopPointer(window.convertPoint(toScreen: event.locationInWindow), down: down)
     }
 
     var acceptsSceneDesktopInput: Bool {
@@ -825,14 +823,23 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
             && isPlaying && sceneRenderer != nil
     }
 
-    func receiveSceneDesktopPointer(_ point: NSPoint, down: Bool? = nil) {
-        guard acceptsSceneDesktopInput, let window, bounds.width > 0, bounds.height > 0 else { return }
-        let local = convert(window.convertPoint(fromScreen: point), from: nil)
-        sceneRenderer?.setPointer(
-            x: Float(max(0, min(1, local.x / bounds.width))),
-            y: Float(max(0, min(1, 1 - local.y / bounds.height)))
-        )
+    @discardableResult
+    func receiveSceneDesktopPointer(_ point: NSPoint, down: Bool? = nil) -> Bool {
+        guard acceptsSceneDesktopInput, let window, window.isVisible,
+              let position = ScenePointer.normalized(point, in: window.frame) else {
+            clearSceneDesktopPointer()
+            return false
+        }
+        scenePointerInside = true
+        sceneRenderer?.setPointer(x: Float(position.x), y: Float(position.y))
         if let down { sceneRenderer?.setPointerDown(down: down) }
+        return true
+    }
+
+    func clearSceneDesktopPointer() {
+        guard scenePointerInside else { return }
+        scenePointerInside = false
+        sceneRenderer?.clearPointer()
     }
 
     private var sceneRendererFitMode: FitMode {
@@ -860,7 +867,11 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         let visible = !isSystemSuspended && !isWindowOccluded
         guard appliedSceneVisible != visible else { return }
         appliedSceneVisible = visible
-        if !visible { sceneRenderer?.setPointerDown(down: false) }
+        if visible {
+            receiveSceneDesktopPointer(NSEvent.mouseLocation)
+        } else {
+            clearSceneDesktopPointer()
+        }
         sceneRenderer?.setVisible(visible: visible)
     }
 

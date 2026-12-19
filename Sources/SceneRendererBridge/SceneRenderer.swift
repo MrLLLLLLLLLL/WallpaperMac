@@ -570,6 +570,11 @@ public protocol RendererProtocol : AnyObject {
     func attachLayer(displayId: String, layerPtr: UInt64, width: UInt32, height: UInt32)
 
     /**
+     * The cursor left this renderer's display. Release any drag and retire the mask.
+     */
+    func clearPointer()
+
+    /**
      * Gives up a display's layer; its textures are freed with it.
      */
     func detachLayer(displayId: String)
@@ -772,6 +777,15 @@ open func attachLayer(displayId: String, layerPtr: UInt64, width: UInt32, height
         FfiConverterUInt64.lower(layerPtr),
         FfiConverterUInt32.lower(width),
         FfiConverterUInt32.lower(height),$0
+    )
+}
+}
+
+    /**
+     * The cursor left this renderer's display. Release any drag and retire the mask.
+     */
+open func clearPointer() {try! rustCall() {
+    uniffi_scene_renderer_fn_method_renderer_clear_pointer(self.uniffiClonePointer(),$0
     )
 }
 }
@@ -1527,6 +1541,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scene_renderer_checksum_method_renderer_attach_layer() != 18692) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scene_renderer_checksum_method_renderer_clear_pointer() != 36270) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scene_renderer_checksum_method_renderer_detach_layer() != 33616) {

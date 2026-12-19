@@ -66,10 +66,11 @@ private struct SettingsView: View {
     @AppStorage(SettingsKey.pauseOnBattery) private var pauseOnBattery = false
     @AppStorage(SettingsKey.pauseInFullScreen) private var pauseInFullScreen = false
     @AppStorage(SettingsKey.fitMode) private var fitMode = WallpaperFitMode.fill.rawValue
-    @AppStorage(SettingsKey.webWallpaperInteractionEnabled) private var webWallpaperInteractionEnabled = false
     @AppStorage(SettingsKey.launchAtLogin) private var launchAtLogin = false
     @AppStorage(SettingsKey.autoCheckUpdates) private var autoCheckUpdates = true
     @AppStorage(SettingsKey.autoInstallUpdates) private var autoInstallUpdates = false
+    @AppStorage(SettingsKey.lockScreenAerialEnabled) private var lockScreenAerialEnabled = false
+    @State private var confirmAerial = false
     @AppStorage(SettingsKey.lockScreenSyncEnabled) private var lockScreenSyncEnabled = false
     @AppStorage(SettingsKey.workshopBrowseLanguage)
     private var workshopBrowseLanguage = WorkshopBrowseLanguage.system.rawValue
@@ -83,9 +84,6 @@ private struct SettingsView: View {
     @ObservedObject private var updateService = UpdateService.shared
     @ObservedObject private var themeStore = ThemeStore.shared
     @State private var category: SettingsCategory = .general
-    private let categorySelectionPublisher = NotificationCenter.default.publisher(
-        for: .wallpaperMacSettingsSelectCategory
-    )
     @State private var hideHiddenHotKey = HotKeyShortcut.defaultHideHidden
     @State private var hotKeyMessage: String?
     @State private var isRecordingHotKey = false
@@ -154,7 +152,6 @@ private struct SettingsView: View {
         .onChange(of: pauseOnBattery) { _ in notifySettingsChanged() }
         .onChange(of: pauseInFullScreen) { _ in notifySettingsChanged() }
         .onChange(of: fitMode) { _ in notifySettingsChanged() }
-        .onChange(of: webWallpaperInteractionEnabled) { _ in notifySettingsChanged() }
         .onChange(of: autoCheckUpdates) { enabled in
             if !enabled { autoInstallUpdates = false }
             updateService.updateAutomaticPreferences()
@@ -164,6 +161,9 @@ private struct SettingsView: View {
             // a contradictory "install automatically but never check" state.
             if enabled { autoCheckUpdates = true }
             updateService.updateAutomaticPreferences()
+        }
+        .onChange(of: lockScreenAerialEnabled) { _ in
+            lockScreenService.updatePreference()
         }
         .onChange(of: lockScreenSyncEnabled) { _ in
             lockScreenService.updatePreference()
@@ -181,11 +181,6 @@ private struct SettingsView: View {
         }
         .onChange(of: isRecordingHotKey) { recording in
             GlobalHotKeyService.shared.isRecordingHotKey = recording
-        }
-        .onReceive(categorySelectionPublisher) { note in
-            if let raw = note.object as? String, let selected = SettingsCategory(rawValue: raw) {
-                category = selected
-            }
         }
         .onChange(of: category) { _ in
             isRecordingHotKey = false
@@ -353,25 +348,43 @@ private struct SettingsView: View {
             settingsSection("场景壁纸") {
                 SceneInteractionPermissionView()
             }
-            settingsSection("网页壁纸") {
-                settingsToggle(
-                    "壁纸点击效果",
-                    description: "启用网页壁纸的点击效果。网页和场景显示在系统壁纸上方、Finder 图标下方。",
-                    binding: $webWallpaperInteractionEnabled
-                )
-            }
 
             settingsSection("锁屏壁纸") {
                 settingsToggle(
                     "同步当前壁纸到锁屏",
-                    description: "使用当前壁纸的静态预览同步系统桌面图片：图片使用原图，视频使用缩略图，网页使用当前页面快照。macOS 是否将系统桌面图片用于锁屏由系统决定，不会修改 FileVault 登录界面。",
+                    description: lockScreenAerialEnabled && LockScreenAerial.supported
+                        ? "使用共享的航拍视频同步锁屏和屏幕保护程序。关闭同步或退出时尝试恢复原文件。"
+                        : "按显示器设置系统桌面图片，由 macOS 决定是否用于锁屏。视频优先截取高清画面，网页使用当前快照。关闭同步或退出时尝试恢复原图。",
                     binding: $lockScreenSyncEnabled
                 )
+                if LockScreenAerial.supported {
+                    ThemeHairline()
+                    settingsToggle(
+                        "动态锁屏（Apple 航拍）",
+                        description: "请先在系统设置中下载并选用一款航拍墙纸，开启“显示为屏幕保护程序”。所有显示器共享主屏画面，主屏未应用时使用首个已应用的屏幕。视频静音，场景录制为 10 秒循环，自定义图片优先。",
+                        binding: Binding(get: { lockScreenAerialEnabled }, set: { enabled in
+                            if enabled { confirmAerial = true } else { lockScreenAerialEnabled = false }
+                        })
+                    )
+                    .confirmationDialog("启用动态锁屏？", isPresented: $confirmAerial, titleVisibility: .visible) {
+                        Button("启用动态锁屏") { lockScreenAerialEnabled = true }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("开启同步后，将备份并临时替换当前用户所有已下载的 Apple 航拍视频，刷新系统墙纸进程。桌面和屏幕保护程序也会受影响。网页快照可能包含私人内容。关闭同步或正常退出时会尝试恢复。")
+                    }
+                    if let status = lockScreenService.aerialStatus {
+                        Text(status).font(AppTheme.Typography.micro).foregroundStyle(AppTheme.Palette.textSecondary)
+                    }
+                }
                 if let error = lockScreenService.lastError {
                     Text(error)
                         .font(AppTheme.Typography.micro)
                         .foregroundStyle(AppTheme.Palette.danger)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if lockScreenService.lastError != nil {
+                    Button("重试") { lockScreenService.updatePreference() }
+                        .buttonStyle(QuietButtonStyle(compact: true))
                 }
             }
 
@@ -976,11 +989,6 @@ private struct SettingsView: View {
     }
 }
 
-extension Notification.Name {
-    static let wallpaperMacSettingsSelectCategory = Notification.Name("WallpaperMac.settings.selectCategory")
-    static let wallpaperMacScenePermissionNeeded = Notification.Name("WallpaperMac.scene.permissionNeeded")
-}
-
 enum SettingsCategory: String, CaseIterable, Identifiable {
     case general
     case appearance
@@ -1009,7 +1017,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .general: return "壁纸库位置、导入方式与显示器入口"
         case .appearance: return "六套基于一天光线的界面主题"
         case .playback: return "静音、循环、适配与节能策略"
-        case .interaction: return "场景交互权限、网页点击与快捷键"
+        case .interaction: return "场景鼠标交互、锁屏壁纸与快捷键"
         case .steam: return "工坊账号、筛选语言与预览缓存"
         case .startup: return "登录项与软件更新"
         case .about: return "版本、构建与项目信息"
@@ -1191,7 +1199,8 @@ enum SettingsKey {
     static let pauseOnBattery = "WallpaperMac.pauseOnBattery"
     static let pauseInFullScreen = "WallpaperMac.pauseInFullScreen"
     static let fitMode = "WallpaperMac.fitMode"
-    static let webWallpaperInteractionEnabled = "WallpaperMac.webWallpaperInteractionEnabled"
+    // Read only when upgrading web entries that predate per-wallpaper interaction.
+    static let legacyWebWallpaperInteractionEnabled = "WallpaperMac.webWallpaperInteractionEnabled"
     static let hideHiddenHotKey = "WallpaperMac.hideHiddenHotKey"
     static let launchAtLogin = "WallpaperMac.launchAtLogin"
     static let onboardingCompleted = "WallpaperMac.onboardingCompleted"
@@ -1200,6 +1209,8 @@ enum SettingsKey {
     static let appearanceTheme = "WallpaperMac.appearanceTheme"
     static let lastUpdateCheckDate = "WallpaperMac.lastUpdateCheckDate"
     static let lastAutomaticUpdateAttemptDate = "WallpaperMac.lastAutomaticUpdateAttemptDate"
+    static let lockScreenAerialEnabled = "WallpaperMac.lockScreenAerialEnabled"
+    static let originalDesktopOptions = "WallpaperMac.originalDesktopOptions"
     static let lockScreenSyncEnabled = "WallpaperMac.lockScreenSyncEnabled"
     static let originalDesktopImages = "WallpaperMac.originalDesktopImages"
     static let lastSyncedDesktopImages = "WallpaperMac.lastSyncedDesktopImages"

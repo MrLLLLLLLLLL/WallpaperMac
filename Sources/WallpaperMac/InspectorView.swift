@@ -43,6 +43,9 @@ struct InspectorView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         preview(for: item)
                         titleBlock(for: item)
+                        if item.type == .web {
+                            webInteractionSection(for: item)
+                        }
                         WorkshopPropertyEditor(model: model, item: item)
                         LockScreenPreviewView(model: model, item: item)
                         displaySection(for: item)
@@ -106,6 +109,25 @@ struct InspectorView: View {
                 }
             }
             .foregroundStyle(AppTheme.Palette.textSecondary)
+        }
+    }
+
+    private func webInteractionSection(for item: WallpaperItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("网页交互", isOn: Binding(
+                get: { model.pendingWebInteractions[item.id] ?? item.allowsWebInteraction },
+                set: { model.setWebInteractionEnabled($0, for: item) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(AppTheme.Palette.accent)
+            .font(AppTheme.Typography.section)
+            .foregroundStyle(AppTheme.Palette.text)
+            .disabled(model.pendingWebInteractions[item.id] != nil || model.isMigratingLibrary)
+            Text("仅对此壁纸生效。开启后网页会接收鼠标点击并遮挡桌面图标，关闭后可正常操作图标。")
+                .font(AppTheme.Typography.micro)
+                .foregroundStyle(AppTheme.Palette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

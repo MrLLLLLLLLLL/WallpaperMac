@@ -35,16 +35,13 @@ struct WallpaperContextMenu: View {
             }
         }
 
-        Menu("添加到分组") {
-            if model.groups.isEmpty {
-                Button("新建分组…") { model.beginCreateGroup(for: actionIDs) }
-            } else {
-                ForEach(model.groups) { group in
-                    Button(group.name) { model.assignWallpapers(actionIDs, to: group.id) }
-                }
-                Divider()
-                Button("新建分组…") { model.beginCreateGroup(for: actionIDs) }
+        Menu("移到分组") {
+            Button(WallpaperGroup.ungroupedName) { model.assignWallpapers(actionIDs, to: nil) }
+            ForEach(model.groups) { group in
+                Button(group.displayName) { model.assignWallpapers(actionIDs, to: group.id) }
             }
+            Divider()
+            Button("新建分组…") { model.beginCreateGroup(for: actionIDs) }
         }
 
         if !isBatch {
@@ -100,10 +97,6 @@ struct WallpaperContextMenu: View {
                     }
                 }
             }
-        }
-
-        if !model.groups.isEmpty {
-            Button("从分组中移除") { model.assignWallpapers(actionIDs, to: nil) }
         }
 
         Divider()

@@ -87,6 +87,7 @@ item = {
     'id': str(uuid.uuid4()).upper(),
     'name': 'Web Click Fixture',
     'type': 'web',
+    'webInteractionEnabled': True,
     'sourceURL': site.as_uri(),
     'entryURL': (site / 'index.html').as_uri(),
     'storageMode': 'externalReference',
@@ -106,7 +107,6 @@ PY
 
 defaults write com.wallpaper.mac 'WallpaperMac.libraryPath' -string "$LIBRARY"
 defaults write com.wallpaper.mac 'WallpaperMac.onboardingCompleted' -bool YES
-defaults write com.wallpaper.mac 'WallpaperMac.webWallpaperInteractionEnabled' -bool YES
 env | grep "^WALLPAPERMAC_" > "$TEST_ROOT/launch-env.txt" || true
 "$EXEC" >"$TEST_ROOT/app.log" 2>&1 &
 RUN_PID=$!

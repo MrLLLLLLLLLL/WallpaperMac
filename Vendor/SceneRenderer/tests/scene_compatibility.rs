@@ -69,7 +69,12 @@ fn quick_click_preserves_down_and_up_and_scripts_receive_user_properties() {
     r.apply_properties(json!({"red": 1}).to_string());
     let red = r.render_frame(1.0).unwrap();
     assert!(red.chunks_exact(4).all(|p| p[2] > 250 && p[0] < 5));
-    r.set_pointer(0.5, 0.5); r.set_pointer_down(true); r.set_pointer_down(false);
+    r.set_pointer_down(true);
+    assert_eq!(r.render_frame(1.0).unwrap(), red);
+    r.clear_pointer();
+    r.set_pointer(0.5, 0.5);
+    assert_eq!(r.render_frame(1.0).unwrap(), red, "exit must not dispatch a click");
+    r.set_pointer_down(true); r.set_pointer_down(false);
     assert_eq!(r.render_frame(1.0).unwrap(), red, "down must precede up");
     let blue = r.render_frame(1.0).unwrap();
     assert!(blue.chunks_exact(4).all(|p| p[0] > 250 && p[2] < 5), "click must reach SceneScript");
@@ -430,6 +435,16 @@ void main() {
     assert!(at(&br, 64, 64)[2] > 240, "old location must return to white");
     assert!(at(&br, 192, 192)[1] > 240 && at(&br, 192, 192)[2] < 15, "moved pointer reveals bottom-right, got {:?}", at(&br, 192, 192));
 
+    r.set_pointer(0.995, 0.5);
+    r.set_pointer_down(true);
+    let edge = r.render_frame(1.0).unwrap();
+    assert!(at(&edge, 254, 128)[2] < 15);
+    r.clear_pointer();
+    let absent = r.render_frame(1.0).unwrap();
+    assert!(absent.chunks_exact(4).all(|p| p[2] > 240), "exit must hide the entire reveal");
+    r.set_pointer(0.25, 0.25);
+    assert!(at(&r.render_frame(1.0).unwrap(), 64, 64)[2] < 15);
+
     // The packaged genericimage2 vertex shader declares sprite uniforms. That
     // must not override the pointer-only demand of the actual X-ray pass.
     use objc2::rc::Retained;
@@ -455,6 +470,11 @@ void main() {
     let released = wait_for_frame(&r, dragged);
     std::thread::sleep(Duration::from_millis(160));
     assert_eq!(r.stats().frames, released, "release should go back to sleep");
+    r.clear_pointer();
+    let exited = wait_for_frame(&r, released);
+    r.clear_pointer();
+    std::thread::sleep(Duration::from_millis(180));
+    assert_eq!(r.stats().frames, exited, "outside screens must return to sleep");
     r.stop();
 }
 
@@ -526,7 +546,11 @@ fn parallax_sleeps_after_easing_and_wakes_again() {
     let settled = r.stats().frames;
     std::thread::sleep(Duration::from_millis(220));
     assert_eq!(r.stats().frames, settled, "parallax should reach exact rest");
+    r.clear_pointer();
+    let cleared = wait_for_frame(&r, settled);
+    std::thread::sleep(Duration::from_millis(180));
+    assert_eq!(r.stats().frames, cleared, "an absent pointer must not keep parallax animating");
     r.set_pointer(0.1, 0.2);
-    wait_for_frame(&r, settled);
+    wait_for_frame(&r, cleared);
     r.stop();
 }

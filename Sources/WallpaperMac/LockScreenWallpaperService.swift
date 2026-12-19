@@ -19,13 +19,15 @@ private enum LockScreenSyncError: LocalizedError {
     }
 }
 
-/// Keeps the system desktop/lock-screen image aligned with the currently
-/// applied wallpaper. The public AppKit API sets an image per NSScreen; macOS
-/// decides whether that image is also used by the lock screen. No private
-/// lock-screen cache or login-window files are modified.
+/// Static desktop images are per display. The optional macOS 26 Aerial
+/// backend has a single system-wide output and its own recovery journal.
 @MainActor
 final class LockScreenWallpaperService: ObservableObject {
-    static let shared = LockScreenWallpaperService()
+    static let shared = LockScreenWallpaperService(
+        defaults: .standard,
+        support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
+        refreshAerial: LockScreenAerial.reloadSystemAerials
+    )
 
     struct Context {
         let items: () -> [WallpaperItem]
@@ -64,41 +66,51 @@ final class LockScreenWallpaperService: ObservableObject {
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
+    @Published private(set) var aerialStatus: String?
     private var context: Context?
+    private let defaults: UserDefaults
+    private let support: URL
+    private let aerial: LockScreenAerial
+    private var enabled: Bool { defaults.bool(forKey: SettingsKey.lockScreenSyncEnabled) }
+    private var usesAerial: Bool {
+        enabled && LockScreenAerial.supported && defaults.bool(forKey: SettingsKey.lockScreenAerialEnabled)
+    }
     private var pendingTasks: [String: Task<Void, Never>] = [:]
-    /// Monotonically increasing per-screen generation. An async task may only
-    /// write if its generation and item are still current when it completes.
-    private var generations: [String: Int] = [:]
+    private var appliedStills: [String: UUID] = [:]
+    private var aerialConflict = false
     private var originalDesktopImages: [String: String]
+    private var originalOptions: [String: [String: NSNumber]]
     private var lastSyncedDesktopImages: [String: String]
-    private var observers: [NSObjectProtocol] = []
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
 
-    private init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults, support: URL, refreshAerial: @escaping () -> Void) {
+        self.defaults = defaults
+        self.support = support
+        aerial = LockScreenAerial(support: support, refresh: refreshAerial)
         originalDesktopImages = defaults.dictionary(forKey: SettingsKey.originalDesktopImages) as? [String: String] ?? [:]
+        originalOptions = defaults.dictionary(forKey: SettingsKey.originalDesktopOptions) as? [String: [String: NSNumber]] ?? [:]
         lastSyncedDesktopImages = defaults.dictionary(forKey: SettingsKey.lastSyncedDesktopImages) as? [String: String] ?? [:]
         let center = NotificationCenter.default
-        observers.append(center.addObserver(
-            forName: .wallpaperMacAppliedWallpaperChanged,
-            object: nil,
-            queue: .main
+        observers.append((center, center.addObserver(
+            forName: .wallpaperMacAppliedWallpaperChanged, object: nil, queue: .main
         ) { [weak self] note in
+            guard let displayID = note.userInfo?["displayID"] as? String,
+                  let itemID = note.userInfo?["itemID"] as? UUID else { return }
             Task { @MainActor [weak self] in
-                guard let self,
-                      let displayID = note.userInfo?["displayID"] as? String,
-                      let itemID = note.userInfo?["itemID"] as? UUID else { return }
-                self.synchronize(itemID: itemID, displayID: displayID)
+                guard let self, self.context?.appliedWallpaperIDs()[displayID] == itemID else { return }
+                self.synchronizeAll(changedDisplay: displayID)
             }
-        })
-        observers.append(center.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.synchronizeAll()
-            }
-        })
+        }))
+        for (source, name) in [(center, NSApplication.didChangeScreenParametersNotification),
+                               (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification)] {
+            observers.append((source, source.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.synchronizeAll() }
+            }))
+        }
+    }
+
+    deinit {
+        for (center, observer) in observers { center.removeObserver(observer) }
     }
 
     func configure(context: Context) {
@@ -106,206 +118,255 @@ final class LockScreenWallpaperService: ObservableObject {
         updatePreference()
     }
 
-    /// Applies the current opt-in setting. Disabling stops future writes and
-    /// invalidates in-flight generations, but leaves the last system image in
-    /// place instead of replacing it with a third-party wallpaper.
     func updatePreference() {
-        let enabled = UserDefaults.standard.object(forKey: SettingsKey.lockScreenSyncEnabled) as? Bool ?? false
-        guard enabled else {
-            for displayID in generations.keys {
-                generations[displayID] = (generations[displayID] ?? 0) + 1
-            }
-            pendingTasks.values.forEach { $0.cancel() }
-            pendingTasks.removeAll()
-            return
-        }
+        cancelPending()
+        errorsByDisplay.removeAll()
+        aerialConflict = false
+        restoreAerial()
+        if usesAerial { _ = restoreStaticImages() }
         synchronizeAll()
     }
 
-    private func synchronizeAll() {
-        guard let context else { return }
+    private func cancelPending() {
+        pendingTasks.values.forEach { $0.cancel() }
+        pendingTasks.removeAll()
+    }
+
+    private func restoreAerial() {
+        aerialStatus = nil
+        do {
+            try aerial.restore()
+        } catch {
+            aerialConflict = true
+            errorsByDisplay["aerial"] = error.localizedDescription
+        }
+    }
+
+    private func pixelSize(_ display: DisplayService.Display) -> CGSize {
+        let screen = display.screen
+        return CGSize(width: screen.frame.width * screen.backingScaleFactor,
+                      height: screen.frame.height * screen.backingScaleFactor)
+    }
+
+    private func aerialTarget() -> (DisplayService.Display, WallpaperItem)? {
+        guard let context else { return nil }
+        // DisplayService retains NSScreen.screens order (menu-bar display first).
+        let applied = context.appliedWallpaperIDs()
         let items = context.items()
         for display in context.displays() {
-            captureOriginalBaseline(for: display)
-            guard let itemID = context.appliedWallpaperIDs()[display.id],
-                  let item = items.first(where: { $0.id == itemID }) else { continue }
-            schedule(item: item, display: display)
+            if let id = applied[display.id], let item = items.first(where: { $0.id == id }) {
+                return (display, item)
+            }
         }
+        return nil
     }
 
-    private func synchronize(itemID: UUID, displayID: String) {
-        guard let context,
-              let item = context.items().first(where: { $0.id == itemID }),
-              let display = context.displays().first(where: { $0.id == displayID }) else { return }
-        schedule(item: item, display: display)
-    }
-
-    private func schedule(item: WallpaperItem, display: DisplayService.Display) {
-        guard UserDefaults.standard.object(forKey: SettingsKey.lockScreenSyncEnabled) as? Bool ?? false else { return }
-        let generation = (generations[display.id] ?? 0) + 1
-        generations[display.id] = generation
-        pendingTasks[display.id]?.cancel()
-        pendingTasks[display.id] = Task { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 400_000_000)
-            } catch {
+    func synchronizeAll(changedDisplay: String? = nil) {
+        guard let context else { return }
+        guard enabled else {
+            if !lastSyncedDesktopImages.isEmpty { _ = restoreStaticImages() }
+            return
+        }
+        if usesAerial {
+            guard !aerialConflict else { return }
+            guard let (display, item) = aerialTarget() else {
+                restoreAerial()
                 return
             }
-            guard let self, !Task.isCancelled else { return }
-            await self.synchronize(item: item, display: display, generation: generation)
-            if self.generations[display.id] == generation {
-                self.pendingTasks[display.id] = nil
+            aerial.schedule(item: item, displayID: display.id, size: pixelSize(display),
+                            force: changedDisplay == display.id, still: { [weak self] in
+                guard let self else { throw CancellationError() }
+                if item.lockScreenOverrideURL != nil || item.type == .image || item.type == .web {
+                    return try await self.stillImage(for: item, display: display)
+                }
+                return nil
+            }, isCurrent: { [weak self] in
+                guard let self, self.usesAerial, let (target, current) = self.aerialTarget() else { return false }
+                return target.id == display.id && current.id == item.id
+            }, report: { [weak self] status, error in
+                self?.aerialStatus = status
+                self?.errorsByDisplay["aerial"] = error?.localizedDescription
+                if error as? AerialSlotStore.Failure == .changed { self?.aerialConflict = true }
+            })
+            return
+        }
+        let applied = context.appliedWallpaperIDs()
+        let items = context.items()
+        let displays = context.displays()
+        let active = Set(displays.map(\.id)).intersection(applied.keys)
+        for id in Set(pendingTasks.keys).subtracting(active) {
+            pendingTasks.removeValue(forKey: id)?.cancel()
+        }
+        _ = restoreStaticImages(excluding: active)
+        for display in displays where changedDisplay == nil || display.id == changedDisplay {
+            guard let id = applied[display.id], let item = items.first(where: { $0.id == id }) else { continue }
+            let key = display.id
+            if changedDisplay == nil, appliedStills[key] == item.id,
+               let last = lastSyncedDesktopImages[key], currentURL(display.screen)?.path == last {
+                continue
+            }
+            pendingTasks[key]?.cancel()
+            pendingTasks[key] = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                guard let self else { return }
+                await self.applyStill(item, to: display)
+                if !Task.isCancelled { self.pendingTasks[key] = nil }
             }
         }
     }
 
-    private func synchronize(item: WallpaperItem, display: DisplayService.Display, generation: Int) async {
-        guard isCurrent(generation: generation, itemID: item.id, displayID: display.id) else { return }
+    private func currentURL(_ screen: NSScreen) -> URL? {
+        if let read = context?.desktopImageURL { return read(screen) }
+        return NSWorkspace.shared.desktopImageURL(for: screen)
+    }
+
+    private func setImage(_ url: URL, for display: DisplayService.Display, restoring: Bool = false) throws {
+        if let write = context?.setDesktopImageURL {
+            try write(url, display.screen)
+            return
+        }
+        let saved = restoring ? originalOptions[display.id] : nil
+        let options: [NSWorkspace.DesktopImageOptionKey: Any] = [
+            .imageScaling: saved?["scaling"] ?? NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
+            .allowClipping: saved?["clipping"] ?? NSNumber(value: true)
+        ]
+        try NSWorkspace.shared.setDesktopImageURL(url, for: display.screen, options: options)
+    }
+
+    private func applyStill(_ item: WallpaperItem, to display: DisplayService.Display) async {
+        let id = display.id
+        func current() -> Bool {
+            !Task.isCancelled && enabled && !usesAerial && context?.appliedWallpaperIDs()[id] == item.id
+                && context?.displays().contains(where: { $0.id == id }) == true
+        }
+        guard current() else { return }
         do {
-            guard let imageURL = try await imageURL(for: item, display: display, generation: generation) else {
-                throw LockScreenSyncError.noStaticImage(item.name)
+            let url: URL
+            if item.lockScreenOverrideURL == nil, item.type == .image || item.type == .scene,
+               let existing = LockScreenResourceResolver.existingImageURL(for: item) {
+                url = existing
+            } else {
+                let image = try await stillImage(for: item, display: display)
+                guard current() else { return }
+                url = snapshotDirectory(for: display).appendingPathComponent("still-\(UUID()).png")
+                try await LockScreenMedia.write(image, to: url)
             }
-            // Enrichment and snapshots are not cancellation-aware. Check the
-            // generation again after they complete so an old item can never
-            // overwrite a newer wallpaper or run after the switch is disabled.
-            guard isCurrent(generation: generation, itemID: item.id, displayID: display.id) else { return }
-            let currentDesktopURL = context?.desktopImageURL?(display.screen)
-                ?? NSWorkspace.shared.desktopImageURL(for: display.screen)
-            if item.type != .web,
-               currentDesktopURL?.standardizedFileURL == imageURL.standardizedFileURL {
-                errorsByDisplay[display.id] = nil
-                lastSyncedDesktopImages[display.id] = imageURL.path
-                persistDesktopImageHistory()
+            guard current() else { removeGeneratedStill(url, for: display); return }
+            let previous = currentURL(display.screen)
+            guard previous?.standardizedFileURL != url.standardizedFileURL else {
+                errorsByDisplay[id] = nil
                 return
             }
-            captureOriginalBaseline(for: display)
-            if let setDesktopImageURL = context?.setDesktopImageURL {
-                try setDesktopImageURL(imageURL, display.screen)
-            } else {
-                try NSWorkspace.shared.setDesktopImageURL(imageURL, for: display.screen, options: [:])
+            // Capture immediately before the first write. Ownership is checked again
+            // on restore, so a later manual change in System Settings always wins.
+            if let previous, previous.path != lastSyncedDesktopImages[id] {
+                originalDesktopImages[id] = previous.path
+                let options = NSWorkspace.shared.desktopImageOptions(for: display.screen) ?? [:]
+                originalOptions[id] = [
+                    "scaling": options[.imageScaling] as? NSNumber,
+                    "clipping": options[.allowClipping] as? NSNumber
+                ].compactMapValues { $0 }
             }
-            guard isCurrent(generation: generation, itemID: item.id, displayID: display.id) else { return }
-            lastSyncedDesktopImages[display.id] = imageURL.path
+            let old = lastSyncedDesktopImages[id]
+            lastSyncedDesktopImages[id] = url.path
             persistDesktopImageHistory()
-            errorsByDisplay[display.id] = nil
+            do { try setImage(url, for: display) } catch {
+                lastSyncedDesktopImages[id] = old
+                persistDesktopImageHistory()
+                removeGeneratedStill(url, for: display)
+                throw error
+            }
+            appliedStills[id] = item.id
+            if let old, old != originalDesktopImages[id] {
+                removeGeneratedStill(URL(fileURLWithPath: old), for: display)
+            }
+            errorsByDisplay[id] = nil
         } catch {
-            guard isCurrent(generation: generation, itemID: item.id, displayID: display.id) else { return }
-            errorsByDisplay[display.id] = "\(display.name)：\(error.localizedDescription)"
-            NSLog("WallpaperMac lock-screen synchronization failed for %@: %@", display.id, error.localizedDescription)
+            if current() { errorsByDisplay[id] = "\(display.name)：\(error.localizedDescription)" }
         }
     }
 
-    private func isCurrent(generation: Int, itemID: UUID, displayID: String) -> Bool {
-        guard generations[displayID] == generation,
-              let context,
-              context.appliedWallpaperIDs()[displayID] == itemID else { return false }
-        return UserDefaults.standard.object(forKey: SettingsKey.lockScreenSyncEnabled) as? Bool ?? false
-    }
-
-    private func imageURL(for item: WallpaperItem, display: DisplayService.Display, generation: Int) async throws -> URL? {
-        // A user-selected override always wins, including for web wallpapers.
-        if let override = item.lockScreenOverrideURL,
-           FileManager.default.fileExists(atPath: override.path) {
-            return override
+    private func stillImage(for item: WallpaperItem, display: DisplayService.Display) async throws -> CGImage {
+        if let override = item.lockScreenOverrideURL {
+            guard let image = await LockScreenMedia.read(override) else { throw LockScreenSyncError.noStaticImage(item.name) }
+            return image
         }
-        // Web without an override always prefers the live page over an old
-        // library thumbnail.
-        if item.type != .web,
-           let existing = LockScreenResourceResolver.existingImageURL(for: item) {
-            return existing
-        }
-        switch item.type {
-        case .image:
-            return nil
-        case .video:
-            guard let libraryURL = context?.libraryURL(),
-                  let enriched = await WallpaperResourceMetadataService.enrich(item: item, libraryURL: libraryURL) else {
-                return nil
-            }
-            return LockScreenResourceResolver.existingImageURL(for: enriched)
-        case .scene:
-            guard let libraryURL = context?.libraryURL(),
-                  let enriched = await WallpaperResourceMetadataService.enrich(item: item, libraryURL: libraryURL) else {
-                return nil
-            }
-            return LockScreenResourceResolver.existingImageURL(for: enriched)
-        case .web:
-            guard let context,
-                  let image = try await context.snapshot(display.id),
-                  let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  let data = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else {
+        if item.type == .web {
+            guard let image = try await context?.snapshot(display.id),
+                  let frame = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
                 throw LockScreenSyncError.snapshotUnavailable(item.name)
             }
-            let directory = try snapshotDirectory(for: display)
-            // A new path for every generation is intentional: AppKit caches
-            // the image by URL, so replacing bytes at the old path would not
-            // reliably refresh the system desktop/lock-screen image.
-            let filename = LockScreenResourceResolver.snapshotFilename(for: item)
-                .replacingOccurrences(of: ".png", with: "-g\(generation).png")
-            let url = directory.appendingPathComponent(filename)
-            try data.write(to: url, options: .atomic)
-            return url
+            return frame
         }
-    }
-
-    private func captureOriginalBaseline(for display: DisplayService.Display) {
-        guard let current = context?.desktopImageURL?(display.screen)?.path
-            ?? NSWorkspace.shared.desktopImageURL(for: display.screen)?.path else { return }
-        // If the current image is our previous synchronized image, retain the
-        // older baseline. If the user changed it while sync was disabled, that
-        // new image becomes the thing to restore on quit.
-        if lastSyncedDesktopImages[display.id] == current { return }
-        guard originalDesktopImages[display.id] != current else { return }
-        originalDesktopImages[display.id] = current
-        persistDesktopImageHistory()
+        if item.type == .video,
+           let frame = try? await LockScreenMedia.videoFrame(item.playbackURL ?? item.sourceURL, size: pixelSize(display)) {
+            return frame
+        }
+        var source = LockScreenResourceResolver.existingImageURL(for: item)
+        if source == nil, let library = context?.libraryURL(),
+           let enriched = await WallpaperResourceMetadataService.enrich(item: item, libraryURL: library) {
+            source = LockScreenResourceResolver.existingImageURL(for: enriched)
+        }
+        guard let source, let image = await LockScreenMedia.read(source) else {
+            throw LockScreenSyncError.noStaticImage(item.name)
+        }
+        return image
     }
 
     private func persistDesktopImageHistory() {
-        let defaults = UserDefaults.standard
         defaults.set(originalDesktopImages, forKey: SettingsKey.originalDesktopImages)
+        defaults.set(originalOptions, forKey: SettingsKey.originalDesktopOptions)
         defaults.set(lastSyncedDesktopImages, forKey: SettingsKey.lastSyncedDesktopImages)
     }
 
-    /// Restores the per-screen images captured before synchronization. Called
-    /// synchronously by AppDelegate before the process exits. The run loop is
-    /// given a short chance to deliver AppKit's asynchronous image update.
     @discardableResult
     func restoreOriginalWallpapers() -> Int {
-        guard let context else { return 0 }
+        cancelPending()
+        restoreAerial()
+        let count = restoreStaticImages()
+        context = nil // Do not reschedule from AppKit notifications during termination.
+        return count
+    }
+
+    private func restoreStaticImages(excluding active: Set<String> = []) -> Int {
+        guard !lastSyncedDesktopImages.isEmpty, let context else { return 0 }
         var restored = 0
-        for (displayID, path) in originalDesktopImages {
-            guard let display = context.displays().first(where: { $0.id == displayID }) else { continue }
-            let url = URL(fileURLWithPath: path)
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            let currentURL = context.desktopImageURL?(display.screen)
-                ?? NSWorkspace.shared.desktopImageURL(for: display.screen)
-            if currentURL?.standardizedFileURL != url.standardizedFileURL {
+        for display in context.displays() where !active.contains(display.id) {
+            let id = display.id
+            guard let synced = lastSyncedDesktopImages[id], let current = currentURL(display.screen) else { continue }
+            if current.standardizedFileURL == URL(fileURLWithPath: synced).standardizedFileURL {
+                guard let path = originalDesktopImages[id], FileManager.default.fileExists(atPath: path) else {
+                    errorsByDisplay[id] = "\(display.name)：未找到原桌面图片，已保留恢复记录。"
+                    continue
+                }
                 do {
-                    if let setDesktopImageURL = context.setDesktopImageURL {
-                        try setDesktopImageURL(url, display.screen)
-                    } else {
-                        try NSWorkspace.shared.setDesktopImageURL(url, for: display.screen, options: [:])
-                    }
+                    try setImage(URL(fileURLWithPath: path), for: display, restoring: true)
                     restored += 1
                 } catch {
-                    NSLog("WallpaperMac failed to restore wallpaper for %@: %@", displayID, error.localizedDescription)
+                    errorsByDisplay[id] = "\(display.name)：\(error.localizedDescription)"
+                    continue
                 }
             }
+            removeGeneratedStill(URL(fileURLWithPath: synced), for: display)
+            appliedStills[id] = nil
+            lastSyncedDesktopImages[id] = nil
+            originalDesktopImages[id] = nil
+            originalOptions[id] = nil
+            errorsByDisplay[id] = nil
         }
-        lastSyncedDesktopImages.removeAll()
         persistDesktopImageHistory()
         return restored
     }
 
-    private func snapshotDirectory(for display: DisplayService.Display) throws -> URL {
-        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        let safeDisplayID = display.id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
-        let directory = applicationSupport
-            .appendingPathComponent("WallpaperMac", isDirectory: true)
-            .appendingPathComponent("LockScreen", isDirectory: true)
-            .appendingPathComponent(safeDisplayID, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
+    private func snapshotDirectory(for display: DisplayService.Display) -> URL {
+        let safeID = display.id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        return support.appendingPathComponent("WallpaperMac/LockScreen/\(safeID)", isDirectory: true)
+    }
+
+    private func removeGeneratedStill(_ url: URL, for display: DisplayService.Display) {
+        guard url.deletingLastPathComponent().standardizedFileURL == snapshotDirectory(for: display).standardizedFileURL,
+              url.pathExtension == "png", url.lastPathComponent.hasPrefix("still-"),
+              UUID(uuidString: String(url.deletingPathExtension().lastPathComponent.dropFirst(6))) != nil else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 }

@@ -9,6 +9,7 @@ public enum WallpaperLibraryQueryDestination: Equatable, Sendable {
     case web
     case favorites
     case recent
+    case ungrouped(knownGroupIDs: Set<UUID>)
     case group(UUID)
     case displaysOverview
     case display(String)
@@ -89,6 +90,8 @@ public enum WallpaperLibraryQuery {
                 matchesDestination = assignmentsByDisplay[displayID] == item.id
             case .recent:
                 matchesDestination = item.lastUsedAt != nil
+            case .ungrouped(let ids):
+                matchesDestination = item.isUngrouped(in: ids)
             case .group(let groupID):
                 matchesDestination = item.groupID == groupID
             case .images:

@@ -9,6 +9,20 @@ struct LockScreenPreviewView: View {
     @ObservedObject var model: LibraryViewModel
     let item: WallpaperItem
     @State private var image: NSImage?
+    @AppStorage(SettingsKey.lockScreenSyncEnabled) private var syncEnabled = false
+    @AppStorage(SettingsKey.lockScreenAerialEnabled) private var aerialEnabled = false
+
+    private var caption: String {
+        if item.lockScreenOverrideURL != nil { return "使用自定义锁屏图片" }
+        if syncEnabled && aerialEnabled && LockScreenAerial.supported {
+            switch item.type {
+            case .scene: return "动态锁屏会录制 10 秒场景循环，此处显示静态预览"
+            case .video: return "动态锁屏将静音播放视频，此处显示静态预览"
+            case .image, .web: break
+            }
+        }
+        return "由应用根据当前壁纸生成"
+    }
 
     private var taskID: String {
         [
@@ -54,7 +68,7 @@ struct LockScreenPreviewView: View {
                         .buttonStyle(QuietButtonStyle(compact: true))
                 }
             }
-            Text(item.lockScreenOverrideURL == nil ? "由应用根据当前壁纸生成" : "使用自定义锁屏图片")
+            Text(caption)
                 .font(AppTheme.Typography.micro)
                 .foregroundStyle(AppTheme.Palette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)

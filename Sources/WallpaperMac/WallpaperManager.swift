@@ -167,7 +167,6 @@ final class WallpaperManager: ObservableObject {
             let item = assignments[displayID]?.wallpaperID.flatMap { queueItems[$0] }
             controller.setMuted(policy.isMuted)
             controller.setFitMode(item?.effectiveFitMode(global: policy.fitMode) ?? policy.fitMode)
-            controller.setWebInteractionEnabled(policy.webWallpaperInteractionEnabled)
             playbackStates[displayID] = controller.playbackState
         }
         refreshSystemSuspension()
@@ -1176,6 +1175,10 @@ final class WallpaperManager: ObservableObject {
               controller.updateSceneProperties(item, policy: policy) else { return false }
         playbackPolicy = policy
         queueItems[item.id] = item
+        NotificationCenter.default.post(
+            name: .wallpaperMacAppliedWallpaperChanged, object: nil,
+            userInfo: ["displayID": displayID, "itemID": item.id]
+        )
         return true
     }
 
@@ -1210,7 +1213,10 @@ final class WallpaperManager: ObservableObject {
                 onVideoDurationChanged: { [weak self] duration in
                     self?.videoDurationDidChange(for: displayID, session: session, duration: duration)
                 },
-                initialSystemSuspended: suspended
+                initialSystemSuspended: suspended,
+                onWebContentReady: { [weak self] in
+                    self?.webContentDidFinish(for: displayID, session: session)
+                }
             )
             replacement.setSystemSuspended(suspended, reloadWebContentOnResume: false)
             if suspended {
@@ -1222,6 +1228,10 @@ final class WallpaperManager: ObservableObject {
             controllers[displayID] = replacement
             playbackStates[displayID] = replacement.playbackState
             replacement.window?.orderFrontRegardless()
+            NotificationCenter.default.post(
+                name: .wallpaperMacAppliedWallpaperChanged, object: nil,
+                userInfo: ["displayID": displayID, "itemID": wallpaper.id]
+            )
             // Reload replaces the player entirely. Reconcile all timers for
             // the live queue state instead of arming a paused queue.
             reconcileScheduling(for: displayID)
@@ -1760,6 +1770,16 @@ final class WallpaperManager: ObservableObject {
     private func durationForCurrentSession(displayID: String, itemID: UUID) -> Double? {
         if let duration = sessionDurations[displayID] { return duration }
         return Self.validDuration(queueItems[itemID]?.metadata?.durationSeconds)
+    }
+
+    /// Update every presentation of this item and its future queue entries
+    /// without replacing the web view or restarting a queue timer.
+    func updateWebInteraction(for item: WallpaperItem) {
+        guard item.type == .web else { return }
+        queueItems[item.id] = item
+        for (displayID, itemID) in appliedWallpaperIDs where itemID == item.id {
+            controllers[displayID]?.setWebInteractionEnabled(item.allowsWebInteraction)
+        }
     }
 
     /// Applies a persisted fit-mode change without replacing the active player

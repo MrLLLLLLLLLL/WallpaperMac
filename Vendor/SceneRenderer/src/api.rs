@@ -95,6 +95,13 @@ pub struct Renderer {
     pointer: Arc<Mutex<Pointer>>,
 }
 
+// Keep the reveal mask fully outside the viewport without moving the camera.
+const OUTSIDE: [f32; 2] = [-4.0, -4.0];
+
+fn parallax_target(position: [f32; 2]) -> [f32; 2] {
+    if position == OUTSIDE { [0.5, 0.5] } else { position }
+}
+
 /// Pointer in 0...1 screen coordinates (origin top-left) and the left button.
 #[derive(Debug, Clone)]
 struct Pointer {
@@ -116,6 +123,14 @@ impl Default for Pointer {
 }
 
 impl Pointer {
+    fn leave(&mut self) {
+        self.pos = OUTSIDE;
+        // Drop unsampled clicks. If a script saw the press, it must see a
+        // release outside even when the pointer re-enters before the next tick.
+        self.buttons.clear();
+        self.button(false);
+    }
+
     fn button(&mut self, down: bool) {
         let last = self.buttons.back().map_or(self.down, |(_, value)| *value);
         if last != down {
@@ -377,6 +392,17 @@ impl Renderer {
         }
     }
 
+    /// The cursor left this renderer's display. Release any drag and retire the mask.
+    pub fn clear_pointer(&self) {
+        let wake = self.pointer.lock().is_ok_and(|mut pointer| {
+            pointer.leave();
+            std::mem::take(&mut pointer.wake_on_move)
+        });
+        if wake {
+            self.send(Command::Wake);
+        }
+    }
+
     /// Left button pressed on the desktop, for scripts that react to clicks and drags.
     pub fn set_pointer_down(&self, down: bool) {
         if let Ok(mut pointer) = self.pointer.lock() {
@@ -493,7 +519,7 @@ fn run(
                     || !p.buttons.is_empty()
                     || s.demand == FrameDemand::Continuous
                     || (s.demand != FrameDemand::Still && s.sampled_pointer != p.pos)
-                    || (s.demand == FrameDemand::Parallax && s.parallax != p.pos));
+                    || (s.demand == FrameDemand::Parallax && s.parallax != parallax_target(p.pos)));
             p.wake_on_move = active && !drawing && s.demand != FrameDemand::Still;
             drawing
         });
@@ -699,7 +725,11 @@ impl Loop {
         } else {
             dt
         };
-        ease_pointer(&mut self.parallax, position, step, delay);
+        if position == OUTSIDE {
+            self.parallax = parallax_target(position);
+        } else {
+            ease_pointer(&mut self.parallax, position, step, delay);
+        }
         let input = FrameInput {
             time: self.time,
             frame_time: dt,
@@ -810,7 +840,7 @@ impl Loop {
                 // Centred unless someone set a pointer.
                 pointer: position,
                 pointer_down: down,
-                parallax: position,
+                parallax: parallax_target(position),
             };
             self.engine.encode(&cb, &target, input)?;
             cb.commit();
@@ -849,7 +879,23 @@ fn ease_pointer(pos: &mut [f32; 2], goal: [f32; 2], dt: f32, delay: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::ease_pointer;
+    use super::{ease_pointer, parallax_target, Pointer, OUTSIDE};
+
+    #[test]
+    fn leaving_cancels_pending_clicks_and_releases_drags_before_reentry() {
+        let mut p = Pointer::default();
+        p.button(true);
+        p.leave();
+        assert_eq!(p.sample(), (OUTSIDE, false));
+        assert_eq!(parallax_target(p.pos), [0.5, 0.5]);
+        p.pos = [0.98, 0.25];
+        p.button(true);
+        assert!(p.sample().1);
+        p.leave();
+        p.pos = [0.8, 0.4];
+        assert_eq!(p.sample(), (OUTSIDE, false));
+        assert_eq!(p.sample(), ([0.8, 0.4], false));
+    }
 
     #[test]
     fn parallax_eases_and_reaches_exact_rest() {

@@ -798,6 +798,22 @@ public final class WallpaperStore {
         return currentItems[index]
     }
 
+    /// Change only this field on the latest index row, not a stale inspector snapshot.
+    @discardableResult
+    public func updateWebInteraction(id: UUID, enabled: Bool) throws -> WallpaperItem {
+        var currentItems = try items()
+        guard let index = currentItems.firstIndex(where: { $0.id == id }) else {
+            throw WallpaperStoreError.itemNotFound(id)
+        }
+        guard currentItems[index].type == .web else {
+            throw WallpaperStoreError.unsupportedSource(currentItems[index].sourceURL)
+        }
+        guard currentItems[index].webInteractionEnabled != enabled else { return currentItems[index] }
+        currentItems[index].webInteractionEnabled = enabled
+        try save(currentItems)
+        return currentItems[index]
+    }
+
     /// Changes only the user-selected lock-screen override, preserving all
     /// concurrent metadata/favorite/import edits.
     @discardableResult
@@ -1246,7 +1262,7 @@ public final class WallpaperStore {
     }
 
     @discardableResult
-    public func refreshAllAvailability() throws -> [WallpaperItem] {
+    public func refreshAllAvailability(legacyWebInteractionEnabled: Bool = false) throws -> [WallpaperItem] {
         var currentItems = try items()
         try migrateLegacyManagedAssetsIfNeeded(&currentItems)
         let hasAmbiguousPaths = currentItems.contains {
@@ -1260,6 +1276,10 @@ public final class WallpaperStore {
         var didChange = false
         for item in currentItems {
             var updated = item
+            // Migrate each pre-existing web item once, in the same atomic index write.
+            if item.type == .web, item.webInteractionEnabled == nil {
+                updated.webInteractionEnabled = legacyWebInteractionEnabled
+            }
             try refreshVideoPlaybackURL(for: &updated)
             updated.availability = availability(for: updated)
             didChange = didChange || updated != item

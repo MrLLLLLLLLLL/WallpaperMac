@@ -61,7 +61,6 @@ wm_state_guard_restore() {
             WallpaperMac.fitMode \
             WallpaperMac.loops \
             WallpaperMac.muted \
-            WallpaperMac.webWallpaperInteractionEnabled \
             WallpaperMac.storageMode \
             WallpaperMac.autoCheckUpdates \
             WallpaperMac.autoInstallUpdates \
@@ -69,6 +68,8 @@ wm_state_guard_restore() {
             WallpaperMac.automaticUpdateBlockedVersion \
             WallpaperMac.hideHiddenHotKey \
             WallpaperMac.lockScreenSyncEnabled \
+            WallpaperMac.lockScreenAerialEnabled \
+            WallpaperMac.originalDesktopOptions \
             WallpaperMac.originalDesktopImages \
             WallpaperMac.lastSyncedDesktopImages; do
             defaults delete com.wallpaper.mac "$key" >/dev/null 2>&1 || true

@@ -4,14 +4,14 @@ import Combine
 import SwiftUI
 import WallpaperMacCore
 
-/// Routes only empty-desktop left clicks to scenes. The scene stays below Finder's icons;
-/// consuming the original event prevents Dock's click-to-reveal-desktop gesture.
+/// Basic pointer tracking is passive. Optional Accessibility access lets us
+/// consume left clicks on the empty desktop without intercepting Finder icons.
 final class SceneDesktopInteraction: ObservableObject {
     static let shared = SceneDesktopInteraction()
 
     @Published private(set) var hasPermission = AXIsProcessTrusted()
     @Published private(set) var isEventTapRunning = false
-    @Published private(set) var isWaitingForAuthorization = false
+    @Published private var isWaitingForAuthorization = false
     private struct PointerSample {
         var location: NSPoint?
         var count = 0
@@ -97,7 +97,7 @@ final class SceneDesktopInteraction: ObservableObject {
     }
 
     private func updatePermissionPolling() {
-        let needed = settingsPanelObservers > 0 || hasActiveSceneInput || isWaitingForAuthorization
+        let needed = settingsPanelObservers > 0 || hasActiveSceneInput
         if needed, permissionPollTimer == nil {
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.pollPermissionAndTapHealth()
@@ -127,49 +127,42 @@ final class SceneDesktopInteraction: ObservableObject {
         }
     }
 
-    /// Actively verifies Accessibility and event-tap creation for this running binary.
-    /// When verification fails, re-prompts for authorization and opens System Settings.
-    @discardableResult
-    func verifyPermission(promptIfNeeded: Bool = true) -> Bool {
-        let trusted = AXIsProcessTrusted()
-        if !trusted {
-            guard promptIfNeeded else {
-                refresh()
-                return false
-            }
-            isWaitingForAuthorization = true
-            lastVerificationNote = nil
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-            openAccessibilitySettings()
+    /// Verification must not initiate a permission request, even if access was just revoked.
+    fileprivate func verifyPermission() {
+        guard AXIsProcessTrusted() else {
             refresh()
-            updatePermissionPolling()
-            return false
+            return
         }
-
-        isWaitingForAuthorization = false
         guard probeEventTap() else {
-            lastVerificationNote = "系统列表中虽有记录，但当前 App 无法创建事件监听（重新编译或签名变化后旧授权会失效）。请点击“重新申请授权”。"
+            lastVerificationNote = "暂时无法启用桌面空白处的点击识别。基础鼠标交互不受影响，可按需重新申请授权。"
             stopEventTap()
             refresh()
-            return false
+            return
         }
         lastVerificationNote = nil
         refresh()
-        return true
     }
 
-    func requestPermission() {
-        _ = verifyPermission(promptIfNeeded: true)
+    /// Only the explicit apply button and confirmed reset may ask macOS for access.
+    fileprivate func requestPermission() {
+        guard !AXIsProcessTrusted() else {
+            refresh()
+            return
+        }
+        isWaitingForAuthorization = true
+        lastVerificationNote = nil
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        openAccessibilitySettings()
+        refresh()
     }
 
     /// Clears WallpaperMac's stale Accessibility record (e.g. after an ad-hoc rebuild changed
     /// the binary hash) so macOS shows the authorization prompt again, then re-requests it.
-    func resetAuthorizationAndReprompt() {
+    fileprivate func resetAuthorizationAndReprompt() {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.wallpaper.mac"
         isWaitingForAuthorization = true
         lastVerificationNote = nil
-        updatePermissionPolling()
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
@@ -183,17 +176,12 @@ final class SceneDesktopInteraction: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 guard let self else { return }
                 if !self.consumesGesture { self.stopEventTap() }
-                self.hasPermission = AXIsProcessTrusted()
-                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-                _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-                self.openAccessibilitySettings()
-                self.refresh()
-                self.updatePermissionPolling()
+                self.requestPermission()
             }
         }
     }
 
-    func openAccessibilitySettings() {
+    fileprivate func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -216,6 +204,8 @@ final class SceneDesktopInteraction: ObservableObject {
         hasPermission = AXIsProcessTrusted()
         if hasPermission {
             isWaitingForAuthorization = false
+        } else {
+            lastVerificationNote = nil
         }
         let active = hasActiveSceneInput
         guard active else {
@@ -270,7 +260,7 @@ final class SceneDesktopInteraction: ObservableObject {
 
     private func stop() {
         stopPointerMonitors()
-        draggingView?.receiveSceneDesktopPointer(NSEvent.mouseLocation, down: false)
+        draggingView?.clearSceneDesktopPointer()
         draggingView = nil
         // Keep suppressing an already consumed mouse-down's matching up if a scene is
         // replaced during a drag; never send an orphan mouse-up to Finder.
@@ -309,14 +299,7 @@ final class SceneDesktopInteraction: ObservableObject {
             // Never forward clicks on our own controls to the wallpaper. A drag that
             // began outside this app can, however, end over one of our windows.
             let point = NSEvent.mouseLocation
-            if event.type == .leftMouseUp {
-                self?.finishMonitoredPress(at: point)
-            }
-            if !(event.window is WallpaperWindow) && (event.type == .mouseMoved || event.type == .leftMouseDragged) {
-                self?.updatePointer(at: point)
-            } else {
-                self?.recordPointer(point)
-            }
+            self?.updatePointer(at: point, down: event.type == .leftMouseUp ? false : nil)
             return event
         }
     }
@@ -336,9 +319,10 @@ final class SceneDesktopInteraction: ObservableObject {
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let cgPoint = event.location
-        let top = CGDisplayBounds(CGMainDisplayID()).height
-        let point = NSPoint(x: cgPoint.x, y: top - cgPoint.y)
-        if type != .mouseMoved { recordPointer(point) }
+        // Only the origin conversion uses the primary display. Hit testing is
+        // against each window's own frame, including negative and offset origins.
+        let point = NSPoint(x: cgPoint.x, y: CGDisplayBounds(CGMainDisplayID()).maxY - cgPoint.y)
+        let hovered = updatePointer(at: point)
         if type == .leftMouseUp, consumesGesture {
             draggingView?.receiveSceneDesktopPointer(point, down: false)
             draggingView = nil
@@ -347,33 +331,33 @@ final class SceneDesktopInteraction: ObservableObject {
             diagnose("consumed left up")
             return true
         }
-        if type == .leftMouseDragged, consumesGesture {
-            draggingView?.receiveSceneDesktopPointer(point)
-            return true
-        }
-        if type == .mouseMoved {
-            updatePointer(at: point)
-            return false
-        }
-        guard type == .leftMouseDown else { return false }
-        return routeLeftMouseDown(event, quartzPoint: cgPoint, appKitPoint: point)
+        if type == .leftMouseDragged { return consumesGesture }
+        guard type == .leftMouseDown, let hovered else { return false }
+        return routeLeftMouseDown(event, to: hovered, quartzPoint: cgPoint, appKitPoint: point)
     }
 
-    private func updatePointer(at point: NSPoint, down: Bool? = nil) {
-        let candidates = views.allObjects.filter {
-            $0.acceptsSceneDesktopInput && $0.window?.isVisible == true
-                && $0.window?.frame.contains(point) == true
+    /// The desktop sits behind Finder. Tracking areas alone do not reliably deliver
+    /// mouseExited, so each input path also tells the previous screen about the exit.
+    @discardableResult
+    func updatePointer(at point: NSPoint, down: Bool? = nil) -> WallpaperContentView? {
+        var hovered: WallpaperContentView?
+        for view in views.allObjects {
+            if view.receiveSceneDesktopPointer(point) {
+                if hovered == nil { hovered = view }
+            } else {
+                if draggingView === view { draggingView = nil }
+                if monitoredPressView === view { monitoredPressView = nil }
+            }
         }
-        // In fallback mode the release may occur on a different display. Pair
-        // it with the original press even when that display no longer contains the cursor.
+        // Never transfer a held button across displays. Keep consuming the matching
+        // up for a captured desktop gesture even after releasing the old renderer.
         if down != nil { finishMonitoredPress(at: point) }
         if down == true {
-            monitoredPressView = candidates.first
-            monitoredPressView?.receiveSceneDesktopPointer(point, down: true)
-        } else {
-            candidates.forEach { $0.receiveSceneDesktopPointer(point) }
+            monitoredPressView = hovered
+            hovered?.receiveSceneDesktopPointer(point, down: true)
         }
         recordPointer(point)
+        return hovered
     }
 
     private func recordPointer(_ point: NSPoint) {
@@ -384,17 +368,10 @@ final class SceneDesktopInteraction: ObservableObject {
 
     private func routeLeftMouseDown(
         _ event: CGEvent,
+        to view: WallpaperContentView,
         quartzPoint cgPoint: CGPoint,
         appKitPoint point: NSPoint
     ) -> Bool {
-        let candidates = views.allObjects.filter {
-            $0.acceptsSceneDesktopInput && $0.window?.isVisible == true
-                && $0.window?.frame.contains(point) == true
-        }
-        guard let view = candidates.first else {
-            diagnose("passed left down: no active scene at \(cgPoint)")
-            return false
-        }
         guard event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty,
               isEmptyDesktop(at: cgPoint, sceneWindow: view.window) else { return false }
         consumesGesture = true
@@ -460,21 +437,20 @@ struct SceneInteractionPermissionView: View {
     @ObservedObject private var interaction = SceneDesktopInteraction.shared
     @State private var isResetConfirmationPresented = false
 
-    private var state: ScenePermissionState { interaction.permissionSnapshot.state }
-
-    private var statusColor: Color {
+    private func statusColor(for state: ScenePermissionState) -> Color {
         switch state {
         case .authorizedIdle, .authorizedActive: return AppTheme.Palette.applied
-        case .unauthorized, .awaitingAuthorization: return AppTheme.Palette.warning
-        case .eventTapUnavailable: return AppTheme.Palette.danger
+        case .unauthorized, .awaitingAuthorization: return AppTheme.Palette.textTertiary
+        case .eventTapUnavailable: return AppTheme.Palette.warning
         }
     }
 
     var body: some View {
+        let state = interaction.permissionSnapshot.state
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 Circle()
-                    .fill(statusColor)
+                    .fill(statusColor(for: state))
                     .frame(width: 8, height: 8)
                     .padding(.top, 5)
                 VStack(alignment: .leading, spacing: 3) {
@@ -487,31 +463,28 @@ struct SceneInteractionPermissionView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                if interaction.isWaitingForAuthorization && !interaction.hasPermission {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(.top, 2)
-                }
             }
 
-            if let note = interaction.lastVerificationNote {
+            if let note = interaction.lastVerificationNote, state != .eventTapUnavailable {
                 Text(note)
                     .font(AppTheme.Typography.micro)
-                    .foregroundStyle(AppTheme.Palette.danger)
+                    .foregroundStyle(AppTheme.Palette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
-                Button("验证权限") { interaction.verifyPermission() }
-                    .buttonStyle(QuietButtonStyle(
-                        compact: true,
-                        tone: state.needsAuthorizationAction ? AppTheme.Palette.accent : AppTheme.Palette.textSecondary
-                    ))
-                if state.needsAuthorizationAction {
+                if interaction.hasPermission {
+                    Button("验证权限") { interaction.verifyPermission() }
+                        .buttonStyle(QuietButtonStyle(compact: true))
+                }
+                if state == .unauthorized {
+                    Button("申请授权…") { interaction.requestPermission() }
+                        .buttonStyle(QuietButtonStyle(compact: true))
+                } else if state.needsAuthorizationAction || interaction.lastVerificationNote != nil {
                     Button("重新申请授权…") { isResetConfirmationPresented = true }
                         .buttonStyle(QuietButtonStyle(compact: true))
                 }
-                Button("打开辅助功能设置") { interaction.openAccessibilitySettings() }
+                Button("打开系统设置") { interaction.openAccessibilitySettings() }
                     .buttonStyle(QuietButtonStyle(compact: true))
                 Spacer(minLength: 0)
             }
@@ -548,7 +521,7 @@ struct SceneInteractionPermissionView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("重新编译或替换 App 后，系统设置里的旧签名授权会失效且不再自动弹窗。此操作仅清除 WallpaperMac 的辅助功能授权记录（不影响音频、文件访问权限或其他应用），随后 macOS 会重新弹出授权申请。")
+            Text("这会清除 WallpaperMac 的辅助功能授权记录并重新申请，不影响其他权限或应用。取消后仍可使用基础鼠标交互。")
         }
     }
 }

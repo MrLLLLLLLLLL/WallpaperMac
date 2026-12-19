@@ -17,14 +17,14 @@ func testLibraryQueryMatchesPreviousFilteringRules() throws {
             createdAt: Date(timeIntervalSince1970: TimeInterval(index % 4)),
             lastUsedAt: index.isMultiple(of: 2) ? Date(timeIntervalSince1970: TimeInterval(index % 3)) : nil,
             isFavorite: index.isMultiple(of: 2),
-            groupID: groupIDs[index % groupIDs.count]
+            groupID: index.isMultiple(of: 4) ? nil : groupIDs[index % groupIDs.count]
         )
     }
     let appliedIDs: Set<UUID> = [items[1].id, items[6].id, items[9].id]
     let assignments = ["display-A": items[2].id, "display-B": items[9].id]
     let destinations: [WallpaperLibraryQueryDestination] = [
         .workshop, .all, .images, .videos, .scenes, .web, .favorites, .recent,
-        .group(groupIDs[1]), .displaysOverview, .display("display-A"), .queue(UUID())
+        .ungrouped(knownGroupIDs: Set(groupIDs.prefix(2))), .group(groupIDs[1]), .displaysOverview, .display("display-A"), .queue(UUID())
     ]
     let searches = ["", "a", "海"]
     let tags: [Set<String>] = [[], ["NATURE"], [" anime ", "Nature"], [" "]]
@@ -56,6 +56,8 @@ func testLibraryQueryMatchesPreviousFilteringRules() throws {
                                         matchesDestination = assignments.first(where: { $0.key == displayID })?.value == item.id
                                     case .recent:
                                         matchesDestination = item.lastUsedAt != nil
+                                    case .ungrouped(let ids):
+                                        matchesDestination = !(item.groupID.map(ids.contains) ?? false)
                                     case .group(let groupID):
                                         matchesDestination = item.groupID == groupID
                                     case .images: matchesDestination = item.type == .image
@@ -140,4 +142,19 @@ func testThumbnailCacheDownsamplesAndInvalidatesChangedFiles() throws {
         let broken = await cache.image(at: imageURL, targetPixelSize: CGSize(width: 48, height: 32))
         try expect(broken == nil, "invalid files never reuse an earlier bitmap")
     }
+}
+
+func testScenePointerCrossesDisplayEdges() throws {
+    let left = CGRect(x: -1600, y: -200, width: 1600, height: 900)
+    let right = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    let above = CGRect(x: 0, y: 1080, width: 1920, height: 1080)
+    let seam = CGPoint(x: 0, y: 540)
+    try expect(ScenePointer.normalized(seam, in: left) == nil, "exit left display")
+    try expect(ScenePointer.normalized(seam, in: right), equals: CGPoint(x: 0, y: 0.5), "enter right display")
+    let verticalSeam = CGPoint(x: 960, y: 1080)
+    try expect(ScenePointer.normalized(verticalSeam, in: above) == nil, "exit upper display")
+    try expect(ScenePointer.normalized(verticalSeam, in: right), equals: CGPoint(x: 0.5, y: 0), "top edge")
+    try expect(ScenePointer.normalized(CGPoint(x: -800, y: 250), in: left), equals: CGPoint(x: 0.5, y: 0.5), "offset display")
+    try expect(ScenePointer.normalized(CGPoint(x: 16, y: -15), in: right) == nil, "gap must not clamp")
+    try expect(ScenePointer.normalized(.zero, in: .zero) == nil, "disconnected display")
 }

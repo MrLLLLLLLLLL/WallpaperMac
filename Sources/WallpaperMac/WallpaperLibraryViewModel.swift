@@ -41,6 +41,7 @@ final class LibraryViewModel: ObservableObject {
         didSet { invalidateLibraryQuery() }
     }
     @Published private(set) var visibleWallpapers: [WallpaperItem] = []
+    @Published private(set) var pendingWebInteractions: [UUID: Bool] = [:]
     @Published private(set) var currentPage = 1
     @Published private(set) var pageSize = WallpaperLibraryPagination.defaultPageSize
     @Published private(set) var groups: [WallpaperGroup] = []
@@ -185,7 +186,7 @@ final class LibraryViewModel: ObservableObject {
         let state = currentDisplayQueryState()
         let filtered = WallpaperLibraryQuery.evaluate(
             items: wallpapers,
-            destination: destination.libraryQueryDestination,
+            destination: destination.libraryQueryDestination(groups: groups),
             searchText: searchText,
             selectedType: selectedType,
             statusFilter: statusFilter,
@@ -302,8 +303,7 @@ final class LibraryViewModel: ObservableObject {
             loops: defaults.object(forKey: SettingsKey.loops) as? Bool ?? true,
             pauseOnBattery: defaults.object(forKey: SettingsKey.pauseOnBattery) as? Bool ?? false,
             pauseInFullScreenApps: defaults.object(forKey: SettingsKey.pauseInFullScreen) as? Bool ?? false,
-            fitMode: WallpaperFitMode(rawValue: defaults.string(forKey: SettingsKey.fitMode) ?? "") ?? .fill,
-            webWallpaperInteractionEnabled: defaults.object(forKey: SettingsKey.webWallpaperInteractionEnabled) as? Bool ?? false
+            fitMode: WallpaperFitMode(rawValue: defaults.string(forKey: SettingsKey.fitMode) ?? "") ?? .fill
         )
         wallpaperManager.configure(store: store, policy: playbackPolicy)
         settingsObserver = NotificationCenter.default.addObserver(
@@ -375,6 +375,15 @@ final class LibraryViewModel: ObservableObject {
                 self?.normalizeDestinationForConnectedDisplays()
                 self?.objectWillChange.send()
             }
+            .store(in: &observationCancellables)
+        // A clear, disconnect or hidden-library switch can remove an applied item
+        // without another wallpaper being presented in its place.
+        wallpaperManager.$appliedWallpaperIDs
+            .map { Set($0.keys) }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { _ in LockScreenWallpaperService.shared.synchronizeAll() }
             .store(in: &observationCancellables)
         LockScreenWallpaperService.shared.configure(
             context: LockScreenWallpaperService.Context(
@@ -574,7 +583,9 @@ final class LibraryViewModel: ObservableObject {
         libraryLoadTask?.cancel()
         libraryLoadTask = Task { [weak self] in
             do {
-                let snapshot = try await worker.loadLibrary()
+                let snapshot = try await worker.loadLibrary(
+                    legacyWebInteractionEnabled: UserDefaults.standard.bool(forKey: SettingsKey.legacyWebWallpaperInteractionEnabled)
+                )
                 guard !Task.isCancelled,
                       let self,
                       self.libraryLoadGeneration == loadGeneration,
@@ -599,8 +610,12 @@ final class LibraryViewModel: ObservableObject {
         groups = snapshot.groups
         pruneTagSelection()
         resetPagination()
-        let validIDs = Set(wallpapers.map(\.id))
-        selectedWallpaperIDs = selectedWallpaperIDs.intersection(validIDs)
+        let validIDs: Set<UUID>
+        switch destination {
+        case .group, .ungrouped: validIDs = Set(filteredWallpapers.map(\.id))
+        default: validIDs = Set(wallpapers.map(\.id))
+        }
+        selectedWallpaperIDs.formIntersection(validIDs)
         if let selectedWallpaperID, !validIDs.contains(selectedWallpaperID) {
             self.selectedWallpaperID = nil
         }
@@ -813,7 +828,8 @@ final class LibraryViewModel: ObservableObject {
     func createGroup(named name: String) {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return }
-        guard !groups.contains(where: { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) else {
+        guard trimmedName != WallpaperGroup.ungroupedName,
+              !groups.contains(where: { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) else {
             lastError = "已经存在同名分组。"
             return
         }
@@ -1231,6 +1247,7 @@ final class LibraryViewModel: ObservableObject {
         // swapping workers, and clear the old library's UI state so it cannot
         // be used to delete/apply items in the new one.
         librarySessionID = UUID()
+        pendingWebInteractions.removeAll()
         ThumbnailCache.shared.removeAll()
         metadataEnrichmentTask?.cancel()
         libraryLoadTask?.cancel()
@@ -1467,6 +1484,29 @@ final class LibraryViewModel: ObservableObject {
             } catch {
                 guard let self else { return }
                 self.lastError = "旧壁纸库删除失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setWebInteractionEnabled(_ enabled: Bool, for item: WallpaperItem) {
+        guard item.type == .web, item.allowsWebInteraction != enabled,
+              pendingWebInteractions[item.id] == nil, !isMigratingLibrary else { return }
+        let worker = storeWorker
+        let session = librarySessionID
+        pendingWebInteractions[item.id] = enabled
+        Task { [weak self] in
+            do {
+                let updated = try await worker.updateWebInteraction(id: item.id, enabled: enabled)
+                guard let self, self.isCurrentLibrarySession(session) else { return }
+                self.pendingWebInteractions[item.id] = nil
+                guard let index = self.wallpapers.firstIndex(where: { $0.id == item.id }) else { return }
+                self.wallpapers[index] = updated
+                self.refreshVisibleWallpapers()
+                self.wallpaperManager.updateWebInteraction(for: updated)
+            } catch {
+                guard let self, self.isCurrentLibrarySession(session) else { return }
+                self.pendingWebInteractions[item.id] = nil
+                self.lastError = "保存网页交互设置失败：\(error.localizedDescription)"
             }
         }
     }
@@ -2341,8 +2381,7 @@ final class LibraryViewModel: ObservableObject {
             loops: defaults.object(forKey: SettingsKey.loops) as? Bool ?? true,
             pauseOnBattery: defaults.object(forKey: SettingsKey.pauseOnBattery) as? Bool ?? false,
             pauseInFullScreenApps: defaults.object(forKey: SettingsKey.pauseInFullScreen) as? Bool ?? false,
-            fitMode: WallpaperFitMode(rawValue: defaults.string(forKey: SettingsKey.fitMode) ?? "") ?? .fill,
-            webWallpaperInteractionEnabled: defaults.object(forKey: SettingsKey.webWallpaperInteractionEnabled) as? Bool ?? false
+            fitMode: WallpaperFitMode(rawValue: defaults.string(forKey: SettingsKey.fitMode) ?? "") ?? .fill
         )
         wallpaperManager.update(policy: playbackPolicy)
         if let path = defaults.string(forKey: SettingsKey.libraryPath) {

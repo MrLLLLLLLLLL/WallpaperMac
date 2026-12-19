@@ -527,6 +527,7 @@ function __contains(layer, p) {
 }
 
 let __wasDown = false;
+let __insideDisplay = false;
 let __pressed = [];
 
 function __send(s, name, event) {
@@ -538,9 +539,19 @@ function __send(s, name, event) {
 
 // cursorDown/cursorUp/cursorClick go to scripts whose layer is under the pointer when the button
 // is pressed; cursorMove goes to every script, so a drag keeps following the pointer.
-function __cursorEvents(down) {
+function __cursorEvents(down, inside) {
 	const event = { worldPosition: input.cursorWorldPosition, screenPosition: input.cursorScreenPosition };
 	input.cursorLeftDown = down;
+	if (!inside) {
+		// An exit cancels a drag without moving its layer offscreen or clicking it.
+		for (const s of __pressed) __send(s, 'cursorUp', event);
+		if (__insideDisplay) for (const s of __scripts) __send(s, 'cursorLeave', event);
+		__pressed = [];
+		__wasDown = false;
+		__insideDisplay = false;
+		return;
+	}
+	__insideDisplay = true;
 	if (down && !__wasDown) {
 		__pressed = __scripts.filter((s) => s.layer && s.layer.visible && __contains(s.layer, event.worldPosition));
 		for (const s of __pressed) __send(s, 'cursorDown', event);
@@ -575,7 +586,7 @@ globalThis.__lw_frame = function (json) {
 			l._s.videoPlaying = !!v[1];
 		}
 	}
-	__cursorEvents(!!f.down);
+	__cursorEvents(!!f.down, f.cursor[0] >= 0 && f.cursor[1] >= 0);
 	for (const b of __audio) {
 		__fill(b.left, f.left);
 		__fill(b.right, f.right);

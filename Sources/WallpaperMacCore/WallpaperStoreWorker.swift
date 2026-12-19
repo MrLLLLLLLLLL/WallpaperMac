@@ -83,8 +83,8 @@ public actor WallpaperStoreWorker {
         try FileManager.default.removeItem(at: url)
     }
 
-    public func loadLibrary() throws -> WallpaperLibrarySnapshot {
-        let items = try store.refreshAllAvailability()
+    public func loadLibrary(legacyWebInteractionEnabled: Bool = false) throws -> WallpaperLibrarySnapshot {
+        let items = try store.refreshAllAvailability(legacyWebInteractionEnabled: legacyWebInteractionEnabled)
         return WallpaperLibrarySnapshot(items: items, groups: try store.groups())
     }
 
@@ -284,6 +284,10 @@ public actor WallpaperStoreWorker {
         mode: WallpaperFitMode?
     ) throws -> WallpaperItem {
         try store.updateFitModeOverride(id: id, mode: mode)
+    }
+
+    public func updateWebInteraction(id: UUID, enabled: Bool) throws -> WallpaperItem {
+        try store.updateWebInteraction(id: id, enabled: enabled)
     }
 
     public func touchLastUsed(id: UUID, date: Date = Date()) throws -> WallpaperItem {

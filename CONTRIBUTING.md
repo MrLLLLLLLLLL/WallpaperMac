@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.8（2026-12-20）**。开始改动前请阅读 [README](README.md)、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
+感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.9（2026-12-20）**。开始改动前请阅读 README（[简体中文](README.md) · [English](README.en.md)）、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
 
 本项目采用 [GPL-3.0-or-later](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
 
@@ -57,7 +57,7 @@ open dist/WallpaperMac.app
 
 - 快捷键使用 Carbon，修饰键必须转换为 Carbon mask，不能直接保存 `NSEvent.ModifierFlags`。新组合先注册成功再替换旧组合；失败不得覆盖旧偏好。
 - 普通全局热键非独占，系统预检和 Carbon 错误不等于能枚举所有第三方冲突，UI/文档必须保留这一限制。
-- 锁屏同步只使用公开的 `NSWorkspace.setDesktopImageURL`，使用静态原图、缩略图或页面快照，不修改私有锁屏缓存、FileVault/preboot 或登录窗口文件。默认关闭，不实现为视频/网页持续动画。
+- 锁屏同步默认关闭。静态模式使用公开的 `NSWorkspace.setDesktopImageURL`。动态模式需单独确认，仅处理当前用户已下载的 Apple 航拍视频，保留可恢复的原件。使用临时目录和注入的刷新回调测试，避免触碰实际航拍文件或重启系统墙纸进程。两种模式都不修改 FileVault/preboot 或登录窗口文件。
 - 更新安装必须复用现有 SHA-256、Ed25519、安装锁、原子交换、健康握手和回滚链路，不另写绕过验证的安装路径。
 
 ## 4. 测试要求
@@ -99,7 +99,7 @@ git diff --check
 - 图片、视频、网页各至少一个导入、预览、应用、暂停/恢复和删除流程。
 - 多显示器应用、热插拔、全屏暂停、睡眠/锁屏恢复、隐藏模式切换。
 - 自定义快捷键、系统冲突回滚、重启后的偏好保留。
-- 锁屏开关、当前壁纸变化、视频缩略图、网页快照、详情上传覆盖图和退出恢复原图；不要要求 FileVault 登录界面同步。
+- 锁屏开关、当前壁纸变化、视频截帧、网页快照、详情覆盖图、静音循环、异常中断恢复和外部文件冲突。
 - 队列连续切换后的资源释放、播放器内存和更新安装/回滚。
 
 运行时脚本可能启动/终止测试 App、修改临时 defaults 并调用录屏或辅助功能；不要在无人值守的真实工作会话中运行。`scripts/lib/test-state-guard.sh` 负责备份和恢复偏好与 Configuration，新增测试写新偏好键时应同步加入清理列表。
@@ -109,6 +109,7 @@ git diff --check
 - 一个提交聚焦一个可审查目的，例如 `fix: 修复队列切换后的播放器释放` 或 `docs: 重构安装与数据说明`。
 - PR 描述说明用户可见行为、受影响资源类型、兼容性、系统边界，以及实际执行过的验证命令。
 - 不把 `dist/`、`.build/` 或无关格式化改动混入功能 PR。
+- 修改功能、使用说明或构建流程时，请同步更新 `README.md` 和 `README.en.md`，检查语言切换和目录链接。
 - 影响版本行为时更新 `CHANGELOG.md`；发布说明应写入对应版本章节，供用户和 GitHub Release 共用。
 - 不要通过 PR 修改发布公钥、签名密钥或真实用户数据。
 
@@ -116,7 +117,7 @@ git diff --check
 
 只有维护者明确要求时才执行：
 
-1. 确认 `VERSION`、`ApplicationVersionInfo.developmentFallbackVersion`、README 当前版本和 `CHANGELOG.md` 已同步，工作区干净。
+1. 确认 `VERSION`、`ApplicationVersionInfo.developmentFallbackVersion`、两份 README 的版本号与下载链接、`CHANGELOG.md`、`SECURITY.md` 和本指南已同步，工作区干净。
 2. 设置 `WALLPAPERMAC_UPDATE_SIGNING_KEY` 与 `WALLPAPERMAC_UPDATE_SIGNING_PUBLIC_KEY`（worktree 中指向主 checkout），运行 `./scripts/test-release.sh`，必须输出 `ALL_RELEASE_TESTS_PASSED`。
 3. 运行 `./scripts/build-release.sh`，生成同源 ZIP、DMG、`.zip.sig` 和 `SHA256SUMS.txt`。缺私钥时 fail-closed；`WALLPAPERMAC_ALLOW_UNSIGNED=1` 只供本地开发。
 4. 运行 `./scripts/publish-release.sh --yes`，创建标签、推送、创建 Release 上传四个产物，并自动用生产模式 `update-artifact-smoke.sh` 校验线上产物，要求输出 `PUBLISH_RELEASE_PASSED`。

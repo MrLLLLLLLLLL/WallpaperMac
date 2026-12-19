@@ -1199,26 +1199,69 @@ func testWebWallpaperAudioScriptEnforcesMuteForMediaAndWebAudio() throws {
     try expect(scriptException == nil, "mute, unmute, media playback, and Web Audio routing should complete without JavaScript exceptions")
 }
 
-func testPlaybackPolicySupportsWebWallpaperClickEffect() throws {
+func testPlaybackPolicyIgnoresLegacyWebInteraction() throws {
     let enabledJSON = """
     {"isPlaying":true,"isMuted":true,"loops":true,"pauseOnBattery":false,
      "pauseInFullScreenApps":false,"reloadWebContentOnResume":false,
      "fitMode":"fill","webWallpaperInteractionEnabled":true}
     """
-    let enabled = try JSONDecoder().decode(PlaybackPolicy.self, from: Data(enabledJSON.utf8))
-    try expect(enabled.webWallpaperInteractionEnabled, "enabled wallpaper click effect should round-trip")
+    let policy = try JSONDecoder().decode(PlaybackPolicy.self, from: Data(enabledJSON.utf8))
+    try expect(policy, equals: PlaybackPolicy(), "the old flag no longer controls playback")
+    let encoded = try JSONEncoder().encode(policy)
+    try expect(!String(decoding: encoded, as: UTF8.self).contains("webWallpaperInteractionEnabled"),
+               "global policy must not store the interaction setting")
+}
 
-    let legacyJSON = """
-    {"isPlaying":true,"isMuted":true,"loops":true,"pauseOnBattery":false,
-     "pauseInFullScreenApps":false,"reloadWebContentOnResume":false,
-     "fitMode":"fill"}
-    """
-    let legacy = try JSONDecoder().decode(PlaybackPolicy.self, from: Data(legacyJSON.utf8))
-    try expect(
-        legacy.webWallpaperInteractionEnabled,
-        equals: false,
-        "legacy playback policy should keep wallpaper click effect disabled"
-    )
+func testWebInteractionIsStoredPerWallpaper() throws {
+    let fixture = try Fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let file = fixture.root.appendingPathComponent("page.html")
+    try Data("<p>Test</p>".utf8).write(to: file)
+    let first = try fixture.store.importItem(at: file, storageMode: .externalReference)
+    let second = try fixture.store.importItem(at: file, storageMode: .externalReference)
+    let remote = try fixture.store.importWebURL(URL(string: "https://example.org")!)
+    for item in [first, second, remote] {
+        try expect(item.webInteractionEnabled, equals: false, "new web imports explicitly disable interaction")
+    }
+    let properties: [String: WorkshopJSONValue] = ["label": .string("Example")]
+    _ = try fixture.store.updateWorkshopProperties(id: first.id, properties: properties, defaults: [:])
+    let updated = try fixture.store.updateWebInteraction(id: first.id, enabled: true)
+    try expect(updated.workshopProperties, equals: properties, "interaction changes preserve web configuration")
+    let reopened = WallpaperStore(libraryURL: fixture.library)
+    let rows = try reopened.items()
+    try expect(rows.filter(\.allowsWebInteraction).map(\.id), equals: [first.id], "same file, different library IDs")
+    try reopened.updateWebInteraction(id: first.id, enabled: false)
+    try reopened.updateWebInteraction(id: remote.id, enabled: true)
+    let toggled = try fixture.store.items()
+    try expect(toggled.filter(\.allowsWebInteraction).map(\.id), equals: [remote.id], "remote interaction is independent")
+}
+
+func testWebInteractionMigratesOnlyMissingValues() throws {
+    let fixture = try Fixture()
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let legacy = try fixture.store.importWebURL(URL(string: "https://example.org/legacy")!)
+    let image = WallpaperItem(name: "image", type: .image, sourceURL: fixture.root.appendingPathComponent("a.png"),
+                              webInteractionEnabled: true, storageMode: .externalReference)
+    try fixture.store.save(items: [legacy, image])
+    let index = fixture.library.appendingPathComponent("wallpapers.json")
+    var records = try require(JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [[String: Any]], "index")
+    for i in records.indices { records[i].removeValue(forKey: "webInteractionEnabled") }
+    try JSONSerialization.data(withJSONObject: records).write(to: index)
+    let new = try fixture.store.importWebURL(URL(string: "https://example.org/new")!)
+    let upgraded = try fixture.store.refreshAllAvailability(legacyWebInteractionEnabled: true)
+    try expect(upgraded.filter(\.allowsWebInteraction).map(\.id), equals: [legacy.id], "inherit only on missing web records")
+    let again = try fixture.store.refreshAllAvailability(legacyWebInteractionEnabled: false)
+    try expect(again.first { $0.id == legacy.id }?.allowsWebInteraction, equals: true, "legacy value is saved once")
+    try fixture.store.updateWebInteraction(id: legacy.id, enabled: false)
+    let disabled = try fixture.store.refreshAllAvailability(legacyWebInteractionEnabled: true)
+    try expect(!disabled.contains(where: \.allowsWebInteraction), "explicit off is not overwritten")
+    try expect(disabled.first { $0.id == new.id }?.webInteractionEnabled, equals: false, "new imports remain off")
+    do {
+        try fixture.store.updateWebInteraction(id: image.id, enabled: true)
+        throw TestFailure(message: "non-web items must reject interaction edits")
+    } catch WallpaperStoreError.unsupportedSource(let url) {
+        try expect(url, equals: image.sourceURL, "rejected the non-web target")
+    }
 }
 
 func testPlaybackDefaultsAndDisplayAssignmentCoding() throws {
@@ -4738,6 +4781,7 @@ let tests: [(String, () throws -> Void)] = [
     ("library tags preserve legacy and known empty records", testLibraryTagCodingKeepsLegacyAndKnownEmptyDistinct),
     ("library tags match any selection before pagination", testLibraryTagFilterMatchesAnySelectionBeforePagination),
     ("library tags exclude locked hidden labels and counts", testLibraryTagOptionsExcludeLockedHiddenLabelsAndCounts),
+    ("scene pointer exits each display at shared edges", testScenePointerCrossesDisplayEdges),
     ("library query matches previous filters and ordering", testLibraryQueryMatchesPreviousFilteringRules),
     ("thumbnail cache downsamples and refreshes changed files", { try testThumbnailCacheDownsamplesAndInvalidatesChangedFiles() }),
     ("library tags patch fields and reject stale responses", testLibraryTagPatchesPreserveConcurrentEditsAndRejectStaleTargets),
@@ -4772,7 +4816,9 @@ let tests: [(String, () throws -> Void)] = [
     ("rejects mismatched managed relocation", testRelocateManagedWallpaperCleansCopyOnFailure),
     ("activates web click once", testWebMouseEventScriptActivatesClickOnce),
     ("mutes DOM and Web Audio wallpaper playback", testWebWallpaperAudioScriptEnforcesMuteForMediaAndWebAudio),
-    ("supports wallpaper click effect", testPlaybackPolicySupportsWebWallpaperClickEffect),
+    ("ignores obsolete global web interaction policy", testPlaybackPolicyIgnoresLegacyWebInteraction),
+    ("persists web interaction per wallpaper", testWebInteractionIsStoredPerWallpaper),
+    ("migrates only missing web interaction settings", testWebInteractionMigratesOnlyMissingValues),
     ("encodes playback and display defaults", testPlaybackDefaultsAndDisplayAssignmentCoding),
     ("persists custom library configuration", testLibraryConfigurationRoundTripsCustomPath),
     ("does not invent missing library configuration", testMissingLibraryConfigurationDoesNotCreateEmptyLibrary),
@@ -4781,6 +4827,8 @@ let tests: [(String, () throws -> Void)] = [
     ("normalizes and persists display queue", testDisplayQueueNormalizesAndPersists),
     ("keeps display queues independent", testDisplayQueuesStayIndependent),
     ("evaluates playback suspension rules", testPlaybackPolicySuspensionRules),
+    ("aerial slots recover after rotations and external changes", testAerialSlotRecovery),
+    ("aerial slot failures roll back and reject symlinks", testAerialRollbackAndSymlinks),
     ("resolves static lock screen resources", testLockScreenResourceResolverSelectsStaticImages),
     ("persists and removes lock screen overrides", testLockScreenOverridePersistsAndIsRemovedWithWallpaper),
     ("validates and round trips custom hotkeys", testHotKeyShortcutValidationAndPersistence),

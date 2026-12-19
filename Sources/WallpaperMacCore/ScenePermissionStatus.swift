@@ -15,30 +15,29 @@ public enum ScenePermissionState: Equatable, Sendable {
 
     public var title: String {
         switch self {
-        case .unauthorized: return "未授权或旧授权已失效"
-        case .awaitingAuthorization: return "正在等待系统授权…"
+        case .unauthorized, .awaitingAuthorization: return "辅助功能未开启（可选）"
         case .authorizedIdle: return "辅助功能已授权"
-        case .authorizedActive: return "场景交互已授权并运行中"
-        case .eventTapUnavailable: return "授权校验未通过（事件监听不可用）"
+        case .authorizedActive: return "辅助功能已开启"
+        case .eventTapUnavailable: return "桌面空白处点击识别暂不可用"
         }
     }
 
     public var detail: String {
         switch self {
         case .unauthorized:
-            return "部分 X-ray 壁纸可直接跟随鼠标移动。要识别桌面空白处的点击和拖动，请授权辅助功能。替换 App 后可在此重新验证。"
+            return "鼠标跟随和 X-ray 效果无需授权。若要区分桌面空白处和图标的点击与拖动，可开启辅助功能。"
         case .awaitingAuthorization:
-            return "请在“系统设置 → 隐私与安全性 → 辅助功能”中打开 WallpaperMac 开关；此处每秒自动检测，授权后无需重启应用。"
+            return "可在“系统设置 → 隐私与安全性 → 辅助功能”中开启 WallpaperMac，无需重启。不授权也能使用基础鼠标交互。"
         case .authorizedIdle:
-            return "权限验证通过。应用或切换场景壁纸后，桌面指针事件会自动接入。"
+            return "应用场景壁纸后，可识别桌面空白处的点击和拖动。可随时在系统设置中关闭。"
         case .authorizedActive:
             return "桌面指针与空白处左键已接入场景，Finder 图标和右键菜单不受影响。移动鼠标可在下方验证事件输入。"
         case .eventTapUnavailable:
-            return "系统记录为已授权，但当前二进制无法创建事件监听（通常是重新签名后签名记录不一致）。请使用“重新申请授权”清除旧记录。"
+            return "已切换到基础鼠标监听，鼠标跟随仍可使用。若更换过 App，可尝试重新申请授权。"
         }
     }
 
-    /// Whether the primary "验证权限" button should offer re-request/reset actions.
+    /// Offer a manual grant or recovery action. Never prompt based on this state.
     public var needsAuthorizationAction: Bool {
         self == .unauthorized || self == .awaitingAuthorization || self == .eventTapUnavailable
     }
