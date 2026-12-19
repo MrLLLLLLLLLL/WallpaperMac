@@ -72,7 +72,7 @@ public enum WorkshopBrowseTaxonomy {
             "Preset", "Wallpaper"
         ]
         let reserved: Set<String> = [
-            "video", "web", "scene", "application", "everyone", "questionable", "mature", "preset", "wallpaper"
+            "video", "web", "scene", "application", "everyone", "questionable", "mature", "wallpaper"
         ]
         return Set(knownSteamTags)
             .filter { tag in
@@ -89,7 +89,7 @@ public enum WorkshopBrowseTaxonomy {
         selectedTags: Set<String> = []
     ) -> [String] {
         let reserved: Set<String> = [
-            "video", "web", "scene", "application", "everyone", "questionable", "mature", "preset", "wallpaper"
+            "video", "web", "scene", "application", "everyone", "questionable", "mature", "wallpaper"
         ]
         var tagsByNormalizedName = Dictionary(
             uniqueKeysWithValues: knownFilterTags.map {

@@ -391,6 +391,11 @@ RustBuffer uniffi_scene_renderer_fn_method_renderer_stats(void*_Nonnull ptr, Rus
 void uniffi_scene_renderer_fn_method_renderer_stop(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_FN_METHOD_RENDERER_USES_AUDIO
+#define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_FN_METHOD_RENDERER_USES_AUDIO
+int8_t uniffi_scene_renderer_fn_method_renderer_uses_audio(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_FFI_SCENE_RENDERER_RUSTBUFFER_ALLOC
 #define UNIFFI_FFIDEF_FFI_SCENE_RENDERER_RUSTBUFFER_ALLOC
 RustBuffer ffi_scene_renderer_rustbuffer_alloc(uint64_t size, RustCallStatus *_Nonnull out_status
@@ -818,6 +823,12 @@ uint16_t uniffi_scene_renderer_checksum_method_renderer_stats(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_STOP
 #define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_STOP
 uint16_t uniffi_scene_renderer_checksum_method_renderer_stop(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_USES_AUDIO
+#define UNIFFI_FFIDEF_UNIFFI_SCENE_RENDERER_CHECKSUM_METHOD_RENDERER_USES_AUDIO
+uint16_t uniffi_scene_renderer_checksum_method_renderer_uses_audio(void
 
 );
 #endif

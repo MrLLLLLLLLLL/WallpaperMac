@@ -1,5 +1,6 @@
 //! Thin Metal helpers: device, textures, samplers, pipelines, render-target pool.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -202,7 +203,7 @@ impl Gpu {
     /// Uploads one image of `tex`. With `color`, a one- or two-channel texture reads as grey
     /// (and alpha): that is what such a file holds when it is drawn as a picture, such as a
     /// particle sprite. Masks and flow maps keep their raw channels.
-    pub fn upload(&self, tex: &Tex, image: usize, color: bool) -> Result<Retained<Texture>, Error> {
+    pub fn upload(&self, tex: &Tex<'_>, image: usize, color: bool) -> Result<Retained<Texture>, Error> {
         let mips = tex
             .images
             .get(image)
@@ -290,7 +291,7 @@ impl Gpu {
             images: vec![vec![crate::tex::Mip {
                 width: 1,
                 height: 1,
-                data: rgba.to_vec(),
+                data: Cow::Owned(rgba.to_vec()),
             }]],
             frames: Vec::new(),
             video: None,
@@ -578,12 +579,26 @@ fn function(
 pub struct Pool {
     heap: Option<Retained<ProtocolObject<dyn MTLHeap>>>,
     heap_size: usize,
+    next_heap_size: usize,
     live: usize,
     peak: usize,
 }
 
 impl Pool {
     pub fn take(&mut self, gpu: &Gpu, w: usize, h: usize) -> Result<Retained<Texture>, Error> {
+        // The first frame uses standalone targets. Wait until another frame needs
+        // scratch space before allocating the heap, especially for still scenes.
+        if self.live == 0 && self.next_heap_size > self.heap_size {
+            let desc = MTLHeapDescriptor::new();
+            desc.setSize(self.next_heap_size);
+            desc.setStorageMode(MTLStorageMode::Private);
+            desc.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
+            if let Some(heap) = gpu.device.newHeapWithDescriptor(&desc) {
+                self.heap = Some(heap);
+                self.heap_size = self.next_heap_size;
+            }
+            self.next_heap_size = 0;
+        }
         let desc = texture_descriptor(w, h);
         let need = gpu.device.heapTextureSizeAndAlignWithDescriptor(&desc);
         self.live += need.size;
@@ -595,7 +610,7 @@ impl Pool {
                 }
             }
         }
-        // Heap too small this frame: allocate standalone; `end_frame` grows the heap.
+        // Allocate standalone and let end_frame schedule growth for the next draw.
         gpu.device
             .newTextureWithDescriptor(&desc)
             .ok_or_else(|| Error::Metal("render target alloc".into()))
@@ -612,15 +627,9 @@ impl Pool {
         }
     }
 
-    pub fn end_frame(&mut self, gpu: &Gpu) {
+    pub fn end_frame(&mut self) {
         if self.peak > self.heap_size {
-            let size = self.peak.next_multiple_of(1 << 20);
-            let desc = MTLHeapDescriptor::new();
-            desc.setSize(size);
-            desc.setStorageMode(MTLStorageMode::Private);
-            desc.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
-            self.heap = gpu.device.newHeapWithDescriptor(&desc);
-            self.heap_size = if self.heap.is_some() { size } else { 0 };
+            self.next_heap_size = self.peak.next_multiple_of(1 << 20);
         }
         self.live = 0;
         self.peak = 0;

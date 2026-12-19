@@ -153,7 +153,7 @@ CAPTURE="$TEST_ROOT/av1-streaming-wallpaper.png"
 VISIBLE=0
 for _ in {1..80}; do
     kill -0 "$RUN_PID" 2>/dev/null || { echo "WallpaperMac exited during AV1 streaming" >&2; cat "$TEST_ROOT/app.log" >&2; exit 1; }
-    WINDOW_ID="$("$TEST_ROOT/list-wallpaper-windows" | awk '/layer=-2147483623/ { sub("windowID=", "", $1); print $1; exit }')"
+    WINDOW_ID="$("$TEST_ROOT/list-wallpaper-windows" | awk -F 'layer=' 'NF > 1 && ($2 + 0) < 0 { sub("windowID=", "", $1); print $1; exit }')"
     if [[ -n "$WINDOW_ID" ]]; then
         /usr/sbin/screencapture -x -o -l "$WINDOW_ID" "$CAPTURE"
         if "$TEST_ROOT/check-nonblack" "$CAPTURE"; then

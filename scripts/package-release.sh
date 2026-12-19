@@ -67,6 +67,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>WallpaperMac 使用系统音频输出，让支持音频响应的场景壁纸随音乐变化。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoadsInWebContent</key>

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -105,6 +106,15 @@ fn invert_affine_2d(m: &Mat4) -> Mat4 {
     out
 }
 
+/// The strongest reason to keep drawing. Pointer-driven scenes can sleep between moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FrameDemand {
+    Still,
+    Pointer,
+    Parallax,
+    Continuous,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Dyn {
     Mvp,
@@ -143,8 +153,6 @@ impl Dyn {
                 | Self::DayTime
                 | Self::Pointer
                 | Self::Parallax
-                | Self::SpriteRotation
-                | Self::SpriteTranslation
                 | Self::Audio(..)
         )
     }
@@ -192,10 +200,52 @@ fn engine_uniform(name: &str) -> Option<Dyn> {
     })
 }
 
+// Each display owns its renderer and mutable targets. Only a completed, read-only
+// upload can cross render threads. Never publish a video, render target or text bitmap.
+#[derive(Debug)]
+struct PackagedImage {
+    texture: Retained<Texture>,
+    res: [f32; 4],
+    sampler: usize,
+}
+
+// SAFETY: these Metal textures have ShaderRead usage and are fully populated before
+// publication. All consumers only bind them for sampling on the same MTLDevice.
+// Metal supports concurrent reads and retain/release from different command queues.
+unsafe impl Send for PackagedImage {}
+unsafe impl Sync for PackagedImage {}
+
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
+struct ImageKey {
+    device: usize,
+    entry: crate::vfs::PackageEntry,
+    color: bool,
+}
+
+static PACKAGE_IMAGES: LazyLock<Mutex<HashMap<ImageKey, Weak<PackagedImage>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug)]
+enum Images {
+    Local(Vec<Retained<Texture>>),
+    Shared(Arc<PackagedImage>),
+}
+
+impl std::ops::Deref for Images {
+    type Target = [Retained<Texture>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Local(images) => images,
+            Self::Shared(image) => std::slice::from_ref(&image.texture),
+        }
+    }
+}
+
 /// A loaded image: one GPU texture per sprite-sheet image.
 #[derive(Debug)]
 struct TexEntry {
-    images: Vec<Retained<Texture>>,
+    images: Images,
     /// (texture w, texture h, image w, image h)
     res: [f32; 4],
     frames: Vec<Frame>,
@@ -205,6 +255,16 @@ struct TexEntry {
 }
 
 impl TexEntry {
+    fn shared(image: Arc<PackagedImage>) -> Self {
+        Self {
+            res: image.res,
+            sampler: image.sampler,
+            images: Images::Shared(image),
+            frames: Vec::new(),
+            video: None,
+        }
+    }
+
     fn frame(&self, time: f32) -> Option<&Frame> {
         let total: f32 = self.frames.iter().map(|f| f.seconds).sum();
         if total <= 0.0 {
@@ -235,6 +295,26 @@ struct DrawItem {
     dynamic: Vec<(bool, Uniform, Dyn)>,
     /// Samples `_rt_FullFrameBuffer`.
     reads_frame: bool,
+}
+
+impl DrawItem {
+    // genericimage2 declares sprite transforms even for ordinary still images. Only
+    // texture zero is advanced by draw(), including when it belongs to an effect.
+    fn animated_sprite(&self) -> bool {
+        self.textures.iter().any(|(_, index, src)| {
+            *index == 0 && matches!(src, TexSource::Image(t) if t.frames.len() > 1)
+        })
+    }
+
+    fn cacheable(&self) -> bool {
+        !self.reads_frame
+            && !self.animated_sprite()
+            && !self.dynamic.iter().any(|(_, _, d)| d.moves())
+            && !self.textures.iter().any(|(_, _, src)| match src {
+                TexSource::Image(t) => t.video.is_some(),
+                TexSource::Target(name) => name.starts_with("_rt_imageLayerComposite_"),
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -429,7 +509,7 @@ impl Engine {
         }
         let solid = |rgba| -> Result<Rc<TexEntry>, Error> {
             Ok(Rc::new(TexEntry {
-                images: vec![gpu.solid(rgba)?],
+                images: Images::Local(vec![gpu.solid(rgba)?]),
                 res: [1.0; 4],
                 frames: Vec::new(),
                 video: None,
@@ -583,22 +663,29 @@ impl Engine {
         // (layer index, buffer name) for every composite a layer samples.
         let sources = |i: usize| -> Vec<(usize, String)> {
             let layer = &self.scene.layers[i];
-            let passes = layer
-                .effects
-                .iter()
-                .flat_map(|e| e.passes.iter().map(|p| &p.material));
+            let passes = layer.effects.iter().flat_map(|e| e.passes.iter());
+            // Effects can reference a composite either in the material's `textures` array or
+            // directly in the effect pass's `bind` list (the usual X-ray authoring pattern).
             layer
                 .material
                 .iter()
-                .chain(passes)
                 .flat_map(|m| m.textures.iter().flatten())
+                .map(String::as_str)
+                .chain(passes.flat_map(|p| {
+                    p.material
+                        .textures
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .chain(p.binds.iter().map(|(name, _)| name.as_str()))
+                }))
                 .filter_map(|name| {
                     let (id, _) = name
                         .strip_prefix("_rt_imageLayerComposite_")?
                         .rsplit_once('_')?;
                     let id = id.parse::<i64>().ok()?;
                     let target = self.scene.layers.iter().position(|l| l.id == id)?;
-                    (target != i).then(|| (target, name.clone()))
+                    (target != i).then(|| (target, name.to_string()))
                 })
                 .collect()
         };
@@ -763,14 +850,13 @@ impl Engine {
                 .flat_map(|e| e.passes.iter().map(|p| &p.item)),
         );
         let still = !effects.is_empty()
+            && layer.puppet.is_none()
             && !base.as_ref().is_some_and(|b| b.reads_frame)
             && image
                 .as_ref()
                 .is_none_or(|t| t.frames.len() <= 1 && t.video.is_none())
             && !placed.is_some_and(|p| p.compose)
-            && items
-                .into_iter()
-                .all(|i| !i.reads_frame && !i.dynamic.iter().any(|(_, _, d)| d.moves()));
+            && items.into_iter().all(DrawItem::cacheable);
         LayerGpu {
             base,
             base_fx,
@@ -872,7 +958,7 @@ impl Engine {
         let key = format!("@text/{}", layer.id);
         let (w, h) = (bitmap.width as f32, bitmap.height as f32);
         let entry = Rc::new(TexEntry {
-            images: vec![texture],
+            images: Images::Local(vec![texture]),
             res: [w, h, w, h],
             frames: Vec::new(),
             video: None,
@@ -1323,7 +1409,7 @@ impl Engine {
             images: vec![vec![crate::tex::Mip {
                 width: w,
                 height: h,
-                data,
+                data: std::borrow::Cow::Owned(data),
             }]],
             frames: Vec::new(),
             video: None,
@@ -1338,7 +1424,7 @@ impl Engine {
 
     /// `color` decides how one- and two-channel files read; see `Gpu::upload`.
     fn texture_as(&mut self, name: &str, color: bool) -> Option<Rc<TexEntry>> {
-        if name == "__white" { return Some(self.white.clone()); }
+        if name == "__white" || name.eq_ignore_ascii_case("util/white") { return Some(self.white.clone()); }
         if name.eq_ignore_ascii_case("util/black") { return Some(self.black.clone()); }
         let key = if color {
             name.to_string()
@@ -1349,59 +1435,96 @@ impl Engine {
             return Some(t.clone());
         }
         let loaded = (|| -> Result<TexEntry, Error> {
-            let tex = if name.eq_ignore_ascii_case("util/noise") {
-                crate::tex::builtin_noise()
+            let upload_tex = |tex: crate::tex::Tex<'_>| -> Result<TexEntry, Error> {
+                if let Some(movie) = &tex.video {
+                    let player = crate::video::Player::new(movie)?;
+                    let texture = self.gpu.video_texture(player.size.0, player.size.1)?;
+                    self.gpu.clear_texture(&texture);
+                    return Ok(TexEntry {
+                        images: Images::Local(vec![texture]),
+                        res: [
+                            player.size.0 as f32,
+                            player.size.1 as f32,
+                            player.size.0 as f32,
+                            player.size.1 as f32,
+                        ],
+                        frames: Vec::new(),
+                        sampler: usize::from(!tex.clamp) + 2 * usize::from(tex.nearest),
+                        video: Some(player),
+                    });
+                }
+                let images = (0..tex.images.len())
+                    .map(|i| self.gpu.upload(&tex, i, color))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let sampler = usize::from(!tex.clamp) + 2 * usize::from(tex.nearest);
+                Ok(TexEntry {
+                    images: Images::Local(images),
+                    res: [
+                        tex.texture_width as f32,
+                        tex.texture_height as f32,
+                        tex.image_width as f32,
+                        tex.image_height as f32,
+                    ],
+                    frames: tex.frames,
+                    sampler,
+                    video: None,
+                })
+            };
+            if name.eq_ignore_ascii_case("util/noise") {
+                upload_tex(crate::tex::builtin_noise())
             } else if name == "__transparent" {
-                crate::tex::Tex {
+                upload_tex(crate::tex::Tex {
                     texture_width: 1, texture_height: 1, image_width: 1, image_height: 1,
                     format: crate::tex::Format::Rgba8, clamp: true, nearest: false,
-                    images: vec![vec![crate::tex::Mip { width: 1, height: 1, data: vec![0; 4] }]],
+                    images: vec![vec![crate::tex::Mip { width: 1, height: 1, data: std::borrow::Cow::Owned(vec![0; 4]) }]],
                     frames: Vec::new(), video: None,
-                }
+                })
             } else if name.starts_with("wallpapermac-properties/") {
                 let data = self.vfs.read(name).ok_or_else(|| Error::Missing(name.into()))?;
-                crate::tex::decode_image(&data)?
+                upload_tex(crate::tex::decode_image(&data)?)
             } else {
                 let path = format!("materials/{name}.tex");
-                match self.vfs.read(&path) {
-                    Some(data) => crate::tex::decode(&data)?,
-                    None => crate::tex::builtin_particle(name).filter(|_| color)
-                        .ok_or_else(|| Error::Missing(path))?,
-                }
-            };
-            if let Some(movie) = &tex.video {
-                let player = crate::video::Player::new(movie)?;
-                let texture = self.gpu.video_texture(player.size.0, player.size.1)?;
-                self.gpu.clear_texture(&texture);
-                return Ok(TexEntry {
-                    images: vec![texture],
-                    res: [
-                        player.size.0 as f32,
-                        player.size.1 as f32,
-                        player.size.0 as f32,
-                        player.size.1 as f32,
-                    ],
-                    frames: Vec::new(),
-                    sampler: usize::from(!tex.clamp) + 2 * usize::from(tex.nearest),
-                    video: Some(player),
+                let packaged = self.vfs.package_entry(&path).map(|entry| ImageKey {
+                    device: Retained::as_ptr(&self.gpu.device) as usize,
+                    entry,
+                    color,
                 });
+                if let Some(id) = packaged {
+                    if let Some(image) = PACKAGE_IMAGES.lock().ok()
+                        .and_then(|cache| cache.get(&id).and_then(Weak::upgrade))
+                    {
+                        return Ok(TexEntry::shared(image));
+                    }
+                }
+                match self.vfs.read(&path) {
+                    Some(data) => {
+                        // Keep disk access, decoding and Metal allocation outside the lock.
+                        let tex = crate::tex::decode(&data)?;
+                        if let Some(id) = packaged.filter(|_| {
+                            tex.video.is_none() && tex.frames.is_empty() && tex.images.len() == 1
+                                && tex.texture_width * tex.texture_height >= 512 * 512
+                        }) {
+                            let image = Arc::new(PackagedImage {
+                                texture: self.gpu.upload(&tex, 0, color)?,
+                                res: [tex.texture_width as f32, tex.texture_height as f32,
+                                      tex.image_width as f32, tex.image_height as f32],
+                                sampler: usize::from(!tex.clamp) + 2 * usize::from(tex.nearest),
+                            });
+                            if let Ok(mut cache) = PACKAGE_IMAGES.lock() {
+                                if let Some(existing) = cache.get(&id).and_then(Weak::upgrade) {
+                                    return Ok(TexEntry::shared(existing));
+                                }
+                                cache.retain(|_, value| value.strong_count() != 0);
+                                cache.insert(id, Arc::downgrade(&image));
+                            }
+                            return Ok(TexEntry::shared(image));
+                        }
+                        upload_tex(tex)
+                    }
+                    None => upload_tex(crate::tex::builtin_particle(name)
+                        .ok_or_else(|| Error::Missing(path))?),
+                }
             }
-            let images = (0..tex.images.len())
-                .map(|i| self.gpu.upload(&tex, i, color))
-                .collect::<Result<Vec<_>, _>>()?;
-            let sampler = usize::from(!tex.clamp) + 2 * usize::from(tex.nearest);
-            Ok(TexEntry {
-                images,
-                res: [
-                    tex.texture_width as f32,
-                    tex.texture_height as f32,
-                    tex.image_width as f32,
-                    tex.image_height as f32,
-                ],
-                frames: tex.frames,
-                sampler,
-                video: None,
-            })
         })();
         match loaded {
             Ok(entry) => {
@@ -1514,7 +1637,7 @@ impl Engine {
                     } else {
                         TexSource::Image(
                             self.texture_as(default, index == 0)
-                                .unwrap_or_else(|| self.black.clone()),
+                                .unwrap_or_else(|| self.white.clone()),
                         )
                     }
                 }
@@ -1846,6 +1969,8 @@ impl Engine {
         let blurred =
             self.fit == FitMode::MatchBlurred && leaves_gaps(self.content_rect(tw, th), tw, th);
         let bloom = self.scene.bloom.enabled.truthy(&self.props);
+        let cache_effects = self.layers.iter().any(|layer| layer.still)
+            && self.frame_demand(true) != FrameDemand::Still;
         let scene_tex = if blurred || bloom {
             Some(self.pool.take(&self.gpu, target.width(), target.height())?)
         } else {
@@ -1861,9 +1986,8 @@ impl Engine {
         let screen = [tw, th];
         // Screen copy for `_rt_FullFrameBuffer` readers, refreshed before each such draw.
         let mut frame_copy: HashMap<String, Retained<Texture>> = HashMap::new();
-        // Effect outputs other layers sample, by `_rt_imageLayerComposite_<id>_a` name. Those
-        // layers run their chain first, off screen; hidden ones never reach the screen.
-        let mut composites: HashMap<String, Retained<Texture>> = HashMap::new();
+        // Keep composite outputs in the same map. Only this owner returns them to
+        // the transient heap once all later layers have finished sampling them.
         let order: Vec<(usize, Option<String>)> = self
             .composite_refs
             .iter()
@@ -1973,8 +2097,9 @@ impl Engine {
                 screen_mvp: mul(&view_projection, &model),
                 size,
             };
-            // Nothing of the layer reaches the target: its effects and draw would be wasted.
-            if !is_puppet && off_target(&ctx.mvp) {
+            // Off-screen layers still run their offscreen chain when another layer samples
+            // them (X-ray scenes often hide the revealed picture off-screen or at zero alpha).
+            if composite.is_none() && !is_puppet && off_target(&ctx.mvp) {
                 continue;
             }
             let uv = image.as_ref().map_or([1.0, 1.0], |t| {
@@ -2004,12 +2129,11 @@ impl Engine {
                         1,
                         FBO_MVP,
                         rect,
-                        [1.0; 3],
-                        1.0,
+                        color,
+                        alpha,
                     )?;
                     enc.endEncoding();
-                    let _ = frame_copy.insert(name.clone(), out.clone());
-                    let _ = composites.insert(name.clone(), out);
+                    let _ = frame_copy.insert(name.clone(), out);
                     main = Some(gpu::begin(cb, scene_target, msaa.as_deref(), None)?);
                     continue;
                 }
@@ -2080,7 +2204,10 @@ impl Engine {
                 let enc = main
                     .as_ref()
                     .ok_or_else(|| Error::Metal("main pass".into()))?;
-                self.composite(enc, &cached, 0, self.layers[li].blend, &ctx, [1.0, 1.0])?;
+                self.composite_rect(
+                    enc, &cached, 0, self.layers[li].blend, self.samples,
+                    ctx.mvp, [0.0, 0.0, 1.0, 1.0], [1.0; 3], ctx.alpha,
+                )?;
                 continue;
             }
 
@@ -2104,7 +2231,7 @@ impl Engine {
             let mut prev = self.pool.take(&self.gpu, fw, fh)?;
             // Effects only need to run where the layer can show, plus a margin for effects that
             // sample a little way off; a cached layer keeps all of it, the view may change later.
-            let clip = if is_puppet || self.layers[li].still {
+            let clip = if composite.is_some() || is_puppet || self.layers[li].still {
                 [0.0, 0.0, 1.0, 1.0]
             } else {
                 visible_uv(&ctx.mvp, 1.25)
@@ -2137,16 +2264,15 @@ impl Engine {
                     self.draw_puppet(&enc, li, &pctx, input, 1)?;
                 } else if let Some(item) = &self.layers[li].base_fx {
                     // A compose layer samples the screen behind it, so it keeps its real placement.
+                    // Other layers bake their authored RGB tint into the base pass (g_Color4),
+                    // just like Wallpaper Engine, so effects sample the tinted picture.
                     let base_ctx = if compose {
                         DrawCtx {
                             color: [1.0; 3],
                             ..ctx
                         }
                     } else {
-                        DrawCtx {
-                            color: [1.0; 3],
-                            ..fbo_ctx
-                        }
+                        fbo_ctx
                     };
                     self.draw(&enc, item, &base_ctx, uv, input, None, &frame_copy, None);
                 }
@@ -2200,7 +2326,7 @@ impl Engine {
                     }
                 }
             }
-            if self.layers[li].still {
+            if cache_effects && self.layers[li].still && composite.is_none() {
                 // Keep a copy outside the transient heap; later frames composite it directly.
                 let keep = self.gpu.render_target(fw, fh, gpu::FBO_FORMAT, 1)?;
                 let blit = cb
@@ -2213,8 +2339,7 @@ impl Engine {
             }
             if let Some(name) = composite {
                 // Materials and effects of later layers find it among the frame's named buffers.
-                let _ = frame_copy.insert(name.clone(), prev.clone());
-                let _ = composites.insert(name, prev);
+                let _ = frame_copy.insert(name, prev);
                 main = Some(gpu::begin(cb, scene_target, msaa.as_deref(), None)?);
                 continue;
             }
@@ -2247,7 +2372,11 @@ impl Engine {
                         self.pool.give(t);
                     }
                 }
-                _ => self.composite(&enc, &prev, 0, self.layers[li].blend, &ctx, [1.0, 1.0])?,
+                // The base pass already applied the layer's RGB tint; only alpha applies here.
+                _ => self.composite_rect(
+                    &enc, &prev, 0, self.layers[li].blend, self.samples,
+                    ctx.mvp, [0.0, 0.0, 1.0, 1.0], [1.0; 3], ctx.alpha,
+                )?,
             }
             self.pool.give(prev);
             main = Some(enc);
@@ -2255,7 +2384,7 @@ impl Engine {
         if let Some(enc) = main {
             enc.endEncoding();
         }
-        for (_, t) in composites {
+        for (_, t) in frame_copy {
             self.pool.give(t);
         }
         if let Some(scene_tex) = scene_tex.as_ref().filter(|_| bloom) {
@@ -2318,10 +2447,7 @@ impl Engine {
             self.pool.give(bg);
             self.pool.give(scene_tex);
         }
-        for (_, t) in frame_copy {
-            self.pool.give(t);
-        }
-        self.pool.end_frame(&self.gpu);
+        self.pool.end_frame();
         // The zoom moved far enough that the text bitmaps are the wrong size; redraw them at
         // the new scale for the next frame.
         if self.text_dirty {
@@ -2834,36 +2960,70 @@ impl Engine {
             .collect()
     }
 
+    /// Whether any shader samples the audio spectrum (`g_AudioSpectrum*`).
+    pub(crate) fn uses_audio(&self) -> bool {
+        self.layers
+            .iter()
+            .flat_map(|l| {
+                l.base.iter().chain(
+                    l.effects
+                        .iter()
+                        .flat_map(|e| e.passes.iter().map(|p| &p.item)),
+                )
+            })
+            .any(|i| i.dynamic.iter().any(|(_, _, d)| matches!(d, Dyn::Audio(..))))
+    }
+
+    /// Re-evaluated after rendering because scripts can start or stop videos.
+    pub(crate) fn frame_demand(&self, audio_response: bool) -> FrameDemand {
+        if !self.particles.is_empty()
+            || self.puppets.iter().any(|p| !p.animations.is_empty())
+            || self.videos_playing()
+            || self.scripts_animated()
+            || self.scene.shake.enabled.truthy(&self.props)
+        {
+            return FrameDemand::Continuous;
+        }
+        let mut demand = if self.scene.parallax.enabled.truthy(&self.props) {
+            FrameDemand::Parallax
+        } else if self.script_host.is_some() {
+            // Event-only scripts (e.g. cursorMove) sleep between pointer changes.
+            FrameDemand::Pointer
+        } else {
+            FrameDemand::Still
+        };
+        for layer in &self.layers {
+            if layer.image.as_ref().is_some_and(|t| t.frames.len() > 1) {
+                return FrameDemand::Continuous;
+            }
+            let effects = layer.effects.iter().flat_map(|e| e.passes.iter().map(|p| &p.item));
+            for item in layer.base.iter().chain(&layer.base_fx).chain(effects) {
+                if item.animated_sprite() {
+                    return FrameDemand::Continuous;
+                }
+                for (_, _, uniform) in &item.dynamic {
+                    match uniform {
+                        Dyn::Pointer => demand = demand.max(FrameDemand::Pointer),
+                        Dyn::Parallax => demand = demand.max(FrameDemand::Parallax),
+                        Dyn::Audio(..) if !audio_response => {}
+                        d if d.moves() => return FrameDemand::Continuous,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        demand
+    }
+
     /// Whether frames differ over time. Static scenes draw once and then idle.
     pub fn is_animated(&self) -> bool {
-        let items = self.layers.iter().flat_map(|l| {
-            l.base.iter().chain(
-                l.effects
-                    .iter()
-                    .flat_map(|e| e.passes.iter().map(|p| &p.item)),
-            )
-        });
-        let moving = |d: &Dyn| d.moves();
-        let sprites = self
-            .layers
-            .iter()
-            .filter_map(|l| l.image.as_ref())
-            .any(|t| t.frames.len() > 1);
-        sprites
-            || self.videos_playing()
-            || !self.particles.is_empty()
-            || self.puppets.iter().any(|p| !p.animations.is_empty())
-            || self.scripts_animated()
-            || self.parallax_now().is_some()
-            || items
-                .into_iter()
-                .any(|i| i.dynamic.iter().any(|(_, _, d)| moving(d)))
+        self.frame_demand(true) != FrameDemand::Still
     }
 
     pub fn texture_memory(&self) -> usize {
         self.textures
             .values()
-            .flat_map(|t| &t.images)
+            .flat_map(|t| t.images.iter())
             .map(|t| MTLAllocation::allocatedSize(&**t))
             .sum()
     }
@@ -2931,10 +3091,10 @@ fn scissor(enc: &gpu::Encoder, target: &Texture, uv: [f32; 4]) {
     let (w, h) = (target.width() as f32, target.height() as f32);
     let x = (uv[0] * w).floor() as usize;
     let y = (uv[1] * h).floor() as usize;
-    let x1 = ((uv[2] * w).ceil() as usize).clamp(x + 1, target.width());
-    let y1 = ((uv[3] * h).ceil() as usize).clamp(y + 1, target.height());
     let x = x.min(target.width() - 1);
     let y = y.min(target.height() - 1);
+    let x1 = ((uv[2] * w).ceil() as usize).clamp(x + 1, target.width());
+    let y1 = ((uv[3] * h).ceil() as usize).clamp(y + 1, target.height());
     enc.setScissorRect(MTLScissorRect {
         x,
         y,
@@ -3210,6 +3370,70 @@ impl PuppetGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Metal"]
+    fn package_images_are_weakly_shared_and_sprites_keep_animating() {
+        // Package one 512² image and a two-frame sprite. Keep the two engines
+        // alive together, just like two independent desktop windows.
+        let path = std::env::temp_dir().join(format!("wm-textures-{}.pkg", std::process::id()));
+        let mut data = b"\x08\0\0\0PKGV0008".to_vec();
+        let mut body = Vec::new();
+        let mut image = b"TEXV0005\0TEXI0001\0".to_vec();
+        for i in [0u32, 2, 512, 512, 512, 512, 0] {
+            image.extend(i.to_le_bytes());
+        }
+        image.extend(b"TEXB0003\0");
+        for i in [1u32, u32::MAX, 1, 512, 512, 0, 0, 512 * 512 * 4] {
+            image.extend(i.to_le_bytes());
+        }
+        image.resize(image.len() + 512 * 512 * 4, 255);
+        let mut sprite = image.clone();
+        sprite[22] |= 4;
+        sprite.extend(b"TEXS0001\0\x02\0\0\0");
+        for x in [0, 256] {
+            for i in [0u32, 0.2f32.to_bits(), x, 0, 256, 0, 0, 512] {
+                sprite.extend(i.to_le_bytes());
+            }
+        }
+        let entries = [
+            ("scene.json", br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"id":1,"image":"m.json","origin":"32 32 0","size":"64 64"}]}"#.as_slice()),
+            ("m.json", br#"{"material":"p.json"}"#.as_slice()),
+            ("p.json", br#"{"passes":[{"shader":"genericimage2","textures":["animated"]}]}"#.as_slice()),
+            ("materials/animated.tex", sprite.as_slice()),
+            ("materials/plain.tex", image.as_slice()),
+        ];
+        data.extend((entries.len() as u32).to_le_bytes());
+        for (name, bytes) in entries {
+            data.extend((name.len() as u32).to_le_bytes());
+            data.extend(name.as_bytes());
+            data.extend((body.len() as u32).to_le_bytes());
+            data.extend((bytes.len() as u32).to_le_bytes());
+            body.extend_from_slice(bytes);
+        }
+        data.extend(body);
+        std::fs::write(&path, data).unwrap();
+        let load = || Engine::load(Vfs::open(&path, None).unwrap(), HashMap::new()).unwrap();
+        let mut first = load();
+        let mut second = load();
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+        assert_eq!(first.frame_demand(false), FrameDemand::Continuous);
+        let weak = {
+            let a = first.texture("plain").unwrap();
+            let b = second.texture("plain").unwrap();
+            let raw = second.texture_as("plain", false).unwrap();
+            assert!(std::ptr::eq(&*a.images[0], &*b.images[0]));
+            assert!(!std::ptr::eq(&*a.images[0], &*raw.images[0]));
+            let Images::Shared(image) = &a.images else { panic!("expected a shared bitmap") };
+            Arc::downgrade(image)
+        };
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none(), "no texture lease should survive the last window");
+        std::fs::remove_file(path).unwrap();
+    }
+
 
     #[test]
     fn blurred_backdrop_only_when_the_design_leaves_gaps() {

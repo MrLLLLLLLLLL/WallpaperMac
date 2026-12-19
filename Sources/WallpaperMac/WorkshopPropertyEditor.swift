@@ -63,7 +63,7 @@ struct WorkshopPropertyEditor: View {
                 editorContent
             } else if supportsProperties {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("自定义配置")
+                    Text("当前壁纸配置")
                         .font(AppTheme.Typography.section)
                         .foregroundStyle(AppTheme.Palette.text)
                     Text(configurationMessage ?? "此壁纸没有可编辑的配置项。")
@@ -88,7 +88,7 @@ struct WorkshopPropertyEditor: View {
     private var editorContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text("自定义配置")
+                Text("当前壁纸配置")
                     .font(AppTheme.Typography.section)
                     .foregroundStyle(AppTheme.Palette.text)
                 Text("\(visibleDefinitions.filter(\.isEditable).count)")
@@ -166,8 +166,10 @@ struct WorkshopPropertyEditor: View {
                 }
                 Label(
                     model.playbackDisplayIDs(for: item).isEmpty
-                        ? "应用到显示器后即可查看效果。"
-                        : "应用配置会重新加载当前\(item.type == .scene ? "场景" : "网页")壁纸。",
+                        ? "配置会保存到当前壁纸，应用到显示器后即可查看效果。"
+                        : item.type == .scene
+                            ? "普通场景配置会即时生效；文件配置会重新加载场景。"
+                            : "应用配置会保存并重新加载当前网页壁纸。",
                     systemImage: "arrow.clockwise"
                 )
                 .font(AppTheme.Typography.micro)
@@ -191,6 +193,7 @@ struct WorkshopPropertyEditor: View {
             }
             .toggleStyle(.switch)
             .controlSize(.small)
+            .accessibilityLabel(propertyDisplayName(definition))
 
         case "slider":
             let range = sliderRange(for: definition)
@@ -213,6 +216,7 @@ struct WorkshopPropertyEditor: View {
                         step: sliderStep(for: definition, range: range)
                     )
                     .controlSize(.small)
+                    .accessibilityLabel(propertyDisplayName(definition))
                 } else {
                     unsupportedValue("配置范围无效")
                 }
@@ -234,6 +238,7 @@ struct WorkshopPropertyEditor: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .controlSize(.small)
+                    .accessibilityLabel(propertyDisplayName(definition))
                 }
             }
 
@@ -307,6 +312,7 @@ struct WorkshopPropertyEditor: View {
                 ))
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
+                .accessibilityLabel(propertyDisplayName(definition))
             }
 
         case "text":

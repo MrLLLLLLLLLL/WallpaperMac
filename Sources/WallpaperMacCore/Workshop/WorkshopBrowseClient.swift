@@ -2,11 +2,9 @@ import Foundation
 
 /// One tile in the Workshop browse grid.
 public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
-    /// Presets and authoring-oriented items are hidden from the macOS browser.
-    public static let hiddenBrowseTagNames = ["Preset", "Customizable", "Customisable", "Interactive"]
-    private static let hiddenBrowseTags: Set<String> = Set(
-        hiddenBrowseTagNames.map(Self.normalizedTag)
-    )
+    /// Kept for source compatibility with older callers. The Workshop browser does
+    /// not hide presets, customizable/interactive items, applications, or unknown types.
+    public static let hiddenBrowseTagNames: [String] = []
 
     public let id: String
     public let title: String
@@ -50,19 +48,23 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
         return nil
     }
 
-    public var isHiddenFromBrowse: Bool {
-        tags.contains { Self.hiddenBrowseTags.contains(Self.normalizedTag($0)) }
-    }
+    /// Compatibility property: browsing no longer suppresses any Wallpaper Engine item.
+    public var isHiddenFromBrowse: Bool { false }
 
-    /// Supported standalone wallpaper kinds shown in the Workshop browser.
-    public var isBrowseable: Bool {
-        (kind == .video || kind == .web || kind == .scene) && !isHiddenFromBrowse
+    /// Every available Wallpaper Engine Workshop item is visible, including presets,
+    /// applications and items whose type cannot be inferred from Steam tags.
+    public var isBrowseable: Bool { true }
+
+    public var isPreset: Bool {
+        tags.contains { Self.normalizedTag($0) == "preset" }
     }
 
     /// Tag-level download eligibility; the import planner validates the
-    /// downloaded project's manifest and entry files.
+    /// downloaded project's manifest and entry files. Presets remain visible,
+    /// but are not offered as standalone downloads because their dependency is
+    /// a separate Workshop item.
     public var isImportable: Bool {
-        isBrowseable
+        (kind == .video || kind == .web || kind == .scene) && !isPreset
     }
 
     private static func normalizedTag(_ tag: String) -> String {
@@ -113,7 +115,7 @@ public actor WorkshopBrowseClient {
             case .detailsUnavailable:
                 return "已找到此页工坊条目，但 Steam 暂未返回条目详情。请重试，当前页不会被当作末页。"
             case .videoProjectsOnly:
-                return "创意工坊当前仅显示普通视频、网页和场景壁纸，不显示预设、可自定义或可交互项目。"
+                return "只能查看 Wallpaper Engine 创意工坊中当前可访问的条目。"
             }
         }
     }
@@ -161,7 +163,6 @@ public actor WorkshopBrowseClient {
         items.append(contentsOf: query.excludedKindTags
             .map { ("excludedtags[]", $0) })
         items.append(contentsOf: query.excludedAgeRatingTags.map { ("excludedtags[]", $0) })
-        items.append(contentsOf: WorkshopBrowseItem.hiddenBrowseTagNames.map { ("excludedtags[]", $0) })
         let unreserved = CharacterSet(
             charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
         )
@@ -289,19 +290,21 @@ public actor WorkshopBrowseClient {
             let details = try await enrich(ids: ids)
             guard !details.isEmpty else { throw BrowseError.detailsUnavailable }
             let byID = Dictionary(uniqueKeysWithValues: details.map { ($0.id, $0) })
-            enrichedItems = listing.items.map { byID[$0.id] ?? $0 }
+            // `enrich` has already established Steam availability and the consumer
+            // app. Do not let placeholder cards for unavailable or non-Wallpaper-
+            // Engine items back into the enriched page; no wallpaper kind is filtered.
+            enrichedItems = listing.items.compactMap { byID[$0.id] }
         }
-        // Candidate types are unknown until details arrive. Apply the same
-        // standalone-project policy to every listing and direct lookup.
-        let browseableItems = enrichedItems.filter(\.isBrowseable)
+        // Type selections are explicit user filters. Without one, retain every
+        // available item instead of dropping presets, applications or unknown types.
         let matchingItems = query.map { query in
-            browseableItems.filter { item in
+            enrichedItems.filter { item in
                 let matchesKind = query.kindFilters.isEmpty
                     ? !query.excludedKinds.contains(item.kind)
                     : query.kindFilters.contains(item.kind)
                 return matchesKind && query.matchesAnySelectedTag(in: item.tags)
             }
-        } ?? browseableItems
+        } ?? enrichedItems
         let result = WorkshopBrowsePage(
             items: matchingItems,
             page: listing.page,
@@ -458,7 +461,7 @@ public actor WorkshopBrowseClient {
     public func lookup(itemID: String) async throws -> WorkshopBrowseItem {
         let meta = try await metadataClient.fetch(itemID: itemID)
         let item = Self.tile(from: meta)
-        guard meta.isAvailable, meta.isWallpaperEngineItem, item.isBrowseable else {
+        guard meta.isAvailable, meta.isWallpaperEngineItem else {
             throw BrowseError.videoProjectsOnly
         }
         return item

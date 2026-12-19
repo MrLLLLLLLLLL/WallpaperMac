@@ -1166,6 +1166,19 @@ final class WallpaperManager: ObservableObject {
         playbackStates[displayID] = controller.playbackState
     }
 
+    /// Pushes non-file Scene property edits to the running renderer in place. Returns false
+    /// when there is no live Scene on this display or the update needs a full reload.
+    @discardableResult
+    func updateSceneProperties(displayID: String, item: WallpaperItem, policy: PlaybackPolicy) -> Bool {
+        guard item.type == .scene,
+              assignments[displayID]?.wallpaperID == item.id,
+              let controller = controllers[displayID],
+              controller.updateSceneProperties(item, policy: policy) else { return false }
+        playbackPolicy = policy
+        queueItems[item.id] = item
+        return true
+    }
+
     func reload(displayID: String, policy: PlaybackPolicy) {
         guard controllers[displayID] != nil, let itemID = assignments[displayID]?.wallpaperID else { return }
         guard let display = NSScreen.screens.first(where: { self.displayID(for: $0) == displayID }) else { return }

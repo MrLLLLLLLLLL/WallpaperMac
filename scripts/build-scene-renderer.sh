@@ -102,6 +102,11 @@ PY
     fingerprint="$(scene_fingerprint "$compiler")"
     printf '%s\n%s\n' "$compiler" "$fingerprint" > "$STAMP.tmp.$$"
     mv -f "$STAMP.tmp.$$" "$STAMP"
+    # SwiftPM does not track external -lscene_renderer archives and skips relinking when
+    # the bridge object is unchanged; nudge both executable entry points to force a relink.
+    touch "$BRIDGE/SceneRenderer.swift" \
+        "$ROOT/Sources/WallpaperMac/ApplicationMain.swift" \
+        "$ROOT/Sources/WallpaperMacCoreTests/main.swift"
     print "Built native Scene renderer and refreshed Swift bindings."
 else
     print "Using cached native Scene renderer and checked-in Swift bindings."

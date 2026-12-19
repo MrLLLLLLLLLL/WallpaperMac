@@ -25,6 +25,8 @@ enum WallpaperEngineSceneAssets {
         var candidates = [
             support.appendingPathComponent("WallpaperMac/WallpaperEngineAssets", isDirectory: true),
             support.appendingPathComponent("WallpaperMac/Library/WallpaperEngineAssets", isDirectory: true),
+            // PaperFlow / LiveWallpaper stores the same read-only shared Wallpaper Engine assets.
+            support.appendingPathComponent("LiveWallpaper/WallpaperEngineAssets", isDirectory: true),
         ]
         for root in steamRoots {
             for gameName in ["wallpaper_engine", "Wallpaper Engine"] {

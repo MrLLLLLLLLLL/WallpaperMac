@@ -3084,11 +3084,11 @@ func testWorkshopBrowseURLBuildsFiltersAndPaging() throws {
     )
     try expect(allString.contains("excludedtags%5B%5D=Web") || allString.contains("excludedtags[]=Web"), equals: false, "Web projects are included by default")
     try expect(allString.contains("excludedtags%5B%5D=Scene") || allString.contains("excludedtags[]=Scene"), equals: false, "Scene is included by default")
-    for hiddenTag in WorkshopBrowseItem.hiddenBrowseTagNames {
+    for formerlyHiddenTag in ["Preset", "Customizable", "Customisable", "Interactive", "Application"] {
         try expect(
-            allString.contains("excludedtags%5B%5D=\(hiddenTag)") || allString.contains("excludedtags[]=\(hiddenTag)"),
-            equals: true,
-            "\(hiddenTag) Workshop items are excluded from browse requests"
+            allString.contains("excludedtags%5B%5D=\(formerlyHiddenTag)") || allString.contains("excludedtags[]=\(formerlyHiddenTag)"),
+            equals: false,
+            "\(formerlyHiddenTag) Workshop items are not excluded from browse requests"
         )
     }
 
@@ -3211,12 +3211,14 @@ func testWorkshopBrowseItemKindFromTags() throws {
         fileSizeBytes: nil, itemDescription: ""
     )
     try expect(preset.kind, equals: .web, "preset keeps its web wallpaper kind")
-    try expect(preset.isHiddenFromBrowse, equals: true, "Workshop presets are excluded by browse policy")
-    try expect(preset.isBrowseable, equals: false, "Workshop presets are hidden from browse results")
-    try expect(preset.isImportable, equals: false, "Workshop presets are not downloadable as wallpapers")
+    try expect(preset.isPreset, equals: true, "Preset tag remains available for presentation and import eligibility")
+    try expect(preset.isHiddenFromBrowse, equals: false, "Workshop presets are visible")
+    try expect(preset.isBrowseable, equals: true, "Workshop presets remain in browse results")
+    try expect(preset.isImportable, equals: false, "dependency-backed presets are visible but are not standalone downloads")
+    try expect(app.isBrowseable, equals: true, "Application items remain visible even though they cannot run on macOS")
 }
 
-func testWorkshopBrowseHidesCustomizableAndInteractiveItems() async throws {
+func testWorkshopBrowseKeepsAllItemsWithoutImplicitFilters() async throws {
     func item(_ id: String, tags: [String]) -> WorkshopBrowseItem {
         WorkshopBrowseItem(
             id: id,
@@ -3231,41 +3233,49 @@ func testWorkshopBrowseHidesCustomizableAndInteractiveItems() async throws {
     let ordinaryScene = item("ordinary-scene", tags: ["Scene"])
     let customizableScene = item("customizable-scene", tags: ["Scene", "Customizable"])
     let interactiveWeb = item("interactive-web", tags: ["Web", "Interactive"])
+    let xrayScene = item("xray-scene", tags: ["Scene", "Interactive"])
     let britishSpelling = item("british-spelling", tags: ["Scene", " customisable "])
     let normalizedInteractive = item("normalized-interactive", tags: ["Web", "interactive"])
     let ordinaryWeb = item("ordinary-web", tags: ["Web"])
     let webPreset = item("web-preset", tags: ["Web", "Preset"])
     let videoPreset = item("video-preset", tags: ["Video", " pReSeT \n"])
+    let application = item("application", tags: ["Application"])
+    let unknown = item("unknown", tags: ["Anime"])
 
-    try expect(ordinaryScene.isBrowseable, equals: true, "ordinary Scene wallpapers remain visible")
-    try expect(ordinaryWeb.isBrowseable, equals: true, "ordinary Web wallpapers remain visible")
+    let allItems = [
+        ordinaryScene, customizableScene, interactiveWeb, xrayScene, britishSpelling,
+        normalizedInteractive, ordinaryWeb, webPreset, videoPreset, application, unknown,
+    ]
+    for entry in allItems {
+        try expect(entry.isHiddenFromBrowse, equals: false, "\(entry.id) is never hidden by a tag")
+        try expect(entry.isBrowseable, equals: true, "\(entry.id) remains visible")
+    }
     try expect(ordinaryWeb.isImportable, equals: true, "ordinary Web wallpapers can be downloaded")
-    try expect(webPreset.isHiddenFromBrowse, equals: true, "Web presets are marked hidden")
-    try expect(videoPreset.isHiddenFromBrowse, equals: true, "preset matching ignores case and whitespace")
-    try expect(videoPreset.isBrowseable, equals: false, "video presets are hidden regardless of type")
-    try expect(webPreset.isImportable, equals: false, "Web presets cannot be downloaded")
-    try expect(customizableScene.isHiddenFromBrowse, equals: true, "Customizable items are marked hidden")
-    try expect(interactiveWeb.isHiddenFromBrowse, equals: true, "Interactive items are marked hidden")
-    try expect(britishSpelling.isHiddenFromBrowse, equals: true, "Customisable spelling is covered")
-    try expect(normalizedInteractive.isHiddenFromBrowse, equals: true, "tag matching ignores case and whitespace")
+    try expect(interactiveWeb.isImportable, equals: true, "Interactive Web items can be downloaded")
+    try expect(xrayScene.isImportable, equals: true, "Interactive X-ray Scene items can be downloaded")
+    try expect(customizableScene.isImportable, equals: true, "Customizable Scene items can be downloaded")
+    try expect(!webPreset.isImportable && !videoPreset.isImportable, "presets stay visible without offering a dependency-incomplete download")
+    try expect(!application.isImportable && !unknown.isImportable, "unsupported kinds remain view-only")
 
-    let listing = WorkshopBrowsePage(
-        items: [ordinaryScene, customizableScene, interactiveWeb, britishSpelling, normalizedInteractive, ordinaryWeb, webPreset, videoPreset],
-        page: 1,
-        hasNext: false
-    )
+    let listing = WorkshopBrowsePage(items: allItems, page: 1, hasNext: false)
     let result = try await WorkshopBrowseClient().loadDetails(
         for: listing,
         query: WorkshopBrowseQuery(kindFilters: [.web, .scene])
     )
     try expect(
         result.items.map(\.id),
-        equals: ["ordinary-scene", "ordinary-web"],
-        "presets, customizable and interactive items never reach the Workshop grid"
+        equals: [
+            "ordinary-scene", "customizable-scene", "interactive-web", "xray-scene",
+            "british-spelling", "normalized-interactive", "ordinary-web", "web-preset",
+        ],
+        "explicit type filters keep every matching Web and Scene item, including presets"
     )
-    try expect(customizableScene.isImportable, equals: false, "hidden Scene items cannot be queued")
     let unfiltered = try await WorkshopBrowseClient().loadDetails(for: listing)
-    try expect(unfiltered.items.map(\.id), equals: ["ordinary-scene", "ordinary-web"], "preset hiding also applies without a query")
+    try expect(
+        unfiltered.items.map(\.id),
+        equals: allItems.map(\.id),
+        "no query preserves presets, customizable items, applications and unknown types"
+    )
 }
 
 func testWorkshopDownloadMatcherAndPersistentIdentity() throws {
@@ -3538,7 +3548,7 @@ func testWorkshopPropertyUpdatePreservesUnrelatedWallpaperState() throws {
 func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     let base = WorkshopBrowseQuery()
     try expect(base.kindTag, equals: nil, "no type filter by default")
-    try expect(base.excludedKindTags, equals: ["Application"], "default results include video, Web and Scene projects")
+    try expect(base.excludedKindTags, equals: [], "default results do not exclude any Workshop type")
     try expect(base.sort, equals: .trending, "default sort trending")
 
     // Type filter pins the type and suppresses sibling exclusions.
@@ -3568,8 +3578,8 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     )
     try expect(
         ratedString.contains("excludedtags%5B%5D=Application") || ratedString.contains("excludedtags[]=Application"),
-        equals: true,
-        "Application excluded alongside rating"
+        equals: false,
+        "Application remains visible alongside rating"
     )
     try expect(
         ratedString.contains("excludedtags%5B%5D=Scene") || ratedString.contains("excludedtags[]=Scene"),
@@ -3599,7 +3609,7 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
     try expect(multiFacet.excludedAgeRatingTags, equals: ["Questionable"], "multi-rating selection uses OR exclusions")
     let multiFacetURL = WorkshopBrowseClient.browseURL(for: multiFacet).absoluteString
     try expect(multiFacetURL.contains("excludedtags%5B%5D=Questionable"), equals: true, "unselected age rating excluded")
-    try expect(multiFacetURL.contains("requiredtags%5B%5D=Preset"), equals: false, "Preset is not a regular tag filter")
+    try expect(multiFacetURL.contains("requiredtags%5B%5D=Preset"), equals: true, "Preset can be used as an explicit required tag")
     try expect(multiFacetURL.contains("requiredtags%5B%5D=Audio%20responsive"), equals: true, "second Workshop tag required")
 
     let allPresetTags = WorkshopBrowseQuery(
@@ -3607,16 +3617,16 @@ func testWorkshopBrowseQueryBuildsSortAndRating() throws {
         requiredTags: [" pReSeT ", "Audio responsive"],
         matchingAnyTags: ["Preset", "Anime", " 1080p "]
     )
-    try expect(allPresetTags.requiredTagList, equals: ["Audio responsive"], "Preset never enters the ordinary tag list")
-    try expect(allPresetTags.matchingAnyTags, equals: ["Anime", "1080p"], "hiding presets preserves ordinary tags and resolutions")
-    let nonPresetsURL = WorkshopBrowseClient.browseURL(for: allPresetTags).absoluteString
-    try expect(nonPresetsURL.contains("excludedtags%5B%5D=Preset"), equals: true, "every query excludes Preset")
-    try expect(nonPresetsURL.contains("requiredtags%5B%5D=Preset"), equals: false, "preset inclusion cannot be requested")
-    try expect(nonPresetsURL.contains("requiredtags%5B%5D=Web"), equals: true, "Web-only filtering remains available")
-    try expect(nonPresetsURL.contains("Audio%20responsive"), equals: true, "preset exclusion does not disable ordinary required tags")
+    try expect(allPresetTags.requiredTagList, equals: ["Audio responsive", "pReSeT"], "Preset is trimmed and retained as an ordinary tag")
+    try expect(allPresetTags.matchingAnyTags, equals: ["Preset", "Anime", "1080p"], "Preset also remains available to disjunctive tag filters")
+    let presetsURL = WorkshopBrowseClient.browseURL(for: allPresetTags).absoluteString
+    try expect(presetsURL.contains("excludedtags%5B%5D=Preset"), equals: false, "no query implicitly excludes Preset")
+    try expect(presetsURL.contains("requiredtags%5B%5D=pReSeT"), equals: true, "preset inclusion can be requested explicitly")
+    try expect(presetsURL.contains("requiredtags%5B%5D=Web"), equals: true, "Web-only filtering remains available")
+    try expect(presetsURL.contains("Audio%20responsive"), equals: true, "Preset filtering does not disable other required tags")
     var mutatedQuery = WorkshopBrowseQuery()
     mutatedQuery.requiredTags = ["Preset"]
-    try expect(mutatedQuery.requiredTagList, equals: [], "changing query tags cannot re-enable presets")
+    try expect(mutatedQuery.requiredTagList, equals: ["Preset"], "mutating query tags cannot implicitly remove presets")
 
     let anyTags = WorkshopBrowseQuery(matchingAnyTags: ["Anime", "1080p"])
     try expect(anyTags.matchesAnySelectedTag(in: ["Video", "Anime"]), equals: true, "one matching optional tag is enough")
@@ -3740,7 +3750,7 @@ func testWorkshopBrowseTagDirectoryUsesSteamQueryNames() throws {
     try expect(tags.contains("Anime"), "catalog keeps Steam's canonical Anime query value")
     try expect(tags.contains("CGI"), "catalog preserves acronym capitalization")
     try expect(tags.contains("Cyberpunk"), "catalog includes common style tags")
-    try expect(tags.contains("Preset"), equals: false, "preset remains its own property filter")
+    try expect(tags.contains("Preset"), equals: true, "Preset is available as an explicit ordinary tag filter")
     try expect(tags.contains("Video"), equals: false, "type remains its own filter")
     try expect(tags.contains("Everyone"), equals: false, "age rating remains its own filter")
     try expect(tags.contains("1920x1080"), equals: false, "resolution is not mixed into ordinary tags")
@@ -3843,9 +3853,9 @@ func testWorkshopBrowseExposesSelectableWallpaperTypes() async throws {
     let metadataClient = WorkshopMetadataClient(session: session)
     let client = WorkshopBrowseClient(session: session, metadataClient: metadataClient)
     let results = try await client.browse(for: WorkshopBrowseQuery())
-    try expect(results.items.map(\.id), equals: ["1111111111", "2222222222", "3333333333", "4444444444"], "default browse includes ordinary Video, Web and Scene projects")
-    try expect(results.items.map(\.kind), equals: [.video, .web, .scene, .web], "supported project kinds are retained")
-    try expect(results.items.contains(where: \.isHiddenFromBrowse), equals: false, "hidden items do not reach the default browse")
+    try expect(results.items.map(\.id), equals: ["1111111111", "2222222222", "3333333333", "4444444444", "5555555555", "6666666666"], "default browse includes unknown types and presets as well as Video, Web and Scene")
+    try expect(results.items.map(\.kind), equals: [.video, .web, .scene, .web, .unknown, .video], "all Wallpaper Engine item kinds are retained")
+    try expect(results.items.contains(where: \.isHiddenFromBrowse), equals: false, "no item is marked hidden by the browse policy")
 
     let scenes = try await client.browse(for: WorkshopBrowseQuery(kindFilter: .scene))
     try expect(scenes.items.map(\.id), equals: ["3333333333"], "explicit Scene filter only returns Scene projects")
@@ -3856,15 +3866,18 @@ func testWorkshopBrowseExposesSelectableWallpaperTypes() async throws {
     try expect(web.items.first?.isImportable, equals: true, "ordinary Web projects can be downloaded")
 
     let videoOrWeb = try await client.browse(for: WorkshopBrowseQuery(kindFilters: [.video, .web]))
-    try expect(videoOrWeb.items.map(\.id), equals: ["1111111111", "2222222222", "4444444444"], "multiple type selections use OR semantics and hide presets")
+    try expect(videoOrWeb.items.map(\.id), equals: ["1111111111", "2222222222", "4444444444", "6666666666"], "multiple type selections use OR semantics and retain presets")
 
     let lookedUpWeb = try await client.lookup(itemID: "2222222222")
     try expect(lookedUpWeb.kind, equals: .web, "direct lookup can show Web details")
     try expect(lookedUpWeb.isImportable, equals: true, "direct lookup enables ordinary Web download")
 
-    for unsupportedID in [
-        "5555555555", "6666666666", "7777777777"
-    ] {
+    let lookedUpUnknown = try await client.lookup(itemID: "5555555555")
+    try expect(lookedUpUnknown.isBrowseable && !lookedUpUnknown.isImportable, equals: true, "direct lookup shows unknown Wallpaper Engine items without offering an invalid download")
+    let lookedUpPreset = try await client.lookup(itemID: "6666666666")
+    try expect(lookedUpPreset.isPreset && lookedUpPreset.isBrowseable, equals: true, "direct lookup shows presets")
+
+    for unsupportedID in ["7777777777"] {
         do {
             _ = try await client.lookup(itemID: unsupportedID)
             throw TestFailure(message: "direct lookup must reject unsupported Workshop project \(unsupportedID)")
@@ -4967,7 +4980,7 @@ let tests: [(String, () throws -> Void)] = [
     ("extracts workshop browse ids from html", testWorkshopBrowseItemIDsFromHTMLMarkers),
     ("reads Workshop names before detail metadata", testWorkshopBrowseSummariesReadTitlesBeforeDetails),
     ("maps browse item kinds from tags", testWorkshopBrowseItemKindFromTags),
-    ("hides Customizable and Interactive Workshop items", { try runAsyncTest { try await testWorkshopBrowseHidesCustomizableAndInteractiveItems() } }),
+    ("keeps all Workshop items without implicit filters", { try runAsyncTest { try await testWorkshopBrowseKeepsAllItemsWithoutImplicitFilters() } }),
     ("queues workshop downloads in FIFO order", testWorkshopDownloadQueuePreservesFIFOAndDeduplicates),
     ("retains auto-skipped Workshop items and advances queue", testWorkshopDownloadQueueKeepsSkippedItemAndFindsNextPending),
     ("automatically retries Workshop failures three times", testWorkshopDownloadRetryPolicyAllowsThreeRetriesThenSkips),
@@ -4984,7 +4997,10 @@ let tests: [(String, () throws -> Void)] = [
     ("steam login gate never reprompts after dismiss", testSteamLoginGateNeverRepromptsAfterDismiss),
     ("steam login command keeps password out of argv", testSteamLoginCommandNeverPutsPasswordInArgv),
     ("metadata parseAll drops bad rows", testMetadataParserParseAllDropsBadRows),
-    ("keeps deleted placeholders across reorder", testQueueReorderKeepsDeletedPlaceholders)
+    ("keeps deleted placeholders across reorder", testQueueReorderKeepsDeletedPlaceholders),
+    ("emits only changed Scene property JSON fragments", testScenePropertyUpdateEmitsOnlyChangedJSONFragments),
+    ("detects file-backed Scene property changes", testScenePropertyUpdateDetectsFileBackedChanges),
+    ("derives Scene permission verification states", testScenePermissionSnapshotDerivesVerificationStates)
 ]
 
 // Prints the generated installer for the end-to-end update smoke test.

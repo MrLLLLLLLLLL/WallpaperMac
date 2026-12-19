@@ -5,10 +5,28 @@ import WebKit
 import WallpaperMacCore
 
 final class WallpaperWindow: NSWindow {
-    private var allowsMouseEvents: Bool
+    enum InteractionLayer {
+        /// Scene input is routed only for blank desktop areas; keep Finder icons above it.
+        case desktop
+        /// Interactive web content owns the gesture and must sit above desktop icons.
+        case webContent
+    }
 
-    init(screen: NSScreen, allowsMouseEvents: Bool = false) {
+    private var allowsMouseEvents: Bool
+    private let interactionLayer: InteractionLayer
+
+    // Preserve the display's full frame, including the area beneath the menu bar.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
+    init(
+        screen: NSScreen,
+        allowsMouseEvents: Bool = false,
+        interactionLayer: InteractionLayer = .desktop
+    ) {
         self.allowsMouseEvents = allowsMouseEvents
+        self.interactionLayer = interactionLayer
         super.init(
             contentRect: screen.frame,
             styleMask: [.borderless],
@@ -22,8 +40,10 @@ final class WallpaperWindow: NSWindow {
         hasShadow = false
         ignoresMouseEvents = !allowsMouseEvents
         acceptsMouseMovedEvents = allowsMouseEvents
-        level = Self.wallpaperLevel(interactive: allowsMouseEvents)
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        level = Self.wallpaperLevel(allowsMouseEvents: allowsMouseEvents, interactionLayer: interactionLayer)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        canHide = false
+        isExcludedFromWindowsMenu = true
         // These windows are recreated for every queue transition. Allow AppKit
         // to release the native window once the controller has torn it down.
         isReleasedWhenClosed = true
@@ -33,20 +53,18 @@ final class WallpaperWindow: NSWindow {
         allowsMouseEvents = enabled
         ignoresMouseEvents = !enabled
         acceptsMouseMovedEvents = enabled
-        level = Self.wallpaperLevel(interactive: enabled)
+        level = Self.wallpaperLevel(allowsMouseEvents: enabled, interactionLayer: interactionLayer)
     }
 
-    private static func wallpaperLevel(interactive: Bool) -> NSWindow.Level {
-        let desktopLevel = Int(CGWindowLevelForKey(.desktopWindow))
-        guard interactive else {
-            return NSWindow.Level(rawValue: desktopLevel)
+    private static func wallpaperLevel(
+        allowsMouseEvents: Bool,
+        interactionLayer: InteractionLayer
+    ) -> NSWindow.Level {
+        if allowsMouseEvents, interactionLayer == .webContent {
+            return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         }
-
-        let iconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
-        guard iconLevel > desktopLevel + 1 else {
-            return NSWindow.Level(rawValue: desktopLevel)
-        }
-        return NSWindow.Level(rawValue: desktopLevel + (iconLevel - desktopLevel) / 2)
+        // Sit above the system desktop background while remaining below desktop icons.
+        return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
     }
 
     override var canBecomeKey: Bool {

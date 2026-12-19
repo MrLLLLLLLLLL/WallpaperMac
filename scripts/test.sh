@@ -39,6 +39,7 @@ case "$MODE" in
         ./scripts/validate-web-wallpaper-template.sh
         ./scripts/build-scene-renderer.sh
         swift build
+        swift build --product WallpaperMacCoreTests
         if (( $# == 1 )); then
             "$ROOT/.build/debug/WallpaperMacCoreTests" --filter "$1"
         else

@@ -29,7 +29,9 @@ final class WallpaperWindowController: NSWindowController {
         let window = WallpaperWindow(
             screen: screen,
             allowsMouseEvents: item.type == .scene
-                || (item.type == .web && policy.webWallpaperInteractionEnabled)
+                ? SceneDesktopInteraction.shared.hasPermission
+                : (item.type == .web && policy.webWallpaperInteractionEnabled),
+            interactionLayer: item.type == .web ? .webContent : .desktop
         )
         // Wallpaper content follows the system appearance, not the app chrome theme.
         window.appearance = SystemAppearance.current
@@ -70,9 +72,15 @@ final class WallpaperWindowController: NSWindowController {
         if isWebWallpaper {
             (window as? WallpaperWindow)?.setAllowsMouseEvents(enabled)
         } else if isSceneWallpaper {
-            (window as? WallpaperWindow)?.setAllowsMouseEvents(true)
+            (window as? WallpaperWindow)?.setAllowsMouseEvents(SceneDesktopInteraction.shared.hasPermission)
         }
         wallpaperContentView.setWebInteractionEnabled(enabled)
+    }
+
+    /// Returns false when the change requires a full renderer reload (e.g. file properties).
+    @discardableResult
+    func updateSceneProperties(_ item: WallpaperItem, policy: PlaybackPolicy) -> Bool {
+        wallpaperContentView.updateSceneProperties(item, policy: policy)
     }
 
     func setSystemSuspended(_ suspended: Bool, reloadWebContentOnResume: Bool) {

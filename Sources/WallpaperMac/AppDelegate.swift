@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var terminationTask: Task<Void, Never>?
     private var terminationPrepared = false
+    private var didPromptScenePermission = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureMainMenu()
@@ -55,6 +56,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // menu-bar session, independent of the settings UI.
         UpdateService.shared.updateAutomaticPreferences()
         LockScreenWallpaperService.shared.updatePreference()
+
+        NotificationCenter.default.addObserver(
+            forName: .wallpaperMacScenePermissionNeeded,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.presentScenePermissionPrompt()
+            }
+        }
 
         // Local loopback server for web wallpapers (file:// breaks WebGL and
         // fetch). Failure
@@ -291,13 +302,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindowController?.presentSteamWorkshopBrowse()
     }
 
-    func showSettingsWindow() {
+    func showSettingsWindow(category: SettingsCategory? = nil) {
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController()
+        }
+        if let category {
+            NotificationCenter.default.post(name: .wallpaperMacSettingsSelectCategory, object: category.rawValue)
         }
         settingsWindowController?.showWindow(nil)
         settingsWindowController?.window?.makeKeyAndOrderFront(nil)
         activateApplication()
+    }
+
+    private func presentScenePermissionPrompt() {
+        guard !didPromptScenePermission, !SceneDesktopInteraction.shared.hasPermission else { return }
+        didPromptScenePermission = true
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "要启用桌面空白处的点击和拖动吗？"
+        alert.informativeText = "部分 X-ray 壁纸可直接跟随鼠标移动。授权辅助功能后，应用可以识别桌面空白处的点击和拖动。你也可以稍后在“设置 → 交互”中验证权限。"
+        alert.addButton(withTitle: "验证并授权")
+        alert.addButton(withTitle: "稍后")
+        if alert.runModal() == .alertFirstButtonReturn {
+            showSettingsWindow(category: .interaction)
+            _ = SceneDesktopInteraction.shared.verifyPermission(promptIfNeeded: true)
+        }
     }
 
     /// A direct-exec launched copy can start behind the previously active app.

@@ -660,6 +660,11 @@ public protocol RendererProtocol : AnyObject {
      */
     func stop()
 
+    /**
+     * Whether any shader in the loaded scene samples `g_AudioSpectrum*`.
+     */
+    func usesAudio()  -> Bool
+
 }
 
 open class Renderer:
@@ -968,6 +973,16 @@ open func stop() {try! rustCall() {
     uniffi_scene_renderer_fn_method_renderer_stop(self.uniffiClonePointer(),$0
     )
 }
+}
+
+    /**
+     * Whether any shader in the loaded scene samples `g_AudioSpectrum*`.
+     */
+open func usesAudio() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_scene_renderer_fn_method_renderer_uses_audio(self.uniffiClonePointer(),$0
+    )
+})
 }
 
 
@@ -1575,6 +1590,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scene_renderer_checksum_method_renderer_stop() != 28675) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scene_renderer_checksum_method_renderer_uses_audio() != 57065) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scene_renderer_checksum_constructor_renderer_new() != 21675) {

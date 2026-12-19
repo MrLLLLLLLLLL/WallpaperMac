@@ -133,7 +133,9 @@ struct SteamWorkshopBrowseSheet: View {
     private var workshopDownloadRetryLimit = WorkshopDownloadRetryPolicy.defaultRetryLimit
     @State private var searchText = ""
     @FocusState private var isSearchFocused: Bool
-    @State private var selectedKindFilters: Set<WorkshopKind> = [.video, .web, .scene]
+    // No selected type means every Workshop type is shown, including applications
+    // and items whose tags do not declare a known type.
+    @State private var selectedKindFilters: Set<WorkshopKind> = []
     @State private var selectedAgeRatings: Set<WorkshopAgeRating> = []
     @State private var selectedTags: Set<String> = []
     @State private var selectedResolutionTags: Set<String> = []
@@ -232,7 +234,7 @@ struct SteamWorkshopBrowseSheet: View {
             + (sort == .trending ? 0 : 1)
     }
 
-    private static let defaultKindFilters: Set<WorkshopKind> = [.video, .web, .scene]
+    private static let defaultKindFilters: Set<WorkshopKind> = []
 
     private var hasTagFilterSelection: Bool {
         !selectedTags.isEmpty || !selectedResolutionTags.isEmpty
@@ -243,7 +245,7 @@ struct SteamWorkshopBrowseSheet: View {
             search: searchText.trimmingCharacters(in: .whitespacesAndNewlines),
             sort: sort,
             page: page,
-            excludedKinds: [.application],
+            excludedKinds: [],
             kindFilters: selectedKindFilters,
             ageRatings: selectedAgeRatings,
             matchingAnyTags: selectedTags.union(selectedResolutionTags)
@@ -604,7 +606,7 @@ struct SteamWorkshopBrowseSheet: View {
                         selectedCount: selectedKindFilters.count,
                         isExpanded: $isTypeSectionExpanded
                     ) {
-                        Text(filterText("可多选，显示任一类型", "Select any types to include"))
+                        Text(filterText("不选类型时显示全部；可多选筛选", "All types are shown unless you select a filter"))
                             .font(AppTheme.Typography.micro)
                             .foregroundStyle(AppTheme.Palette.textTertiary)
                         ForEach([WorkshopKind.video, .web, .scene], id: \.self) { kind in
@@ -1563,6 +1565,9 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func kindNote(_ item: WorkshopBrowseItem) -> String {
+        if item.isPreset {
+            return "预设条目会完整显示；当前仅展示预设，不直接导入其依赖项目。"
+        }
         switch item.kind {
         case .web:
             return "网页壁纸将下载完整项目并导入壁纸库，使用内置网页播放器播放。"

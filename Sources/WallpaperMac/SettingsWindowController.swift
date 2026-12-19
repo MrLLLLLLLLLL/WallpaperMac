@@ -83,6 +83,9 @@ private struct SettingsView: View {
     @ObservedObject private var updateService = UpdateService.shared
     @ObservedObject private var themeStore = ThemeStore.shared
     @State private var category: SettingsCategory = .general
+    private let categorySelectionPublisher = NotificationCenter.default.publisher(
+        for: .wallpaperMacSettingsSelectCategory
+    )
     @State private var hideHiddenHotKey = HotKeyShortcut.defaultHideHidden
     @State private var hotKeyMessage: String?
     @State private var isRecordingHotKey = false
@@ -178,6 +181,11 @@ private struct SettingsView: View {
         }
         .onChange(of: isRecordingHotKey) { recording in
             GlobalHotKeyService.shared.isRecordingHotKey = recording
+        }
+        .onReceive(categorySelectionPublisher) { note in
+            if let raw = note.object as? String, let selected = SettingsCategory(rawValue: raw) {
+                category = selected
+            }
         }
         .onChange(of: category) { _ in
             isRecordingHotKey = false
@@ -968,6 +976,11 @@ private struct SettingsView: View {
     }
 }
 
+extension Notification.Name {
+    static let wallpaperMacSettingsSelectCategory = Notification.Name("WallpaperMac.settings.selectCategory")
+    static let wallpaperMacScenePermissionNeeded = Notification.Name("WallpaperMac.scene.permissionNeeded")
+}
+
 enum SettingsCategory: String, CaseIterable, Identifiable {
     case general
     case appearance
@@ -996,7 +1009,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .general: return "壁纸库位置、导入方式与显示器入口"
         case .appearance: return "六套基于一天光线的界面主题"
         case .playback: return "静音、循环、适配与节能策略"
-        case .interaction: return "网页壁纸点击与快捷键"
+        case .interaction: return "场景交互权限、网页点击与快捷键"
         case .steam: return "工坊账号、筛选语言与预览缓存"
         case .startup: return "登录项与软件更新"
         case .about: return "版本、构建与项目信息"

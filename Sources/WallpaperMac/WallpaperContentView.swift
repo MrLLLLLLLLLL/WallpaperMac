@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Combine
 import CoreMedia
 import QuartzCore
 import SceneBridge
@@ -28,6 +29,8 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     /// The user's requested playback state. System suspension never changes this value.
     private var isPlaying: Bool
     private var isSystemSuspended = false
+    private var isWindowOccluded = false
+    private weak var occlusionObservedWindow: NSWindow?
     private var webInteractionEnabled: Bool
     private let reloadWebContentOnResume: Bool
     private var navigationAuthorizer = ExternalNavigationAuthorizer()
@@ -62,11 +65,17 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private let onWebContentReady: (() -> Void)?
     private var sceneMetalView: SceneMetalHostView?
     private var sceneRenderer: Renderer?
+    private var sceneRendererBox: SceneRendererBox?
+    private var scenePropertyValues: [String: WorkshopJSONValue] = [:]
+    private var sceneUsesAudio = false
+    private var sceneAudioToken: UUID?
+    private var appliedSceneVisible: Bool?
     private var sceneRendererTask: Task<Void, Never>?
     private var sceneRendererGeneration = UUID()
     private let sceneRendererDisplayID = UUID().uuidString
     private var sceneErrorLabel: NSTextField?
     private var sceneTrackingArea: NSTrackingArea?
+    private var scenePermissionCancellable: AnyCancellable?
 
     var playbackState: WallpaperManager.PlaybackState {
         switch item.type {
@@ -136,6 +145,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     func teardown() {
         guard !isTornDown else { return }
         SceneDesktopInteraction.shared.unregister(self)
+        stopObservingWindowOcclusion()
         isTornDown = true
         webContentReady = false
         releasePlaybackResources()
@@ -149,6 +159,12 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         sceneRendererGeneration = UUID()
         sceneRendererTask?.cancel()
         sceneRendererTask = nil
+        scenePermissionCancellable = nil
+        stopSceneAudioCapture()
+        sceneRendererBox = nil
+        scenePropertyValues = [:]
+        sceneUsesAudio = false
+        appliedSceneVisible = nil
         if let sceneRenderer {
             sceneRenderer.setVisible(visible: false)
             sceneRenderer.detachLayer(displayId: sceneRendererDisplayID)
@@ -262,10 +278,27 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        stopObservingWindowOcclusion()
+        occlusionObservedWindow = window
+        if let window {
+            isWindowOccluded = !window.occlusionState.contains(.visible)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(wallpaperWindowDidChangeOcclusionState(_:)),
+                name: NSWindow.didChangeOcclusionStateNotification,
+                object: window
+            )
+        } else {
+            isWindowOccluded = false
+        }
         if item.type == .web, let webView {
             window?.makeFirstResponder(webView)
         }
+        if item.type == .scene {
+            (window as? WallpaperWindow)?.setAllowsMouseEvents(SceneDesktopInteraction.shared.hasPermission)
+        }
         installWebNavSelfTestObserver()
+        applySceneVisibility()
     }
 
     /// Test-only: synthesize a real NSEvent pair through the view hierarchy
@@ -429,6 +462,24 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         addTrackingArea(trackingArea)
     }
 
+    private func stopObservingWindowOcclusion() {
+        guard let oldWindow = occlusionObservedWindow else { return }
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: oldWindow
+        )
+        occlusionObservedWindow = nil
+    }
+
+    @objc private func wallpaperWindowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === occlusionObservedWindow else { return }
+        isWindowOccluded = !window.occlusionState.contains(.visible)
+        applySceneVisibility()
+        updateSceneAudioCapture()
+        SceneDesktopInteraction.shared.refresh()
+    }
+
     override func layout() {
         super.layout()
         let sizeChanged = lastPresentationBounds != bounds.size
@@ -507,7 +558,8 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         case .scene:
             if !shouldPlay { sceneRenderer?.setPointerDown(down: false) }
             SceneDesktopInteraction.shared.refresh()
-            sceneRenderer?.setVisible(visible: !isSystemSuspended)
+            applySceneVisibility()
+            updateSceneAudioCapture()
             if shouldPlay {
                 sceneRenderer?.play()
             } else {
@@ -628,7 +680,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
                     box.renderer.stop()
                     return
                 }
-                self.installSceneRenderer(box.renderer)
+                self.installSceneRenderer(box)
                 guard self.sceneRenderer === box.renderer else { return }
                 let warnings = await box.diagnostics()
                 guard !Task.isCancelled, self.sceneRendererGeneration == generation else { return }
@@ -643,14 +695,40 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    private func installSceneRenderer(_ renderer: Renderer) {
+    private func installSceneRenderer(_ box: SceneRendererBox) {
+        let renderer = box.renderer
         guard let metalLayer = sceneMetalView?.metalLayer else {
             renderer.stop()
             showSceneRendererError(WallpaperContentError.cannotLoadResource(item.sourceURL))
             return
         }
         sceneRenderer = renderer
+        sceneRendererBox = box
+        if let project = WallpaperEngineSceneCompatibility.resolvedProject(at: item.sourceURL) {
+            scenePropertyValues = WorkshopPropertyValues.merging(
+                manifestValues: project.manifest?.propertyValues ?? [:],
+                storedDefaults: item.workshopPropertyDefaults ?? [:],
+                userValues: item.workshopProperties ?? [:],
+                definitions: project.manifest?.propertyDefinitions ?? []
+            )
+        } else {
+            scenePropertyValues = item.workshopProperties ?? [:]
+        }
+        sceneUsesAudio = renderer.usesAudio()
+        if sceneUsesAudio {
+            renderer.setAudioResponse(enabled: true)
+        }
+        (window as? WallpaperWindow)?.setAllowsMouseEvents(SceneDesktopInteraction.shared.hasPermission)
+        scenePermissionCancellable = SceneDesktopInteraction.shared.$hasPermission
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] trusted in
+                guard let self, !self.isTornDown, self.item.type == .scene else { return }
+                (self.window as? WallpaperWindow)?.setAllowsMouseEvents(trusted)
+            }
         SceneDesktopInteraction.shared.register(self)
+        if !SceneDesktopInteraction.shared.hasPermission {
+            NotificationCenter.default.post(name: .wallpaperMacScenePermissionNeeded, object: nil)
+        }
         let (width, height) = sceneDrawableSize
         metalLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
         // The FFI entry point retains the layer synchronously before enqueue.
@@ -665,11 +743,72 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         }
         renderer.setFitMode(mode: sceneRendererFitMode)
         renderer.setMuted(muted: isMuted)
-        renderer.setVisible(visible: !isSystemSuspended)
+        appliedSceneVisible = nil
+        applySceneVisibility()
+        updateSceneAudioCapture()
         if isPlaying && !isSystemSuspended {
             renderer.play()
         } else {
             renderer.pause()
+        }
+    }
+
+    /// Applies non-file Scene property edits to the live renderer without recreating the window
+    /// or re-decoding textures. Returns false when the caller must fall back to a full reload.
+    @discardableResult
+    func updateSceneProperties(_ newItem: WallpaperItem, policy: PlaybackPolicy) -> Bool {
+        guard item.type == .scene, newItem.type == .scene,
+              newItem.id == item.id, newItem.sourceURL == item.sourceURL,
+              !isTornDown, let renderer = sceneRenderer,
+              let project = WallpaperEngineSceneCompatibility.resolvedProject(at: item.sourceURL) else {
+            return false
+        }
+        let definitions = project.manifest?.propertyDefinitions ?? []
+        let newValues = WorkshopPropertyValues.merging(
+            manifestValues: project.manifest?.propertyValues ?? [:],
+            storedDefaults: newItem.workshopPropertyDefaults ?? [:],
+            userValues: newItem.workshopProperties ?? [:],
+            definitions: definitions
+        )
+        guard !ScenePropertyUpdate.hasFileChanges(
+            from: scenePropertyValues, to: newValues, definitions: definitions, selectedFiles: [:]
+        ) else { return false }
+        // Each call rebuilds the scene and its scripts. Apply a multi-field edit once.
+        let changed = ScenePropertyUpdate.changedValues(from: scenePropertyValues, to: newValues)
+        if !changed.isEmpty {
+            guard let data = try? JSONEncoder().encode(changed) else { return false }
+            renderer.applyProperties(valuesJson: String(decoding: data, as: UTF8.self))
+        }
+        scenePropertyValues = newValues
+        setMuted(policy.isMuted)
+        setFitMode(newItem.effectiveFitMode(global: policy.fitMode))
+        setPlaybackEnabled(policy.isPlaying)
+        return true
+    }
+
+    /// System audio is captured only while a visible, playing scene actually uses audio uniforms.
+    private func updateSceneAudioCapture() {
+        let shouldCapture = sceneUsesAudio && sceneRenderer != nil && !isTornDown
+            && isPlaying && !isSystemSuspended && !isWindowOccluded
+        guard shouldCapture else {
+            stopSceneAudioCapture()
+            return
+        }
+        guard #available(macOS 14.2, *), sceneAudioToken == nil, let box = sceneRendererBox else { return }
+        do {
+            sceneAudioToken = try SceneAudioSource.shared.subscribe { left, right in
+                box.renderer.setAudioSpectrum(left: left, right: right)
+            }
+        } catch {
+            NSLog("WallpaperMac Scene audio capture unavailable: %@", error.localizedDescription)
+        }
+    }
+
+    private func stopSceneAudioCapture() {
+        guard let token = sceneAudioToken else { return }
+        sceneAudioToken = nil
+        if #available(macOS 14.2, *) {
+            SceneAudioSource.shared.unsubscribe(token)
         }
     }
 
@@ -682,7 +821,8 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     }
 
     var acceptsSceneDesktopInput: Bool {
-        item.type == .scene && !isTornDown && !isSystemSuspended && isPlaying && sceneRenderer != nil
+        item.type == .scene && !isTornDown && !isSystemSuspended && !isWindowOccluded
+            && isPlaying && sceneRenderer != nil
     }
 
     func receiveSceneDesktopPointer(_ point: NSPoint, down: Bool? = nil) {
@@ -714,6 +854,14 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         guard let sceneRenderer else { return }
         let (width, height) = sceneDrawableSize
         sceneRenderer.resize(width: width, height: height)
+    }
+
+    private func applySceneVisibility() {
+        let visible = !isSystemSuspended && !isWindowOccluded
+        guard appliedSceneVisible != visible else { return }
+        appliedSceneVisible = visible
+        if !visible { sceneRenderer?.setPointerDown(down: false) }
+        sceneRenderer?.setVisible(visible: visible)
     }
 
     private func showSceneRendererError(_ error: any Swift.Error) {

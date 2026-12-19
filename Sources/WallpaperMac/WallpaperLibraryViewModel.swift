@@ -1979,7 +1979,16 @@ final class LibraryViewModel: ObservableObject {
                   let index = wallpapers.firstIndex(where: { $0.id == updated.id }) else { return updated }
             wallpapers[index] = updated
             for displayID in playbackDisplayIDs(for: updated) {
-                wallpaperManager.reload(displayID: displayID, policy: playbackPolicy)
+                // Scalar/color/bool/combo Scene edits update live without tearing down the window.
+                // updateSceneProperties compares merged property maps and rejects file-backed edits,
+                // which (like web wallpapers) fall back to the full reload path.
+                let appliedLive = updated.type == .scene && selectedFiles.isEmpty
+                    && wallpaperManager.updateSceneProperties(
+                        displayID: displayID, item: updated, policy: playbackPolicy
+                    )
+                if !appliedLive {
+                    wallpaperManager.reload(displayID: displayID, policy: playbackPolicy)
+                }
             }
             let retained = Set(staged.0.values.compactMap { value -> String? in
                 guard case .string(let path) = value else { return nil }

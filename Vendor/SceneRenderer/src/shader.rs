@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::vfs::Vfs;
 use crate::Error;
 
-const TRANSLATOR_REVISION: u32 = 16;
+const TRANSLATOR_REVISION: u32 = 17;
 
 /// Vertex buffer slot; uniform blocks use slot 0 in both stages.
 pub const VERTEX_BUFFER_SLOT: u8 = 16;
@@ -48,13 +48,6 @@ const PRELUDE: &str = "\
 #define M_PI 3.14159265358979323846
 #define M_PI_HALF 1.57079632679489661923
 #define M_PI_2 6.28318530717958647692
-vec2 rotateVec2(vec2 v, float a) { float s = sin(a), c = cos(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }
-mat3 squareToQuad(vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
-    vec2 a = p1 - p2, b = p3 - p2, d = p0 - p1 + p2 - p3;
-    float det = a.x * b.y - b.x * a.y;
-    vec2 perspective = abs(det) < 0.0000001 ? vec2(0.0) : vec2((d.x * b.y - b.x * d.y) / det, (a.x * d.y - d.x * a.y) / det);
-    return mat3(vec3(p1 - p0 + perspective.x * p1, perspective.x), vec3(p3 - p0 + perspective.y * p3, perspective.y), vec3(p0, 1.0));
-}
 #define clip(x) if ((x) < 0.0) discard
 // WE's compiler promotes mixed vector sizes in mix(); GLSL does not. Overloads for those pairs.
 vec4 mix(vec3 a, vec4 b, float t) { return mix(vec4(a, 1.0), b, t); }
@@ -464,6 +457,67 @@ fn expand_combos(text: &str, defines: &BTreeMap<String, i64>) -> String {
     out
 }
 
+/// Minimal fallback for Wallpaper Engine's `shaders/common_blending.h`. Combo preprocessing
+/// removes every branch except the material's active `BLENDMODE` before naga sees the shader.
+const BUILTIN_COMMON_BLENDING: &str = r#"
+vec3 lwBlendOverlay(vec3 base, vec3 blend) {
+    return mix(2.0 * base * blend, 1.0 - 2.0 * (1.0 - base) * (1.0 - blend), step(0.5, base));
+}
+vec3 ApplyBlending(const int blendMode, vec3 A, vec3 B, float opacity)
+{
+#if BLENDMODE == 1
+    return mix(A, min(A, B), opacity);
+#elif BLENDMODE == 2
+    return mix(A, A * B, opacity);
+#elif BLENDMODE == 3
+    return mix(A, clamp(1.0 - (1.0 - A) / max(B, 0.0001), 0.0, 1.0), opacity);
+#elif BLENDMODE == 4 || BLENDMODE == 20
+    return mix(A, max(A + B - 1.0, 0.0), opacity);
+#elif BLENDMODE == 5
+    return min(A, B);
+#elif BLENDMODE == 6
+    return mix(A, max(A, B), opacity);
+#elif BLENDMODE == 7
+    return mix(A, 1.0 - (1.0 - A) * (1.0 - B), opacity);
+#elif BLENDMODE == 8
+    return mix(A, clamp(A / max(1.0 - B, 0.0001), 0.0, 1.0), opacity);
+#elif BLENDMODE == 9
+    return mix(A, min(A + B, 1.0), opacity);
+#elif BLENDMODE == 10
+    return max(A, B);
+#elif BLENDMODE == 11
+    return mix(A, lwBlendOverlay(A, B), opacity);
+#elif BLENDMODE == 12
+    return mix(A, mix(2.0 * A * B + A * A * (1.0 - 2.0 * B), sqrt(max(A, 0.0)) * (2.0 * B - 1.0) + 2.0 * A * (1.0 - B), step(0.5, B)), opacity);
+#elif BLENDMODE == 13
+    return mix(A, lwBlendOverlay(B, A), opacity);
+#elif BLENDMODE == 18
+    return mix(A, abs(A - B), opacity);
+#elif BLENDMODE == 19
+    return mix(A, A + B - 2.0 * A * B, opacity);
+#elif BLENDMODE == 24
+    return mix(A, (A + B) * 0.5, opacity);
+#elif BLENDMODE == 31
+    return A + B * opacity;
+#elif BLENDMODE == 32
+    return mix(A, A + A * B, opacity);
+#else
+    return mix(A, B, opacity);
+#endif
+}
+"#;
+
+const PRELUDE_ROTATE_VEC2: &str =
+    "vec2 rotateVec2(vec2 v, float a) { float s = sin(a), c = cos(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }\n";
+const PRELUDE_SQUARE_TO_QUAD: &str = "\
+mat3 squareToQuad(vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
+    vec2 a = p1 - p2, b = p3 - p2, d = p0 - p1 + p2 - p3;
+    float det = a.x * b.y - b.x * a.y;
+    vec2 perspective = abs(det) < 0.0000001 ? vec2(0.0) : vec2((d.x * b.y - b.x * d.y) / det, (a.x * d.y - d.x * a.y) / det);
+    return mat3(vec3(p1 - p0 + perspective.x * p1, perspective.x), vec3(p3 - p0 + perspective.y * p3, perspective.y), vec3(p0, 1.0));
+}
+";
+
 fn inline_includes(vfs: &Vfs, text: &str, depth: u32) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
@@ -475,6 +529,12 @@ fn inline_includes(vfs: &Vfs, text: &str, depth: u32) -> String {
             if depth < 8 {
                 if let Some(inc) = vfs.read_string(&format!("shaders/{file}")) {
                     out.push_str(&inline_includes(vfs, &inc, depth + 1));
+                    out.push('\n');
+                } else if file.eq_ignore_ascii_case("common_blending.h") {
+                    // Wallpaper Engine's built-in effects (X-ray, tint, godrays, shimmer) include
+                    // common_blending.h from the shared install. Provide ApplyBlending when the
+                    // user has no shared asset folder; preprocess() strips unused #if branches.
+                    out.push_str(BUILTIN_COMMON_BLENDING);
                     out.push('\n');
                 }
             }
@@ -943,6 +1003,13 @@ fn rewrite(text: &str, stage: Stage, varyings_in: &[(String, u32)]) -> RewriteOu
 
     let mut out = String::from("#version 450\n");
     out.push_str(PRELUDE);
+    // Official Wallpaper Engine headers (common.h / common_perspective.h) already define these.
+    if !text.contains("vec2 rotateVec2(") {
+        out.push_str(PRELUDE_ROTATE_VEC2);
+    }
+    if !text.contains("mat3 squareToQuad(") {
+        out.push_str(PRELUDE_SQUARE_TO_QUAD);
+    }
     if stage == Stage::Fragment {
         out.push_str(
             "layout(location = 0) out vec4 lw_FragColor;\n#define gl_FragColor lw_FragColor\n",
@@ -1908,7 +1975,7 @@ fn cache_key(texts: &[&str], defines: &BTreeMap<String, i64>) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // Bump when the translation itself changes so stale cached MSL is not reused.
     (env!("CARGO_PKG_VERSION"), TRANSLATOR_REVISION).hash(&mut h);
-    PRELUDE.hash(&mut h);
+    (PRELUDE, PRELUDE_ROTATE_VEC2, PRELUDE_SQUARE_TO_QUAD).hash(&mut h);
     texts.hash(&mut h);
     defines.hash(&mut h);
     format!("{:016x}", h.finish())

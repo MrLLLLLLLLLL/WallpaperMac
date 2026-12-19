@@ -17,7 +17,7 @@ use objc2_metal::*;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use serde_json::Value;
 
-use crate::engine::{Engine, FitMode, FrameInput};
+use crate::engine::{Engine, FitMode, FrameDemand, FrameInput};
 use crate::gpu::TARGET_FORMAT;
 use crate::scene::project_properties;
 use crate::vfs::Vfs;
@@ -88,6 +88,7 @@ pub struct Renderer {
     properties: Mutex<Vec<SceneProperty>>,
     errors: Vec<String>,
     audio: Mutex<(bool, f32)>,
+    uses_audio: bool,
     counters: Arc<Counters>,
     /// Latest pointer, read by the render thread each frame. Shared state rather than a command, so
     /// a mouse move never waits for the render thread's queue.
@@ -100,6 +101,7 @@ struct Pointer {
     pos: [f32; 2],
     down: bool,
     buttons: VecDeque<([f32; 2], bool)>,
+    wake_on_move: bool,
 }
 
 impl Default for Pointer {
@@ -108,6 +110,7 @@ impl Default for Pointer {
             pos: [0.5, 0.5],
             down: false,
             buttons: VecDeque::new(),
+            wake_on_move: false,
         }
     }
 }
@@ -187,11 +190,15 @@ impl Renderer {
         let _ = std::thread::Builder::new()
             .name("scene-renderer".into())
             .spawn(move || {
-                let engine =
-                    Vfs::open(&path, assets.as_deref()).and_then(|vfs| Engine::load(vfs, values));
+                // Renderer construction creates Metal objects and shader libraries. A pool around
+                // the whole load keeps temporary Objective-C objects from surviving until the
+                // first frame.
+                let engine = objc2::rc::autoreleasepool(|_| {
+                    Vfs::open(&path, assets.as_deref()).and_then(|vfs| Engine::load(vfs, values))
+                });
                 match engine {
                     Ok(engine) => {
-                        let _ = ready_tx.send(Ok(engine.warnings.clone()));
+                        let _ = ready_tx.send(Ok((engine.warnings.clone(), engine.uses_audio())));
                         run(engine, rx, thread_counters, thread_pointer);
                     }
                     Err(e) => {
@@ -200,7 +207,7 @@ impl Renderer {
                 }
             })
             .map_err(|e| Error::Io(format!("render thread: {e}")))?;
-        let errors = ready_rx
+        let (errors, uses_audio) = ready_rx
             .recv()
             .map_err(|_| Error::Metal("render thread exited".into()))??;
         Ok(Arc::new(Self {
@@ -208,6 +215,7 @@ impl Renderer {
             properties: Mutex::new(properties),
             errors,
             audio: Mutex::new((false, 1.0)),
+            uses_audio,
             counters,
             pointer,
         }))
@@ -350,12 +358,23 @@ impl Renderer {
         self.send(Command::Visible(visible));
     }
 
+    /// Whether any shader in the loaded scene samples `g_AudioSpectrum*`.
+    pub fn uses_audio(&self) -> bool {
+        self.uses_audio
+    }
+
     /// Pointer in 0...1 screen coordinates (origin top-left), for parallax and cursor effects.
     pub fn set_pointer(&self, x: f32, y: f32) {
-        if let Ok(mut pointer) = self.pointer.lock() {
+        let wake = self.pointer.lock().is_ok_and(|mut pointer| {
+            if pointer.pos == [x, y] {
+                return false;
+            }
             pointer.pos = [x, y];
+            std::mem::take(&mut pointer.wake_on_move)
+        });
+        if wake {
+            self.send(Command::Wake);
         }
-        self.send(Command::Wake);
     }
 
     /// Left button pressed on the desktop, for scripts that react to clicks and drags.
@@ -414,7 +433,8 @@ struct Loop {
     last: Instant,
     /// A static scene only draws when something changed.
     dirty: bool,
-    animated: bool,
+    demand: FrameDemand,
+    sampled_pointer: [f32; 2],
     /// Fraction of the target's pixels the scene is drawn in.
     render_scale: f32,
     /// Whether the scene may read an audio spectrum.
@@ -436,7 +456,7 @@ fn run(
     counters: Arc<Counters>,
     pointer: Arc<Mutex<Pointer>>,
 ) {
-    let animated = engine.is_animated();
+    let demand = engine.frame_demand(false);
     let mut s = Loop {
         engine,
         targets: Vec::new(),
@@ -449,7 +469,8 @@ fn run(
         time: 0.0,
         last: Instant::now(),
         dirty: true,
-        animated,
+        demand,
+        sampled_pointer: [0.5, 0.5],
         render_scale: 1.0,
         audio_response: false,
         muted: false,
@@ -457,18 +478,38 @@ fn run(
         counters,
     };
     let mut next = Instant::now();
+    // Keep scratch buffers across a burst of moves, then release them once.
+    // The last presented drawable stays visible without the offscreen heap.
+    let mut trim_at: Option<Instant> = None;
     loop {
-        // While the button is held, scripts may be dragging something: keep drawing.
-        let held = s.pointer.lock().is_ok_and(|p| p.down || !p.buttons.is_empty());
-        let drawing =
-            s.playing && s.visible && !s.targets.is_empty() && (s.animated || s.dirty || held);
+        let active = s.playing && s.visible && !s.targets.is_empty();
+        // Check the latest position and arm wake-up under the same lock. A move during
+        // encoding is either observed here or sends exactly one wake while we are asleep.
+        // Button transitions each get a frame. A stationary drag needs no extra ticks:
+        // cursorMove wakes on movement, and update handlers already demand continuous frames.
+        let drawing = s.pointer.lock().is_ok_and(|mut p| {
+            let drawing = active
+                && (s.dirty
+                    || !p.buttons.is_empty()
+                    || s.demand == FrameDemand::Continuous
+                    || (s.demand != FrameDemand::Still && s.sampled_pointer != p.pos)
+                    || (s.demand == FrameDemand::Parallax && s.parallax != p.pos));
+            p.wake_on_move = active && !drawing && s.demand != FrameDemand::Still;
+            drawing
+        });
         let cmd = if drawing {
             rx.recv_timeout(next.saturating_duration_since(Instant::now()))
+        } else if let Some(deadline) = trim_at {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match cmd {
-            Ok(c) => s.handle(c),
+            Ok(c) => objc2::rc::autoreleasepool(|_| s.handle(c)),
+            Err(RecvTimeoutError::Timeout) if !drawing => {
+                s.engine.trim();
+                trim_at = None;
+            }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
                 let period = if s.fps > 0.0 {
@@ -482,6 +523,7 @@ fn run(
                     next = Instant::now() + period;
                 }
                 s.frame();
+                trim_at = Some(Instant::now() + Duration::from_millis(500));
             }
         }
     }
@@ -500,7 +542,10 @@ impl Loop {
                 self.playing = true;
                 self.last = Instant::now();
             }
-            Command::Pause => self.playing = false,
+            Command::Pause => {
+                self.playing = false;
+                self.engine.trim();
+            }
             Command::Stop => {
                 self.playing = false;
                 self.time = 0.0;
@@ -510,12 +555,12 @@ impl Loop {
             Command::Property(name, value) => {
                 let _ = self.engine.props.insert(name, value);
                 self.engine.reload_properties();
-                self.animated = self.engine.is_animated();
+                self.demand = self.engine.frame_demand(self.audio_response);
             }
             Command::Properties(values) => {
                 self.engine.props.extend(values);
                 self.engine.reload_properties();
-                self.animated = self.engine.is_animated();
+                self.demand = self.engine.frame_demand(self.audio_response);
             }
             Command::Antialiasing(n) => self.engine.set_samples(n as usize),
             Command::FpsCap(f) => self.fps = f.max(0.0),
@@ -564,6 +609,9 @@ impl Loop {
             }
             Command::Detach(id) => {
                 self.targets.retain(|(name, _)| name != &id);
+                if self.targets.is_empty() {
+                    self.engine.trim();
+                }
             }
             Command::Fit(mode) => {
                 self.engine.fit = mode;
@@ -571,6 +619,7 @@ impl Loop {
             Command::HideScriptedText(hide) => {
                 self.engine.hide_scripted_text = hide;
                 self.engine.rebuild();
+                self.demand = self.engine.frame_demand(self.audio_response);
             }
             Command::PanZoom(x, y, zoom) => {
                 self.engine.pan = [x, y];
@@ -578,6 +627,7 @@ impl Loop {
             }
             Command::AudioResponse(enabled) => {
                 self.audio_response = enabled;
+                self.demand = self.engine.frame_demand(enabled);
                 if !enabled {
                     self.engine.audio = [vec![0.0; 64], vec![0.0; 64]];
                 }
@@ -603,7 +653,11 @@ impl Loop {
                     ));
                 }
             }
-            Command::Wake => {}
+            // Recheck the shared pointer. A queued wake can be stale by the time it arrives.
+            Command::Wake => {
+                self.dirty = was_dirty;
+                return;
+            }
             Command::RenderFrame(time, reply) => {
                 let _ = reply.send(self.offscreen(time as f32));
             }
@@ -639,14 +693,13 @@ impl Loop {
         let (position, down) = self.pointer.lock().map(|mut p| p.sample()).unwrap_or(([0.5, 0.5], false));
         // Parallax follows the pointer with the scene's delay instead of jumping with it.
         let delay = self.engine.parallax_now().map_or(0.1, |p| p.delay);
-        let ease = if delay > 0.0 {
-            (dt / delay).min(1.0)
+        // Time spent asleep must not skip the easing when the pointer finally moves.
+        let step = if self.demand == FrameDemand::Parallax {
+            dt.min(if period > 0.0 { period } else { 0.016 })
         } else {
-            1.0
+            dt
         };
-        for i in 0..2 {
-            self.parallax[i] += (position[i] - self.parallax[i]) * ease;
-        }
+        ease_pointer(&mut self.parallax, position, step, delay);
         let input = FrameInput {
             time: self.time,
             frame_time: dt,
@@ -692,7 +745,12 @@ impl Loop {
             let counters = self.counters.clone();
             let shown = block2::RcBlock::new(
                 move |_: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                    let _ = counters.waiting.fetch_sub(1, Ordering::Relaxed);
+                    // A delayed callback can arrive after the stall recovery reset the count.
+                    let _ = counters
+                        .waiting
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            Some(n.saturating_sub(1))
+                        });
                 },
             );
             // SAFETY: the block is retained by the drawable until it runs; it runs once, also
@@ -709,9 +767,10 @@ impl Loop {
                 }
             }
             cb.commit();
+            self.sampled_pointer = position;
             self.dirty = false;
             // Videos start and stop with their scripts, so the idle check follows them.
-            self.animated = self.engine.is_animated();
+            self.demand = self.engine.frame_demand(self.audio_response);
         });
     }
 
@@ -771,5 +830,43 @@ impl Loop {
             unsafe { target.getBytes_bytesPerRow_fromRegion_mipmapLevel(ptr, w * 4, region, 0) };
             Ok(out)
         })
+    }
+}
+
+fn ease_pointer(pos: &mut [f32; 2], goal: [f32; 2], dt: f32, delay: f32) {
+    let ease = if delay > 0.0 {
+        (dt / delay).min(1.0)
+    } else {
+        1.0
+    };
+    for (x, target) in pos.iter_mut().zip(goal) {
+        *x += (target - *x) * ease;
+        if (target - *x).abs() < 0.00001 {
+            *x = target;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ease_pointer;
+
+    #[test]
+    fn parallax_eases_and_reaches_exact_rest() {
+        let mut pos = [0.5, 0.5];
+        ease_pointer(&mut pos, [1.0, 0.0], 1.0 / 60.0, 0.1);
+        assert!(pos[0] > 0.5 && pos[0] < 1.0);
+        assert!(pos[1] < 0.5 && pos[1] > 0.0);
+        for _ in 0..600 {
+            ease_pointer(&mut pos, [1.0, 0.0], 1.0 / 60.0, 0.1);
+        }
+        assert_eq!(pos, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn zero_delay_parallax_snaps_to_pointer() {
+        let mut pos = [0.2, 0.8];
+        ease_pointer(&mut pos, [0.7, 0.3], 1.0 / 60.0, 0.0);
+        assert_eq!(pos, [0.7, 0.3]);
     }
 }

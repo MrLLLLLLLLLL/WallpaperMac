@@ -90,6 +90,10 @@ impl Engine {
 
     /// Runs one frame of every script and applies what they changed.
     pub(super) fn run_scripts(&mut self, input: FrameInput, screen: [f32; 2]) {
+        // Avoid traversing every video layer and calculating the viewport in script-free scenes.
+        if self.script_host.is_none() {
+            return;
+        }
         // The pointer in scene units (y up), through the same view the frame is drawn with.
         let (l, r, t, b) = self.view_rect(screen[0], screen[1]);
         let videos = self.video_states();

@@ -190,19 +190,28 @@ for button in "$VIDEO_BUTTON" "$WEB_BUTTON" "$SCENE_BUTTON"; do
     }
 done
 
-assert_control_value "$VIDEO_BUTTON" '已选'
-assert_control_value "$SCENE_BUTTON" '已选'
+# No selected type means all items are shown, including presets, applications
+# and unknown types. Selecting types is an explicit, user-driven filter.
+assert_control_value "$VIDEO_BUTTON" '未选'
+assert_control_value "$SCENE_BUTTON" '未选'
 assert_control_value "$WEB_BUTTON" '未选'
 
 ax_control press "$WEB_BUTTON" >/dev/null
 sleep 0.5
 assert_control_value "$WEB_BUTTON" '已选'
-assert_control_value "$VIDEO_BUTTON" '已选'
-assert_control_value "$SCENE_BUTTON" '已选'
+assert_control_value "$VIDEO_BUTTON" '未选'
+assert_control_value "$SCENE_BUTTON" '未选'
 
 ax_control press "$VIDEO_BUTTON" >/dev/null
 sleep 0.5
+assert_control_value "$VIDEO_BUTTON" '已选'
+assert_control_value "$WEB_BUTTON" '已选'
+ax_control press "$VIDEO_BUTTON" >/dev/null
+sleep 0.5
 assert_control_value "$VIDEO_BUTTON" '未选'
+ax_control press "$SCENE_BUTTON" >/dev/null
+sleep 1
+assert_control_value "$SCENE_BUTTON" '已选'
 ax_control press "$SCENE_BUTTON" >/dev/null
 sleep 2
 assert_control_value "$SCENE_BUTTON" '未选'

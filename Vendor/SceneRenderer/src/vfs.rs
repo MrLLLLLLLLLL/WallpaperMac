@@ -103,6 +103,17 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Identifies an entry in a particular revision of an open package, including
+/// replacements that reuse the original path. Loose and user-selected files stay local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PackageEntry {
+    dev: u64,
+    inode: u64,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+    range: (u64, usize),
+}
+
 /// Lookup order: the package, the scene folder, then the shared assets folder.
 #[derive(Debug)]
 pub struct Vfs {
@@ -123,6 +134,21 @@ impl Vfs {
         };
         roots.extend(assets.map(Path::to_path_buf));
         Ok(Self { pkg, roots })
+    }
+
+    pub(crate) fn package_entry(&self, name: &str) -> Option<PackageEntry> {
+        use std::os::unix::fs::MetadataExt;
+
+        let pkg = self.pkg.as_ref()?;
+        let range = *pkg.entries.get(&name.to_ascii_lowercase())?;
+        let info = pkg.file.metadata().ok()?;
+        Some(PackageEntry {
+            dev: info.dev(),
+            inode: info.ino(),
+            modified: info.modified().ok()?,
+            changed: (info.ctime(), info.ctime_nsec()),
+            range,
+        })
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {

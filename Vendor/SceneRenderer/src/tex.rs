@@ -1,6 +1,8 @@
 //! `.tex` decoding. Block-compressed data (DXT1/3/5) is returned as stored so it stays compressed
 //! on the GPU: a 4K DXT5 layer is 16 MB instead of 64 MB as RGBA.
 
+use std::borrow::Cow;
+
 use crate::vfs::Reader;
 use crate::Error;
 
@@ -50,10 +52,12 @@ impl Format {
 }
 
 #[derive(Debug, Clone)]
-pub struct Mip {
+pub struct Mip<'a> {
     pub width: usize,
     pub height: usize,
-    pub data: Vec<u8>,
+    /// Uncompressed package data borrows from the file buffer; decompression and image
+    /// decoding allocate only when new bytes are produced.
+    pub data: Cow<'a, [u8]>,
 }
 
 /// One sprite-sheet frame, in texture pixels. `(width_x, width_y)` and `(height_x, height_y)` are the
@@ -71,7 +75,7 @@ pub struct Frame {
 }
 
 #[derive(Debug, Clone)]
-pub struct Tex {
+pub struct Tex<'a> {
     pub texture_width: usize,
     pub texture_height: usize,
     pub image_width: usize,
@@ -80,10 +84,10 @@ pub struct Tex {
     pub clamp: bool,
     pub nearest: bool,
     /// Mip chains, one per image. Sprite sheets may have several images.
-    pub images: Vec<Vec<Mip>>,
+    pub images: Vec<Vec<Mip<'a>>>,
     pub frames: Vec<Frame>,
     /// A video texture: the movie file bytes (mp4) instead of images.
-    pub video: Option<Vec<u8>>,
+    pub video: Option<Cow<'a, [u8]>>,
 }
 
 /// Small deterministic stand-in for Wallpaper Engine's shared fog particle texture.
@@ -91,7 +95,7 @@ pub struct Tex {
 /// The shared `fog1.tex` is absent from some installs. Warped noise produces separated, curling
 /// wisps rather than a filled white disc: additive fog sprites are often larger than the scene,
 /// so even a small constant density would wash out the whole background when they overlap.
-pub fn builtin_fog1() -> Tex {
+pub fn builtin_fog1() -> Tex<'static> {
     const SIZE: usize = 256;
     let mut data = Vec::with_capacity(SIZE * SIZE * 4);
     for y in 0..SIZE {
@@ -134,7 +138,7 @@ pub fn builtin_fog1() -> Tex {
         images: vec![vec![Mip {
             width: SIZE,
             height: SIZE,
-            data,
+            data: Cow::Owned(data),
         }]],
         frames: Vec::new(),
         video: None,
@@ -149,9 +153,43 @@ fn fog_noise(x: f32, y: f32, seed: u32) -> f32 {
 
 /// Transparent replacements for shared assets that authors do not include in their packages.
 /// Package and installed Wallpaper Engine assets always take precedence over these approximations.
-pub fn builtin_particle(name: &str) -> Option<Tex> {
+/// Soft white radial halo matching Wallpaper Engine's shared `particle/halo_6` sprite.
+/// X-ray and spotlight effects multiply their mask by `.r * .a` of this texture.
+pub fn builtin_halo() -> Tex<'static> {
+    const SIZE: usize = 128;
+    let mut data = Vec::with_capacity(SIZE * SIZE * 4);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = (x as f32 + 0.5) / (SIZE as f32 * 0.5) - 1.0;
+            let dy = (y as f32 + 0.5) / (SIZE as f32 * 0.5) - 1.0;
+            let radius = (dx * dx + dy * dy).sqrt().min(1.0);
+            let alpha = (1.0 - smoothstep(0.0, 1.0, radius)).clamp(0.0, 1.0);
+            let a = (alpha * 255.0).round() as u8;
+            data.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    Tex {
+        texture_width: SIZE,
+        texture_height: SIZE,
+        image_width: SIZE,
+        image_height: SIZE,
+        format: Format::Rgba8,
+        clamp: true,
+        nearest: false,
+        images: vec![vec![Mip {
+            width: SIZE,
+            height: SIZE,
+            data: Cow::Owned(data),
+        }]],
+        frames: Vec::new(),
+        video: None,
+    }
+}
+
+pub fn builtin_particle(name: &str) -> Option<Tex<'static>> {
     match name.trim_matches('/').to_ascii_lowercase().as_str() {
         "particle/fog/fog1" => return Some(builtin_fog1()),
+        "particle/halo_6" | "particle/halo_1" => return Some(builtin_halo()),
         "particle/nature/rosepetals" | "particle/light/light_shafts_0" => (),
         _ => return None,
     }
@@ -204,11 +242,11 @@ pub fn builtin_particle(name: &str) -> Option<Tex> {
     Some(Tex {
         texture_width: SIZE, texture_height: SIZE, image_width: SIZE, image_height: SIZE,
         format: Format::Rgba8, clamp: true, nearest: false,
-        images: vec![vec![Mip { width: SIZE, height: SIZE, data }]], frames, video: None,
+        images: vec![vec![Mip { width: SIZE, height: SIZE, data: Cow::Owned(data) }]], frames, video: None,
     })
 }
 
-pub fn decode_image(data: &[u8]) -> Result<Tex, Error> {
+pub fn decode_image(data: &[u8]) -> Result<Tex<'static>, Error> {
     let image = image::load_from_memory(data).map_err(|e| Error::Format(format!("image: {e}")))?.to_rgba8();
     let (w, h) = (image.width() as usize, image.height() as usize);
     if w == 0 || h == 0 || w > MAX_DIM as usize || h > MAX_DIM as usize {
@@ -217,12 +255,12 @@ pub fn decode_image(data: &[u8]) -> Result<Tex, Error> {
     Ok(Tex {
         texture_width: w, texture_height: h, image_width: w, image_height: h,
         format: Format::Rgba8, clamp: true, nearest: false,
-        images: vec![vec![Mip { width: w, height: h, data: image.into_raw() }]],
+        images: vec![vec![Mip { width: w, height: h, data: Cow::Owned(image.into_raw()) }]],
         frames: Vec::new(), video: None,
     })
 }
 
-pub fn builtin_noise() -> Tex {
+pub fn builtin_noise() -> Tex<'static> {
     let mut data = Vec::with_capacity(256 * 256 * 4);
     for y in 0..256 { for x in 0..256 {
         let c = (lattice_noise(x, y, 0x4E4F_4953) * 255.0) as u8;
@@ -231,7 +269,7 @@ pub fn builtin_noise() -> Tex {
     Tex {
         texture_width: 256, texture_height: 256, image_width: 256, image_height: 256,
         format: Format::Rgba8, clamp: false, nearest: false,
-        images: vec![vec![Mip { width: 256, height: 256, data }]], frames: Vec::new(), video: None,
+        images: vec![vec![Mip { width: 256, height: 256, data: Cow::Owned(data) }]], frames: Vec::new(), video: None,
     }
 }
 
@@ -267,7 +305,7 @@ fn lattice_noise(x: i32, y: i32, seed: u32) -> f32 {
     (value & 0x00FF_FFFF) as f32 / 0x00FF_FFFF as f32
 }
 
-pub fn decode(data: &[u8]) -> Result<Tex, Error> {
+pub fn decode(data: &[u8]) -> Result<Tex<'_>, Error> {
     let mut r = Reader::new(data);
     let (v, i) = (r.cstring()?, r.cstring()?);
     if !v.starts_with("TEXV") || !i.starts_with("TEXI") {
@@ -331,9 +369,9 @@ pub fn decode(data: &[u8]) -> Result<Tex, Error> {
             let n = r.u32()? as usize;
             let bytes = r.bytes(n)?;
             let bytes = if lz4 {
-                lz4_block(bytes, raw_size)?
+                Cow::Owned(lz4_block(bytes, raw_size)?)
             } else {
-                bytes.to_vec()
+                Cow::Borrowed(bytes)
             };
             mips.push(Mip {
                 width: w as usize,
@@ -347,10 +385,11 @@ pub fn decode(data: &[u8]) -> Result<Tex, Error> {
     // A video: the first mip is the movie file, and nothing else follows that concerns us.
     if video {
         let file = images
-            .first()
-            .and_then(|m| m.first())
-            .map(|m| m.data.clone())
-            .unwrap_or_default();
+            .into_iter()
+            .next()
+            .and_then(|mips| mips.into_iter().next())
+            .map(|mip| mip.data)
+            .unwrap_or(Cow::Borrowed(&[]));
         return Ok(Tex {
             texture_width: dims[0],
             texture_height: dims[1],
@@ -369,13 +408,13 @@ pub fn decode(data: &[u8]) -> Result<Tex, Error> {
     if image_format >= 0 {
         for mips in &mut images {
             let first = mips.swap_remove(0);
-            let img = image::load_from_memory(&first.data)
+            let img = image::load_from_memory(first.data.as_ref())
                 .map_err(|e| Error::Format(format!("texture image: {e}")))?;
             let rgba = img.into_rgba8();
             *mips = vec![Mip {
                 width: rgba.width() as usize,
                 height: rgba.height() as usize,
-                data: rgba.into_raw(),
+                data: Cow::Owned(rgba.into_raw()),
             }];
         }
         format = Format::Rgba8;
@@ -577,8 +616,8 @@ mod tests {
         );
         let regenerated = builtin_fog1();
         assert_eq!(
-            regenerated.images[0][0].data.as_slice(),
-            pixels.as_slice(),
+            regenerated.images[0][0].data.as_ref(),
+            pixels.as_ref(),
             "generation is deterministic"
         );
     }

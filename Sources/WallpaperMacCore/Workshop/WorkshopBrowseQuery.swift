@@ -58,8 +58,8 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     /// cannot express this in one browse URL, so matching happens after details
     /// are loaded.
     public var matchingAnyTags: Set<String>
-    /// Types to exclude when no explicit type selection is active. By default,
-    /// video, Web and parseable Scene projects are available for import.
+    /// Types to exclude when no explicit type selection is active. Browsing is
+    /// unfiltered by default; import eligibility is handled separately.
     public var excludedKinds: Set<WorkshopKind>
 
     /// Compatibility accessor for callers that still model a single type.
@@ -78,7 +78,7 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
         sort: WorkshopBrowseSort = .trending,
         page: Int = 1,
         ageRating: WorkshopAgeRating? = nil,
-        excludedKinds: Set<WorkshopKind> = [.application],
+        excludedKinds: Set<WorkshopKind> = [],
         kindFilters: Set<WorkshopKind> = [],
         ageRatings: Set<WorkshopAgeRating> = [],
         requiredTags: Set<String> = [],
@@ -91,11 +91,11 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
         self.ageRatings = ageRatings.isEmpty ? ageRating.map { Set([$0]) } ?? [] : ageRatings
         let normalizedTags = requiredTags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.caseInsensitiveCompare("Preset") != .orderedSame }
+            .filter { !$0.isEmpty }
         self.requiredTags = Set(normalizedTags)
         self.matchingAnyTags = Set(matchingAnyTags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.caseInsensitiveCompare("Preset") != .orderedSame })
+            .filter { !$0.isEmpty })
         self.excludedKinds = excludedKinds
     }
 
@@ -151,9 +151,6 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
 
     /// Tags accepted by Steam in `requiredtags[]`, sorted for stable URLs.
     public var requiredTagList: [String] {
-        requiredTags.filter {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                .caseInsensitiveCompare("Preset") != .orderedSame
-        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        requiredTags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 }

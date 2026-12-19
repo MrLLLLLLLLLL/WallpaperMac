@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.7（2026-12-16）**。开始改动前请阅读 [README](README.md)、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
+感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.8（2026-12-20）**。开始改动前请阅读 [README](README.md)、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
 
 本项目采用 [GPL-3.0-or-later](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
 
@@ -9,7 +9,7 @@
 - 先阅读现有 Issue，避免重复工作；新功能先描述具体的本地壁纸工作流、边界和失败行为。
 - 涉及 UI、队列、导入格式、持久化、系统设置或锁屏同步的改动，先写简短设计说明。
 - 不要提交私人壁纸、用户资源索引、日志、Cookie、证书、密钥、签名身份或完整用户目录。
-- 不引入账号体系或云同步。Steam 创意工坊支持视频、独立网页和可解析的 Scene 场景项目。过滤预设、可自定义和可交互标签，拒绝导入 Application 与未知类型。
+- 不引入账号体系或云同步。Steam 创意工坊默认展示全部可访问的 Wallpaper Engine 条目，不按类型或 Preset 等标签隐藏；下载导入仍只接受可独立播放的视频、独立网页和可解析的 Scene 项目，Application、未知类型及依赖项预设保持仅展示。
 - 不为了简单需求引入第三方依赖。扩展 JSON 数据模型时，必须为旧记录提供可预测的默认值、迁移路径和回归测试。
 - 发布、打标签、上传 Release 只在维护者明确要求时进行；普通功能提交不自动发版。
 

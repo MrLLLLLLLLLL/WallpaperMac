@@ -284,7 +284,11 @@ PY
         exit 1
     fi
     if [[ "$TYPE" == video ]]; then
-        WINDOW_ID="$("$TEST_ROOT/list-wallpaper-windows" | awk '/layer=-2147483623/ { sub("windowID=", "", $1); print $1; exit }')"
+        WINDOW_ID="$("$TEST_ROOT/list-wallpaper-windows" | awk -F 'layer=' 'NF > 1 && ($2 + 0) < 0 { sub("windowID=", "", $1); print $1; exit }')"
+        if [[ -z "$WINDOW_ID" ]]; then
+            echo "ERROR: no desktop-level wallpaper window was found for video capture." >&2
+            exit 1
+        fi
         CAPTURE="$TEST_ROOT/video-wallpaper.png"
         /usr/sbin/screencapture -x -o -l "$WINDOW_ID" "$CAPTURE"
         if ! "$TEST_ROOT/check-nonblack" "$CAPTURE"; then
