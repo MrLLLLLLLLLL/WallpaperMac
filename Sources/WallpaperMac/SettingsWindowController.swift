@@ -642,7 +642,7 @@ private struct SettingsView: View {
                     Spacer()
                 }
                 ThemeHairline()
-                Text("原生 macOS 壁纸引擎，使用 SwiftUI 与 AppKit 构建。项目以 GPL-3.0-or-later 发布。")
+                Text("原生 macOS 壁纸引擎，使用 SwiftUI 与 AppKit 构建。项目以 MIT 协议发布。")
                     .font(AppTheme.Typography.micro)
                     .foregroundStyle(AppTheme.Palette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)

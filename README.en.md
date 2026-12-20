@@ -4,299 +4,167 @@
 
 [简体中文](README.md) · **English**
 
-WallpaperMac is a native macOS wallpaper player and library manager. Use an image, video, web page, or Wallpaper Engine scene on each display, or give each display its own playback queue. You can also browse Steam Workshop and download compatible wallpapers directly from the app.
+WallpaperMac is a native macOS live wallpaper engine and library manager for **images, videos, web pages, and Wallpaper Engine scenes**. Browse and download Steam Workshop wallpapers, assign independent wallpapers or rotating playlists to each display, and bring scenes to life with mouse-driven X-ray reveals and parallax.
 
-**0.3.9** · 2026-12-20 · macOS 13+ · Apple Silicon (arm64) · [GPL-3.0-or-later](LICENSE)
+**Version 0.3.9** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
 
-[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.9/WallpaperMac-v0.3.9-macOS.dmg) · [Release and checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.9) · [Changelog](CHANGELOG.md)
+**[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.9/WallpaperMac-v0.3.9-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.9) · [Changelog](CHANGELOG.md)
 
-## What's new in 0.3.9
+## Screenshots
 
-- **Organize wallpapers:** Find items that don't belong to a group under **Ungrouped** (未分组) in the sidebar. You can move several at once.
-- **Web interaction:** Enable clicks separately in each web wallpaper's details. Existing pages retain your previous preference. Newly imported pages ignore clicks by default.
-- **Scene interaction:** Leaving a display clears its X-ray effect and ends any drag. Pointer tracking works without Accessibility permission, and the app no longer prompts for it automatically.
-- **Lock screen:** Static sync now prefers high-resolution video frames. On macOS 26 or later, you can opt into [dynamic lock screen sync](#lock-screen-sync). Read how it affects the desktop and screen saver before enabling it.
+**Library & Active Wallpaper Properties**: Organize wallpapers by group, type, or tag, and tweak scene parameters right in the inspector.
 
-## Contents
+![Wallpaper library and active wallpaper properties](Assets/Screenshots/library.jpg)
 
-- [Features](#features)
-- [Installation and upgrades](#installation-and-upgrades)
-- [Getting started](#getting-started)
-- [Library and file layout](#library-and-file-layout)
-- [Playback, queues, and multiple displays](#playback-queues-and-multiple-displays)
-- [Hidden wallpapers and shortcuts](#hidden-wallpapers-and-shortcuts)
-- [Lock screen sync](#lock-screen-sync)
-- [Settings and automatic updates](#settings-and-automatic-updates)
-- [Interface and themes](#interface-and-themes)
-- [Development and testing](#development-and-testing)
-- [Publishing a release](#publishing-a-release)
-- [Project structure](#project-structure)
-- [Contributing and security](#contributing-and-security)
-
-## Features
-
-| Area | What you can do |
+| Steam Workshop | Playback Queues |
 | --- | --- |
-| Imports | Add images, videos, Scene projects, individual `.html` files, entire HTML project folders, or HTTP/HTTPS URLs. Choose the entry page for a folder; the app looks for `index.html` first. |
-| Playback | Images use static layers, videos use `AVPlayer`, and web pages use `WKWebView`. Bundled ffmpeg streams formats that need compatibility decoding, such as AV1 and VP9. Videos and pages start muted. Managed HEVC MP4 copies can be retagged from `hev1` to `hvc1` without re-encoding or changing the original. |
-| Library | Search, filter by type or status, and match any selected tag. Sort, page through a grid or list, mark favorites, group or edit in bulk, and check missing resources. The app fills in thumbnails and metadata, keeps imported tags, and fetches missing Workshop tags in the background. |
-| Storage | Copy assets into a folder with a unique ID per wallpaper, or keep a reference to the original file. |
-| Queues | Create named queues with sequential or random playback, looping or single-pass playback, timed or video-driven transitions, and per-item durations. Select a member to inspect it, then return to queue settings. The default queue is protected. |
-| Displays | Use a fixed wallpaper or a queue per display. Each display remembers its default and hidden queues and playback position across reconnects. |
-| Hidden wallpapers | Hide items from the library and skip them in mixed queues. A password controls visibility in the app, not file encryption. You can change or reset it. |
-| Interface | Choose from six time-of-day themes. Use a three-pane library, display overview and details, a queue workspace, settings, and a persistent menu bar item. |
-| System integration | Customize the hide shortcut, launch at login, pause on battery, full screen, sleep, or lock, check daily for updates, and opt into automatic installation or lock screen sync. |
-| Wallpaper Engine Workshop | Browse all accessible entries without signing in, including presets, applications, and unknown types. Filter by type or tag. Sign in through SteamCMD to download standalone videos, web projects, and scenes. |
+| ![Steam Workshop](Assets/Screenshots/workshop.jpg) | ![Playback queue](Assets/Screenshots/queue.jpg) |
+| Browse all items without signing in; sign in to download videos, web wallpapers, and scenes. | Configure playback order, intervals, and transitions such as crossfade. |
 
-### Steam Workshop and project settings
+| Interaction & Lock Screen | Six Themes |
+| --- | --- |
+| ![Interaction and lock screen settings](Assets/Screenshots/settings.jpg) | ![Appearance themes](Assets/Screenshots/themes.jpg) |
+| Optional Accessibility enhancements, static/dynamic lock screen sync, and a global hide shortcut. | Darkroom, Midnight, Morning Light, Blue Hour, Noon, and Embers. |
 
-Browsing is anonymous. Downloads require a Steam account that owns Wallpaper Engine. WallpaperMac does not exclude items by type or creator tags such as `Preset`, `Customizable`, or `Interactive`. Dependent presets, Windows applications, and unknown formats are listed for browsing only. The importer checks each downloaded project's manifest and entry file before adding it.
+## Key Features
 
-Select a web or Scene wallpaper in the library. The inspector reads `general.properties` from `project.json`. Choose **Apply settings** (应用配置) to save changes for that wallpaper. A running web page reloads. Ordinary scene properties update in place, while file changes reload the scene.
+- **Four wallpaper types**: Local images, videos (built-in ffmpeg fallback for codecs like AV1/VP9), local HTML projects or online URLs, and Wallpaper Engine scenes.
+- **Steam Workshop**: Browse and search anonymously with all items shown by default—including Presets. Sign in with a Steam account that owns Wallpaper Engine to download.
+- **Multi-display & queues**: Assign a fixed wallpaper or named queue per display, with sequential/random order, fixed-interval or video-completion advance, transitions, and hot-plug recovery.
+- **Interactive & power-efficient scenes**: X-ray reveal, parallax, and audio reactivity. Static scenes pause when idle to save power, and moving the pointer across displays clears the previous screen.
+- **Library organization**: Custom groups plus a smart "Ungrouped" filter, favorites, multi-tag filtering, bulk actions, missing-asset checks, and password-protected hidden wallpapers.
+- **System integration**: Per-wallpaper web click interaction, static or Apple Aerial dynamic lock screen sync, six themes, launch at login, pause on battery/full screen/lock, and in-app updates.
 
-### Scene rendering and pointer interaction
+## Installation & Upgrades
 
-The native Rust and Metal renderer supports layers, materials, particles, text, and a subset of scripts and shaders. Some projects require shared Wallpaper Engine assets. Missing assets or unsupported effects can change how a scene looks.
+### Install from DMG
 
-Static scenes stop drawing after the first frame. Pointer-driven X-ray scenes retain the last frame and release temporary buffers once the pointer and parallax settle. Moving the pointer or changing a property redraws the scene. Animations, particles, and continuously running scripts keep playing. Displays showing the same scene can share large static textures but handle the pointer independently.
+1. Download `WallpaperMac-v0.3.9-macOS.dmg` using the link above.
+2. Open the DMG and drag `WallpaperMac.app` into `Applications`.
+3. Launch it from Applications and follow the onboarding prompt to choose a library folder.
 
-With a scene applied, open **Settings → Interaction → Scene wallpapers** (设置 → 交互 → 场景壁纸) to test tracking. The origin is the lower-left corner of the main display. Other displays may have negative coordinates. Crossing a display boundary clears the old display's effect and ends the drag; the new display receives movement only.
+> **First launch**: The app is ad-hoc signed and is not notarized with an Apple Developer ID. Download only from this project's release page. If macOS says the developer cannot be verified, confirm the download source and choose "Open Anyway" in **System Settings → Privacy & Security**.
 
-**Accessibility is optional.** Pointer tracking and X-ray work without it. To detect left clicks and drags on an empty desktop, choose **Request access** (申请授权…) in the scene settings or inspector. Revoking access in System Settings returns the app to basic tracking.
-
-On macOS 14.2 or later, audio-reactive scenes may request permission to capture system audio on first use. This is separate from Accessibility. The app collects spectrum data only while a scene that uses it is visible and playing.
-
-## Installation and upgrades
-
-### Install from the DMG
-
-1. Download `WallpaperMac-v0.3.9-macOS.dmg` from the release page above. This build runs on Apple Silicon only. Intel Macs are not supported.
-2. Open the DMG and drag `WallpaperMac.app` to `Applications`.
-3. Launch the app from Applications, confirm the library location, and import a wallpaper.
-
-This build is **ad-hoc signed**, not Developer ID signed or notarized by Apple. macOS may block the first launch. Download only from the project's release page and verify the file before deciding whether to open it.
-
-To verify the DMG, run this command in the download folder and compare the result with the DMG entry in `WallpaperMac-v0.3.9-SHA256SUMS.txt` on the release page:
+To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.9-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.9):
 
 ```bash
 shasum -a 256 WallpaperMac-v0.3.9-macOS.dmg
 ```
 
-### Upgrade from an older version
+### Upgrading from an older version
 
-- **0.2.8–0.2.13:** The installer rejects its own temporary swap name, so in-app updates cannot complete. Manually replace the app once using a recent DMG (0.2.15 or later). Automatic updates will then work again.
-- **0.2.14:** Upgrade to at least 0.2.15 as soon as possible to avoid queue and display assignment persistence issues.
-- **Other recent versions:** Use the in-app updater or replace the app using the DMG.
+- **0.2.8–0.2.13**: The legacy installer cannot update itself in place. Install the latest DMG manually once; in-app updates will work from then on.
+- **0.2.14**: Contains a queue persistence bug; please upgrade as soon as possible.
+- **Other versions**: Use **Settings → Launch & Updates**, or install the DMG over the existing app (your library and settings are preserved).
 
-## Getting started
+## User Guide
 
-### 1. Choose a library
+### 1. Choose a library location
 
-The default location is:
+On first launch, WallpaperMac asks where to store your library. The default location is:
 
 ```text
 ~/Library/Application Support/WallpaperMac/Library
 ```
 
-Choose a permanent, writable local folder. Avoid `/tmp`, the source checkout, and folders the system may purge. Under **Settings → General → Library** (设置 → 通用 → 壁纸库), switch to an existing library or migrate the current one.
+Pick a persistent, writable local folder (avoid `/tmp` or source checkouts). You can switch libraries or migrate the current one later in **Settings → General → Library**.
 
-### 2. Import wallpapers
+### 2. Add local wallpapers or web pages
 
-Drag files or folders into the main window, or choose **Add wallpaper** (添加壁纸). For a remote page, choose **Import URL** (导入网址). Only HTTP and HTTPS are accepted. WallpaperMac saves a reference, not a local copy of the site.
+Click **"Add Wallpaper"** in the top-right corner of the main window, or drag files and folders directly into it:
 
-| Import mode | What gets stored | When you remove the item |
+- **Import Files or Folder**: Supports images, videos, Scene project folders, single `.html` files, or full web project folders (`index.html` is preferred, or pick an entry manually).
+- **Import URL**: Add an online `http://` or `https://` page. Only the URL is stored; site files are not copied.
+
+You can choose between two storage modes (default: **Copy to App Library**):
+
+| Storage mode | How it works | When you delete the item in the app |
 | --- | --- | --- |
-| **Copy to library** (`managedCopy`) | A copy in `Assets/{UUID}/`. You can move or delete the original after import. | Deletes the managed copy and index entry, leaving the original alone. |
-| **Reference original** (`externalReference`) | Only the original path. Continue managing the file in Finder or another app. | Removes only the index entry. |
+| **Copy to App Library** | Copies assets into the library's `Assets/` folder; original files can be moved or deleted. | Deletes the managed copy as well. |
+| **Reference Original File** | Stores only the original path—ideal if you manage files in Finder. | Removes only the library record; keeps the original file. |
 
-For a web project, select its HTML entry page. Importing a single HTML file does not copy the parent directory. Use relative paths for offline assets. See the [sample web wallpaper](Templates/SimpleWebWallpaper).
+> Importing a single HTML file does not copy its parent folder. If a page depends on sibling CSS, JS, or images, import the whole folder, or test with the bundled [sample web wallpaper](Templates/SimpleWebWallpaper).
 
-### 3. Apply to a display
+### 3. Download from Steam Workshop
 
-Select a wallpaper in the library. The inspector shows a 16:9 preview, resource details, and maintenance actions. Choose a display and apply the wallpaper. Each display can use a different wallpaper or queue.
+1. Open **"Workshop"** in the left sidebar to browse trending items, search by name, or paste a Workshop link or ID.
+2. By default, **no item types are filtered out**: scenes, web wallpapers, videos, Presets, applications, and unknown types all appear. Use the left filters to narrow by type, age rating, resolution, or tags.
+3. Click **"Sign in to Steam"** with an account that **owns Wallpaper Engine** (anonymous mode is browse-only).
+4. Select an item to download:
+   - Standalone **videos, web wallpapers, and scenes** show a download button and import automatically when finished.
+   - Dependent **Presets**, **Windows applications**, and unknown types are view-only so you don't download unplayable packages.
+5. The download queue supports retries and resumable downloads. Adjust retry limits in **Settings → Steam Workshop**.
 
-### 4. Set web interaction
+### 4. Apply to displays
 
-Select a web wallpaper and toggle **Wallpaper details → Web interaction** (壁纸详情 → 网页交互). When enabled, the page sits above desktop icons and receives clicks. Turn it off to use the icons again. The change takes effect on all displays showing that wallpaper without reloading the page or affecting other wallpapers. New web wallpapers default to off. When an older library first loads, existing pages inherit the previous global setting.
+1. Select a wallpaper in your library.
+2. In the inspector's **"Displays"** section, click **"Apply"** next to a screen—or click **"Queue"** to assign a playlist instead.
+3. Each display can run a different wallpaper or queue. Assignments are remembered when a monitor is unplugged and restored when it reconnects.
+4. If the aspect ratio looks off, use **"Fit Mode"** at the bottom of the inspector to choose **Fill, Fit, Stretch, or Tile** for that wallpaper.
 
-## Library and file layout
+### 5. Adjust wallpaper properties & web interaction
 
-**Ungrouped** (未分组) includes wallpapers with no group and those whose original group no longer exists. The usual visibility, filter, and pagination rules apply. Choose **Move to group → Ungrouped** (移到分组 → 未分组) from the context menu or use the bulk group menu. A pre-existing custom group with the same name appears as 未分组（自定义） without changing its stored name or ID.
+- **Wallpaper properties**: Selecting a web or Scene wallpaper shows **"Current Wallpaper Properties"** (from `project.json`) in the inspector. Edit toggles, sliders, colors, or text, then click **"Apply Properties"**. Scene parameters update live (file-based properties reload the scene); web pages reload with the saved configuration.
+- **Web interaction**: Toggle **"Web Interaction"** in a web wallpaper's details. When enabled, the page receives mouse clicks above desktop icons; when disabled, clicks pass through to the desktop. This is **saved per wallpaper and applies instantly**; newly imported web wallpapers default to off.
 
-A typical library looks like this:
+### 6. Create rotating playlists
 
-```text
-Library/
-├── wallpapers.json                  # Main index: type, source, visibility, metadata, thumbnails
-├── wallpapers.json.bak              # Backup index for recovery
-├── wallpapers.json.recover          # Optional reconciliation marker after recovery
-├── playback-queues.json             # Named queues and playback policies
-├── display-playback-bindings.json   # Per-display queue slots, progress, and playback state
-├── display-assignments.json         # Fixed assignments and legacy compatibility data
-├── display-profiles.json            # Persistent display identities and profiles
-├── wallpaper-groups.json            # Optional custom groups
-├── display-queues.migrated          # Legacy queue migration marker
-├── hidden-wallpapers-lock.json      # Password digest, not the password
-├── LockScreen/                      # Optional custom images: {UUID}.png
-├── Assets/                          # managedCopy resources
-│   └── {UUID}/                      # One folder per wallpaper
-│       └── {original file or project folder}
-└── Thumbnails/                      # Generated previews
-```
+1. Open **"Queues"** in the left sidebar and click **"+"** next to the queue list.
+2. Click **"Add Wallpaper"** to pick members, reorder them, or set a custom duration per item.
+3. Switch to **"Queue Settings"** on the right to configure:
+   - **Playback mode**: Sequential or random;
+   - **Advance rule**: Fixed interval, or when a video finishes (images and web pages still use the interval);
+   - **Transition**: Cut, crossfade, slide left/right, or zoom.
+4. Apply the queue to a display from the Library or Displays workspace.
 
-### Index and recovery
+### 7. Organize: groups, filters & hidden wallpapers
 
-Successful saves update the backup of `wallpapers.json`. If the index is missing but assets remain, the app attempts recovery. Orphan cleanup stays disabled while the recovery marker exists. Migration does not invent a missing main index for a backup-only library.
+- **Groups & Ungrouped**: Click **"+"** next to "Groups" in the sidebar. Wallpapers with no group (or whose group was deleted) automatically appear under **"Ungrouped"**. Use the right-click menu to move single or multiple items in and out of groups.
+- **Search & filters**: Search by name, filter by type, favorites, or recent use, and combine tags (matches any selected tag). Toggle grid/list view, sorting, and bulk selection in the toolbar.
+- **Hidden wallpapers**: Right-click an item to hide it behind a password. Hidden items stay out of the grid and are skipped by queues. Press **`Control + Option + H` (⌃⌥H)** anywhere to re-hide immediately. Click "Show Hidden Wallpapers" at the bottom of the sidebar and enter your password to view them.
+  > Hiding controls in-app visibility only; it **does not encrypt files**. If you forget the password, you can reset it from the unlock dialog without losing wallpapers.
 
-On load, older flat layouts migrate to `Assets/{UUID}/{original filename}`. The app updates internal paths in the main index and `.bak` together, leaving external references and remote URLs untouched. Managed thumbnails move with the library. Legacy `VideoProxies/` are cleaned up according to the compatibility rules.
+### 8. Scene interaction (X-ray, parallax & audio)
 
-External references can become unavailable when files move, drives disconnect, or permissions change. Reconnect the drive, restore the old path, or locate the file again in the app. Choose **Copy to library** when importing if you want a self-contained library.
+- **No mandatory permission**: Pointer tracking, X-ray reveal, and parallax work **without Accessibility permission**, and the app never nags you with permission prompts.
+- **Optional Accessibility enhancement**: To distinguish clicks and drags on empty desktop space from desktop icons, tap **"Request Access…"** in **Settings → Interaction → Scene Wallpapers** or in a scene's details.
+- **Multi-display & idle sleep**: Moving the pointer past a screen edge immediately clears the old screen's reveal and drag state. When the pointer stops and parallax settles, static scenes pause rendering to save power and wake on the next move.
+- **Troubleshooting**: Check **Settings → Interaction → Scene Wallpapers → Mouse Self-Test** to see live global coordinates (origin at the bottom-left of the main display; secondary displays may report negative values). If coordinates move but the wallpaper doesn't react, that scene may not use pointer input, or it may require **holding the left mouse button** to reveal.
+- **Audio reactivity**: On macOS 14.2+, supported scenes can react to system audio. Screen & System Audio Recording permission is requested only while a visible, supported scene is playing, and is separate from Accessibility.
 
-## Playback, queues, and multiple displays
+### 9. Lock screen sync
 
-### Queue rules
+Under **Settings → Interaction → Lock Screen Wallpaper** (both modes are off by default):
 
-- Add, remove, or drag items to reorder them. Set a duration per item.
-- Choose sequential or random playback. Random playback does not support stopping after one pass.
-- In **Advance after video ends** mode, only videos advance on completion. Images, web pages, and scenes use a timer. Fixed intervals work for every type.
-- Manual pause preserves whether a queue is enabled. Battery, full-screen, sleep, and lock suspensions do not overwrite your saved playback intent.
-- A frame heartbeat and a hard timeout prevent a stalled video from blocking the queue indefinitely.
-- Deleting an active queue switches to the default queue and clears the previous presentation. If a hidden-mode slot does not match, the app leaves it blank instead of playing the wrong queue.
+- **Static sync**: Sets per-display desktop images for macOS to use on the lock screen. Prefers original images, extracts high-resolution video frames, and snapshots web pages. You can also choose a custom image via "Replace Lock Screen Image…" in the inspector. Turning sync off or quitting restores your previous desktop picture unless you changed it manually in System Settings.
+- **Dynamic Lock Screen (Apple Aerial, macOS 26+)**: Inspired by [LiveWallpaper](https://github.com/NOOB-3301/LiveWallpaper/tree/566acde/Sources/PaperFlowService), mirrors the main display's live wallpaper on all screens (videos are muted, scenes render as a 10-second silent loop, images stay still). Download and select an Apple Aerial wallpaper in System Settings first.
 
-### Multiple displays
+> **Scope of dynamic mode**: It backs up and temporarily replaces **all downloaded Apple Aerial videos** for the current user and restarts the wallpaper agent, so **your desktop and screen saver will also show the shared wallpaper**. Disabling sync, quitting normally, or relaunching restores the original files. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` before restoration completes. Neither mode modifies FileVault or the pre-boot login screen. Web snapshots may contain private content—enable sync only for trusted pages.
 
-`DisplayIdentity` prefers the ColorSync UUID and uses serial number, model, and geometry to match a profile after a restart, port change, or display ID change. On connection or disconnection, the app updates only the displays that need resizing, restoration, or removal.
+### 10. Menu bar & automatic updates
 
-## Hidden wallpapers and shortcuts
+- **Menu bar app**: Closing the main window keeps WallpaperMac running. Use the menu bar icon to reopen the window, pause/resume playback, mute, hide private wallpapers, or quit.
+- **Automatic updates**: Checks GitHub Releases daily by default. Enable "Check and Install Updates Automatically" in **Settings → Launch & Updates** for hands-free updates. Packages are verified with SHA-256 and Ed25519 signatures, with automatic rollback on failure.
 
-Hidden wallpapers are excluded from the library, queues, and playback candidates by default. Set a password on first use. You need it to reveal hidden items, but not to hide them again. Use the menu bar or the global shortcut to hide them immediately.
+## Technical Overview & Building from Source
 
-The default shortcut is **⌃⌥H**. Record another combination or restore the default in **Settings → Interaction → Shortcuts** (设置 → 交互 → 快捷键).
+WallpaperMac's UI is built with SwiftUI and AppKit, playback uses AVFoundation and WebKit, and Wallpaper Engine scenes are rendered natively by an embedded Rust + Metal renderer. If you just want to use the app, the DMG requires no developer tools.
 
-- Include at least one of `⌃`, `⌥`, or `⌘`.
-- The app checks system shortcuts and rejects reserved combinations. A failed registration keeps the previous shortcut and preference.
-- The menu bar reflects the current shortcut. Settings explains why a saved shortcut cannot be registered.
-- Recording uses local events and does not require Accessibility access.
-
-Standard macOS global shortcuts are not exclusive. WallpaperMac cannot detect every third-party conflict. Choose another combination if two apps respond.
-
-**Hiding is not encryption.** Anyone with file access can read the assets, thumbnails, and index. Use the key button in the sidebar to change a known password. If you forget it, reset it in the unlock dialog without the old password. A reset preserves the wallpapers and their hidden flags, then continues the pending action. If that action was to reveal hidden items, they become visible.
-
-## Lock screen sync
-
-Both sync and dynamic mode are off by default under **Settings → Interaction → Lock screen wallpaper** (设置 → 交互 → 锁屏壁纸). In the inspector, choose **Replace lock screen image** (替换锁屏图片…) to override the automatic preview. The image lives at `LockScreen/{UUID}.png` and moves with the library. Choose **Restore automatic preview** (恢复自动预览) to remove the override.
-
-### Static sync
-
-WallpaperMac uses `NSWorkspace.setDesktopImageURL` to set each display's desktop picture. macOS decides whether to use it on the lock screen. The app uses the original image, a video frame sized for the display (or a thumbnail if extraction fails), a scene preview, or a snapshot of a loaded web page.
-
-When you turn off sync, remove a wallpaper, or quit normally, the app tries to restore the previous desktop picture and scaling options. It preserves a replacement you selected manually in System Settings.
-
-### Dynamic lock screen with Apple Aerials
-
-This optional mode requires macOS 26 or later. Its approach is based on [LiveWallpaper](https://github.com/NOOB-3301/LiveWallpaper/tree/566acde/Sources/PaperFlowService). It relies on the system Aerials extension, so macOS updates can affect playback.
-
-1. In System Settings → Wallpaper, download and select an Apple Aerial wallpaper. Enable **Show as Screen Saver**.
-2. In WallpaperMac, select **Dynamic lock screen** (动态锁屏（Apple 航拍）), review the warning, confirm, and enable **Sync current wallpaper to lock screen** (同步当前壁纸到锁屏). If you used static sync, turn it off before choosing an Aerial.
-3. All displays share the main display's wallpaper, or the first display with an applied wallpaper if the main display has none. Videos play without audio. Scenes become 10-second loops recorded offscreen. Images, web snapshots, and custom overrides remain still. The most recent selection wins, with at least 30 seconds between regular replacements.
-
-> **Scope:** Dynamic mode backs up and temporarily replaces **all Apple Aerial videos downloaded by the current user**. It refreshes the system wallpaper processes, affecting the desktop and screen saver too. While the screen is locked, the refresh waits until unlock.
-
-WallpaperMac attempts to restore the originals when you disable sync, quit normally, or next launch the app. If another program replaced a file, the app keeps the newer file, reports the conflict, and retains the original as a `.saved` file. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` until recovery is complete.
-
-Neither mode modifies FileVault or the preboot login screen. Web snapshots may include private content. Enable sync only for pages you trust.
-
-## Settings and automatic updates
-
-Open **Settings → Startup and updates → Software update** (设置 → 启动与更新 → 软件更新).
-
-- **Check daily** is on by default. The app checks GitHub Releases at startup, while running, or after waking, subject to a 24-hour interval. It notifies you when an update is available.
-- **Automatically check and install** is off by default. Enabling it also enables daily checks. The app downloads the update, verifies its SHA-256 checksum and Ed25519 signature, installs it, and restarts.
-
-Turning off daily checks stops automatic installs. Successful checks and automatic attempts both count toward the interval. After a non-transient failure, the app will not automatically retry the same version. You can still check, install, or retry manually. A manual check never installs without your confirmation.
-
-The app bundle is ad-hoc signed. Separately, the updater uses a signed ZIP, a SHA-256 manifest, an installation lock, an atomic swap, a startup health check, and rollback on failure.
-
-## Interface and themes
-
-The main window has library, display, and queue workspaces. Choose from six themes: Darkroom (深夜暗房), Midnight (午夜), Morning Light (晨光), Blue Hour (蓝调时刻), Noon (正午), and Embers (余烬). The selection is saved locally and applies to the main window, inspector, queues, settings, and onboarding. Wallpaper windows retain the system appearance.
-
-Grid cards are 190 pt wide, previews use a 16:9 ratio, and page size follows the available space. The minimum main window size is 960 × 640 pt.
-
-Closing the main window leaves the app running. Use the menu bar to reopen it, pause or resume live wallpapers, mute playback, hide private items again, open the library or settings, or quit.
-
-## Development and testing
-
-### Requirements
-
-- macOS 13 or later.
-- Compatible Xcode or Command Line Tools and Swift Package Manager. `Package.swift` declares Swift tools version 5.9.
-- Stable Rust and Cargo. The initial renderer build fetches dependencies pinned in `Vendor/SceneRenderer/Cargo.lock`. Set `OFFLINE=1` once the cache is populated.
-- Release packaging uses `/opt/homebrew/bin/ffmpeg` by default. Override it with `WALLPAPERMAC_FFMPEG_SOURCE`.
-
-### Common commands
+To build from source (requires macOS 13+, Xcode / Swift 5.9+, stable Rust, and `ffmpeg` for packaging):
 
 ```bash
-# Prepare the native static library and Swift bindings before using SwiftPM
-./scripts/build-scene-renderer.sh
-swift build
-swift run WallpaperMac
-
-# Validate the template, prepare the renderer, build Swift targets, and run core tests
-./scripts/test.sh quick
-
-# Create a launchable app bundle
-./scripts/package-release.sh
-open dist/WallpaperMac.app
+./scripts/build-scene-renderer.sh   # Build the Rust renderer and generate Swift bindings
+swift build                         # Build the Swift package
+./scripts/package-release.sh        # Produce a runnable dist/WallpaperMac.app
 ```
 
-Rerun the renderer build script after changing Rust sources or the UniFFI interface. Core tests run in the `WallpaperMacCoreTests` executable. Add cases under `Sources/WallpaperMacCoreTests/` and register them in the test array in `main.swift`.
+See the [Contributing Guide](CONTRIBUTING.md) for tests, release steps, and project layout.
 
-### Test coverage
+## Contributing, Security & License
 
-- **GitHub Actions:** Template validation, renderer build and binding comparison, Rust tests, `swift build`, core tests, and whitespace checks.
-- **Local release suite:** Core tests, Debug and Release builds, matching app/ZIP/DMG contents, signature and checksum verification, playback, fitting, hidden items, video, queues, web interaction, updates, memory regressions, and launch smoke tests.
-- **Desktop tests:** Require a graphical session, displays, ffmpeg, Screen Recording, and Accessibility access. CI does not cover them. The suite starts and stops apps, switches full-screen mode, hides windows, and simulates clicks. Use a separate test session and a temporary library. Save your work and quit WallpaperMac and TextEdit first.
+- [Contributing Guide](CONTRIBUTING.md): Development setup, testing, and pull request guidelines.
+- [Security Policy](SECURITY.md): Reporting vulnerabilities and the protection boundaries of assets, hidden items, updates, and lock screen sync.
+- [Changelog](CHANGELOG.md): Detailed changes by version.
+- Web wallpapers execute scripts and access the network inside the app. Import only pages you trust, and avoid URLs containing sensitive tokens.
 
-## Publishing a release
-
-Publish only with explicit maintainer approval. Keep `VERSION`, `ApplicationVersionInfo.developmentFallbackVersion`, the version and download links in both READMEs, and `CHANGELOG.md` in sync.
-
-```bash
-# Run the full release suite. In a worktree, point both paths to the main checkout.
-export WALLPAPERMAC_UPDATE_SIGNING_KEY="$PWD/secrets/WallpaperMac.update.key"
-export WALLPAPERMAC_UPDATE_SIGNING_PUBLIC_KEY="$PWD/secrets/WallpaperMac.update.key.pub"
-./scripts/test-release.sh
-
-# Build the matching ZIP, DMG, detached signature, and SHA256SUMS
-./scripts/build-release.sh
-
-# After pushing the release commit to main, publish and verify from a clean checkout
-./scripts/publish-release.sh --yes
-```
-
-Never commit the private signing key. The `secrets/` directory is ignored by Git. The generated `dist/` and `.build/` directories do not belong in the repository either.
-
-## Project structure
-
-```text
-Sources/
-├── WallpaperMac/             # SwiftUI/AppKit app, playback, settings, and system integration
-├── WallpaperMacCore/         # Models, JSON storage, queues, layout, updates, and policies
-├── SceneRendererBridge/      # Generated Swift and C interfaces from UniFFI
-└── WallpaperMacCoreTests/    # Executable regression suite
-Vendor/SceneRenderer/         # Rust and Metal scene renderer
-scripts/                      # Build, signing, release, and desktop runtime tests
-Templates/SimpleWebWallpaper/ # Offline web wallpaper example
-Assets/                       # App icon and branding
-```
-
-## Contributing and security
-
-- [Contributing guide](CONTRIBUTING.md): Project boundaries, testing, pull requests, and releases.
-- [Security policy](SECURITY.md): Private reporting and the limits of asset, visibility, update, and lock screen protections.
-- [Changelog](CHANGELOG.md): User-facing changes by version.
-
-Use only trusted local and online web wallpapers. Remote pages run scripts and access the network. URLs are stored as plain text in the index. Do not use URLs containing sensitive tokens.
-
-Licensed under [GPL-3.0-or-later](LICENSE).
+Licensed under the [MIT License](LICENSE).

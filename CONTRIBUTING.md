@@ -2,7 +2,7 @@
 
 感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.9（2026-12-20）**。开始改动前请阅读 README（[简体中文](README.md) · [English](README.en.md)）、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
 
-本项目采用 [GPL-3.0-or-later](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
+本项目采用 [MIT](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
 
 ## 1. 产品边界与改动原则
 
@@ -44,7 +44,7 @@ open dist/WallpaperMac.app
 
 ### 持久化与兼容性约束
 
-字段与目录布局见 [README 的壁纸库说明](README.md#壁纸库与文件结构)；迁移、恢复与写盘边界以实现和核心回归覆盖为准。
+用户侧导入与存储方式见 [README 的使用指南](README.md#2-添加本地壁纸或网页)；字段与目录布局以 [`WallpaperStore`](Sources/WallpaperMacCore/WallpaperStore.swift) 和 [`LibraryResourcePaths`](Sources/WallpaperMacCore/LibraryResourcePaths.swift) 为准，迁移、恢复与写盘边界以实现和核心回归覆盖为准。
 
 - managedCopy 资源使用 `Assets/{UUID}/{原始文件名}`；旧 `Assets/{UUID}-{原始文件名}` 必须在加载时迁移，不能只改新导入路径。
 - 外部引用只能移除索引记录，不能删除用户原文件；托管副本才可以由应用删除。
