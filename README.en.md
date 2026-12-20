@@ -167,4 +167,4 @@ See the [Contributing Guide](CONTRIBUTING.md) for tests, release steps, and proj
 - [Changelog](CHANGELOG.md): Detailed changes by version.
 - Web wallpapers execute scripts and access the network inside the app. Import only pages you trust, and avoid URLs containing sensitive tokens.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). As the sole copyright holder, the author has also relicensed all original source code from earlier releases (including `v0.2.3`–`v0.3.9`, previously under GPL-3.0-or-later) under the MIT License; see the Historical Relicensing Notice at the end of [`LICENSE`](LICENSE).
