@@ -131,8 +131,8 @@ public struct WallpaperItem: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var thumbnailURL: URL?
-    /// Optional user-selected static image used instead of the generated lock
-    /// preview. Kept in the library so migration can rebase it with the index.
+    /// Legacy 0.3.9 data retained for library migration and older installations.
+    /// Lock-screen synchronization never reads this override.
     public var lockScreenOverrideURL: URL?
     public var metadata: WallpaperMetadata?
     public var availability: WallpaperAvailability

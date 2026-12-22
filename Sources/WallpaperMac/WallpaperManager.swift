@@ -385,17 +385,14 @@ final class WallpaperManager: ObservableObject {
 
     private func webContentDidFinish(for displayID: String, session: PlaybackSession) {
         guard currentSessions[displayID] == session else { return }
-        // Reuse the applied notification so the service schedules a fresh
-        // generation after a slow web page has actually finished loading.
         NotificationCenter.default.post(
-            name: .wallpaperMacAppliedWallpaperChanged,
+            name: .wallpaperMacLockScreenWebReady,
             object: nil,
             userInfo: ["displayID": displayID, "itemID": session.itemID]
         )
     }
 
     /// Returns the current web page snapshot for lock-screen synchronization.
-    /// Image/video wallpapers are resolved from their static thumbnail paths.
     @MainActor
     func lockScreenSnapshot(for displayID: String) async throws -> NSImage? {
         try await controllers[displayID]?.lockScreenSnapshot()

@@ -110,6 +110,9 @@ printf '%s\n' '== Player runtime matrix =='
 ./scripts/wallpaper-fit-runtime-test.sh
 ./scripts/hidden-wallpapers-runtime-test.sh
 
+printf '%s\n' '== Lock screen synchronization and recovery =='
+./scripts/lock-screen-runtime-test.sh
+
 printf '%s\n' '== Video codec compatibility =='
 ./scripts/video-codec-runtime-test.sh
 

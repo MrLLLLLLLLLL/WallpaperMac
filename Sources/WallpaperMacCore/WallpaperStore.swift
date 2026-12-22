@@ -814,22 +814,6 @@ public final class WallpaperStore {
         return currentItems[index]
     }
 
-    /// Changes only the user-selected lock-screen override, preserving all
-    /// concurrent metadata/favorite/import edits.
-    @discardableResult
-    public func updateLockScreenOverride(id: UUID, imageURL: URL?) throws -> WallpaperItem {
-        var currentItems = try items()
-        guard let index = currentItems.firstIndex(where: { $0.id == id }) else {
-            throw WallpaperStoreError.itemNotFound(id)
-        }
-        guard currentItems[index].lockScreenOverrideURL != imageURL else {
-            return currentItems[index]
-        }
-        currentItems[index].lockScreenOverrideURL = imageURL
-        try save(currentItems)
-        return currentItems[index]
-    }
-
     /// Updates Wallpaper Engine settings without replacing unrelated item
     /// fields that may have changed while the inspector was open.
     @discardableResult

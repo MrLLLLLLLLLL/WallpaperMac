@@ -6,9 +6,9 @@
 
 WallpaperMac is a native macOS live wallpaper engine and library manager for **images, videos, web pages, and Wallpaper Engine scenes**. Browse and download Steam Workshop wallpapers, assign independent wallpapers or rotating playlists to each display, and bring scenes to life with mouse-driven X-ray reveals and parallax.
 
-**Version 0.3.9** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
+**Version 0.3.10** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
 
-**[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.9/WallpaperMac-v0.3.9-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.9) · [Changelog](CHANGELOG.md)
+**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.10/WallpaperMac-v0.3.10-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.10) · [Changelog](CHANGELOG.md)
 
 ## Screenshots
 
@@ -24,7 +24,7 @@ WallpaperMac is a native macOS live wallpaper engine and library manager for **i
 | Interaction & Lock Screen | Six Themes |
 | --- | --- |
 | ![Interaction and lock screen settings](Assets/Screenshots/settings.jpg) | ![Appearance themes](Assets/Screenshots/themes.jpg) |
-| Optional Accessibility enhancements, static/dynamic lock screen sync, and a global hide shortcut. | Darkroom, Midnight, Morning Light, Blue Hour, Noon, and Embers. |
+| Optional Accessibility enhancements, lock screen sync, and a global hide shortcut. | Darkroom, Midnight, Morning Light, Blue Hour, Noon, and Embers. |
 
 ## Key Features
 
@@ -33,22 +33,22 @@ WallpaperMac is a native macOS live wallpaper engine and library manager for **i
 - **Multi-display & queues**: Assign a fixed wallpaper or named queue per display, with sequential/random order, fixed-interval or video-completion advance, transitions, and hot-plug recovery.
 - **Interactive & power-efficient scenes**: X-ray reveal, parallax, and audio reactivity. Static scenes pause when idle to save power, and moving the pointer across displays clears the previous screen.
 - **Library organization**: Custom groups plus a smart "Ungrouped" filter, favorites, multi-tag filtering, bulk actions, missing-asset checks, and password-protected hidden wallpapers.
-- **System integration**: Per-wallpaper web click interaction, static or Apple Aerial dynamic lock screen sync, six themes, launch at login, pause on battery/full screen/lock, and in-app updates.
+- **System integration**: Per-wallpaper web click interaction, OS-appropriate lock screen sync, six themes, launch at login, pause on battery/full screen/lock, and in-app updates.
 
 ## Installation & Upgrades
 
 ### Install from DMG
 
-1. Download `WallpaperMac-v0.3.9-macOS.dmg` using the link above.
+1. Download `WallpaperMac-v0.3.10-macOS.dmg` using the link above.
 2. Open the DMG and drag `WallpaperMac.app` into `Applications`.
 3. Launch it from Applications and follow the onboarding prompt to choose a library folder.
 
 > **First launch**: The app is ad-hoc signed and is not notarized with an Apple Developer ID. Download only from this project's release page. If macOS says the developer cannot be verified, confirm the download source and choose "Open Anyway" in **System Settings → Privacy & Security**.
 
-To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.9-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.9):
+To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.10-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.10):
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.9-macOS.dmg
+shasum -a 256 WallpaperMac-v0.3.10-macOS.dmg
 ```
 
 ### Upgrading from an older version
@@ -100,12 +100,12 @@ You can choose between two storage modes (default: **Copy to App Library**):
 1. Select a wallpaper in your library.
 2. In the inspector's **"Displays"** section, click **"Apply"** next to a screen—or click **"Queue"** to assign a playlist instead.
 3. Each display can run a different wallpaper or queue. Assignments are remembered when a monitor is unplugged and restored when it reconnects.
-4. If the aspect ratio looks off, use **"Fit Mode"** at the bottom of the inspector to choose **Fill, Fit, Stretch, or Tile** for that wallpaper.
+4. If the aspect ratio looks off, open **"Wallpaper Configuration" → "Fit Mode"** in the inspector to choose **Fill, Fit, Stretch, or Tile** for that wallpaper.
 
 ### 5. Adjust wallpaper properties & web interaction
 
-- **Wallpaper properties**: Selecting a web or Scene wallpaper shows **"Current Wallpaper Properties"** (from `project.json`) in the inspector. Edit toggles, sliders, colors, or text, then click **"Apply Properties"**. Scene parameters update live (file-based properties reload the scene); web pages reload with the saved configuration.
-- **Web interaction**: Toggle **"Web Interaction"** in a web wallpaper's details. When enabled, the page receives mouse clicks above desktop icons; when disabled, clicks pass through to the desktop. This is **saved per wallpaper and applies instantly**; newly imported web wallpapers default to off.
+- **Wallpaper properties**: **"Wallpaper Details"** shows the preview, displays and files. **"Wallpaper Configuration"** groups playback, fit and interaction controls. Web and Scene projects can also define properties in `project.json`. Edit toggles, sliders, colors, or text, then click **"Apply Properties"**. Scene parameters update live (file-based properties reload the scene); web pages reload with the saved configuration.
+- **Web interaction**: Toggle **"Web Interaction"** under **"Wallpaper Configuration"**. When enabled, the page receives mouse clicks above desktop icons; when disabled, clicks pass through to the desktop. This is **saved per wallpaper and applies instantly**; newly imported web wallpapers default to off.
 
 ### 6. Create rotating playlists
 
@@ -127,19 +127,22 @@ You can choose between two storage modes (default: **Copy to App Library**):
 ### 8. Scene interaction (X-ray, parallax & audio)
 
 - **No mandatory permission**: Pointer tracking, X-ray reveal, and parallax work **without Accessibility permission**, and the app never nags you with permission prompts.
-- **Optional Accessibility enhancement**: To distinguish clicks and drags on empty desktop space from desktop icons, tap **"Request Access…"** in **Settings → Interaction → Scene Wallpapers** or in a scene's details.
+- **Optional Accessibility enhancement**: To distinguish clicks and drags on empty desktop space from desktop icons, tap **"Request Access…"** in **Settings → Interaction → Scene Wallpapers** or under the scene's **"Wallpaper Configuration"**.
 - **Multi-display & idle sleep**: Moving the pointer past a screen edge immediately clears the old screen's reveal and drag state. When the pointer stops and parallax settles, static scenes pause rendering to save power and wake on the next move.
 - **Troubleshooting**: Check **Settings → Interaction → Scene Wallpapers → Mouse Self-Test** to see live global coordinates (origin at the bottom-left of the main display; secondary displays may report negative values). If coordinates move but the wallpaper doesn't react, that scene may not use pointer input, or it may require **holding the left mouse button** to reveal.
 - **Audio reactivity**: On macOS 14.2+, supported scenes can react to system audio. Screen & System Audio Recording permission is requested only while a visible, supported scene is playing, and is separate from Accessibility.
 
 ### 9. Lock screen sync
 
-Under **Settings → Interaction → Lock Screen Wallpaper** (both modes are off by default):
+Turn on **Sync Current Wallpaper to Lock Screen** under **Settings → Interaction → Lock Screen Wallpaper**. It is off by default. All screens share the main display's wallpaper or the first other applied wallpaper. Hidden wallpapers are excluded. Older per-wallpaper overrides are ignored but not automatically deleted.
 
-- **Static sync**: Sets per-display desktop images for macOS to use on the lock screen. Prefers original images, extracts high-resolution video frames, and snapshots web pages. You can also choose a custom image via "Replace Lock Screen Image…" in the inspector. Turning sync off or quitting restores your previous desktop picture unless you changed it manually in System Settings.
-- **Dynamic Lock Screen (Apple Aerial, macOS 26+)**: Inspired by [LiveWallpaper](https://github.com/NOOB-3301/LiveWallpaper/tree/566acde/Sources/PaperFlowService), mirrors the main display's live wallpaper on all screens (videos are muted, scenes render as a 10-second silent loop, images stay still). Download and select an Apple Aerial wallpaper in System Settings first.
+- **macOS 26 or newer** uses [LiveWallpaper's Apple Aerial strategy](https://github.com/NOOB-3301/LiveWallpaper/blob/566acde/Sources/PaperFlowService/LockScreen.swift). Open Wallpaper settings, download and select an Aerial and enable **Show as screen saver**. Videos are muted, scenes become short loops, and images and web snapshots stay still. Rapid changes keep only the latest request, with at least 30 seconds between installs. If no Aerial is available, the app shows instructions and leaves desktop images alone.
+- **Upgrading from still sync to Aerials** requires a new confirmation. If the previous desktop image is unavailable, select an Aerial for each affected display, return to WallpaperMac, click **Retry** and enable sync. The app keeps any snapshot still in use until you change that wallpaper.
+- **Older macOS**: Uses a still. Identical frames reuse the same file, queue updates are limited to once every six hours, and new stills stop when the readable macOS image cache reaches 1 GiB. Desktop rotation is not affected.
+- **Measure Storage** shows the size and file count of the shared macOS image cache and WallpaperMac’s lock screen files separately.
+- **Clean Lock Screen Cache…** previews the estimated count and size of old BMP images. The shared cache can include images from other apps. After confirmation, WallpaperMac moves eligible images to the Trash. It keeps recognizable current images, files used within the last hour and the three newest images per resolution. The database, original wallpapers and Aerial backups stay intact. Check your desktop and lock screen before deleting those images from the Trash to reclaim space. macOS may rebuild some cached images.
 
-> **Scope of dynamic mode**: It backs up and temporarily replaces **all downloaded Apple Aerial videos** for the current user and restarts the wallpaper agent, so **your desktop and screen saver will also show the shared wallpaper**. Disabling sync, quitting normally, or relaunching restores the original files. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` before restoration completes. Neither mode modifies FileVault or the pre-boot login screen. Web snapshots may contain private content—enable sync only for trusted pages.
+> **Scope**: Aerial sync backs up and temporarily replaces the current user's downloaded Aerial videos. The desktop and screen saver may show the same wallpaper. Turning sync off or quitting normally restores the originals when possible. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` before restoration completes. FileVault and the pre-boot login screen aren't changed. Web snapshots can contain private content.
 
 ### 10. Menu bar & automatic updates
 

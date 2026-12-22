@@ -54,7 +54,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Daily checks and optional unattended installs run for the whole
         // menu-bar session, independent of the settings UI.
         UpdateService.shared.updateAutomaticPreferences()
-        LockScreenWallpaperService.shared.updatePreference()
 
         // Local loopback server for web wallpapers (file:// breaks WebGL and
         // fetch). Failure
@@ -188,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func requestApplicationTermination() {
         guard terminationTask == nil else { return }
         mainWindowController?.dismissWorkshopBrowseForTermination()
+        let lockScreenWork = LockScreenWallpaperService.shared.stopPreparingForTermination()
 
         terminationTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -212,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 NSLog("WallpaperMac: shutdown persistence failed: %@", error.localizedDescription)
             }
+            await lockScreenWork?.value
             deadline.cancel()
             if !Task.isCancelled { self.finishTermination() }
         }

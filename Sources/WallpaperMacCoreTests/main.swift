@@ -959,33 +959,6 @@ func testStaleBackupRecoveryDoesNotDeleteNewerAssets() throws {
     try expect(fm.fileExists(atPath: copyA.path), "the indexed asset A survives authoritative cleanup")
 }
 
-func testLockScreenResourceResolverSelectsStaticImages() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    let imageURL = root.appendingPathComponent("image.png")
-    let thumbnailURL = root.appendingPathComponent("thumb.jpg")
-    try Data("image".utf8).write(to: imageURL)
-    try Data("thumb".utf8).write(to: thumbnailURL)
-
-    let image = WallpaperItem(id: UUID(), name: "image", type: .image, sourceURL: imageURL, storageMode: .externalReference)
-    try expect(LockScreenResourceResolver.existingImageURL(for: image), equals: imageURL, "image wallpapers should use their original file for lock-screen quality")
-
-    let video = WallpaperItem(id: UUID(), name: "video", type: .video, sourceURL: root.appendingPathComponent("video.mp4"), storageMode: .externalReference, thumbnailURL: thumbnailURL)
-    try expect(LockScreenResourceResolver.existingImageURL(for: video), equals: thumbnailURL, "video wallpapers should use their generated thumbnail")
-
-    var overriddenVideo = video
-    overriddenVideo.lockScreenOverrideURL = imageURL
-    try expect(LockScreenResourceResolver.existingImageURL(for: overriddenVideo), equals: imageURL, "a user-selected lock-screen override must take precedence")
-
-    let web = WallpaperItem(id: UUID(), name: "web", type: .web, sourceURL: imageURL, storageMode: .externalReference)
-    try expect(LockScreenResourceResolver.existingImageURL(for: web) == nil, "web wallpapers without thumbnails need a live-page snapshot")
-    try expect(LockScreenResourceResolver.snapshotFilename(for: web), equals: "\(web.id.uuidString).png", "web snapshot filenames must be unique per wallpaper")
-
-    let missingImage = WallpaperItem(id: UUID(), name: "missing", type: .image, sourceURL: root.appendingPathComponent("missing.png"), storageMode: .externalReference, thumbnailURL: thumbnailURL)
-    try expect(LockScreenResourceResolver.existingImageURL(for: missingImage), equals: thumbnailURL, "a missing source may still use an existing thumbnail")
-}
-
 func testLockScreenOverridePersistsAndIsRemovedWithWallpaper() throws {
     let fixture = try Fixture()
     let source = fixture.root.appendingPathComponent("source.png")
@@ -996,8 +969,9 @@ func testLockScreenOverridePersistsAndIsRemovedWithWallpaper() throws {
     let override = directory.appendingPathComponent("\(item.id.uuidString).png")
     try Data("custom".utf8).write(to: override)
 
-    let persisted = try fixture.store.updateLockScreenOverride(id: item.id, imageURL: override)
-    try expect(persisted.lockScreenOverrideURL, equals: override, "custom lock-screen URL should persist")
+    var oldRecord = item
+    oldRecord.lockScreenOverrideURL = override
+    try fixture.store.update(item: oldRecord)
     let reloaded = try require(try fixture.store.items().first, "override should survive a store reload")
     try expect(reloaded.lockScreenOverrideURL, equals: override, "override should decode from wallpapers.json")
     let touched = try fixture.store.touchLastUsed(id: item.id)
@@ -4828,9 +4802,17 @@ let tests: [(String, () throws -> Void)] = [
     ("keeps display queues independent", testDisplayQueuesStayIndependent),
     ("evaluates playback suspension rules", testPlaybackPolicySuspensionRules),
     ("aerial slots recover after rotations and external changes", testAerialSlotRecovery),
+    ("aerial storage stays bounded across 100 rotations and a removed download", testAerialFilesStayBoundedWhenRotating),
     ("aerial slot failures roll back and reject symlinks", testAerialRollbackAndSymlinks),
-    ("resolves static lock screen resources", testLockScreenResourceResolverSelectsStaticImages),
-    ("persists and removes lock screen overrides", testLockScreenOverridePersistsAndIsRemovedWithWallpaper),
+    ("aerial recovery clears only interrupted staging", testAerialClearsOnlyInterruptedStaging),
+    ("limits lock screen work to a single process and referenced stills", testLockScreenWorkspaceLeaseAndBoundedFiles),
+    ("preserves and removes legacy lock screen override data", testLockScreenOverridePersistsAndIsRemovedWithWallpaper),
+    ("protects active lock screen cache files and rechecks cleanup previews", {
+        try runAsyncTest { try await testLockScreenCleanupRequiresAStablePreview() }
+    }),
+    ("measures lock screen file allocation without following symlinks", {
+        try runAsyncTest { try await testLockScreenStorageUsesAllocatedBytesAndIgnoresLinks() }
+    }),
     ("validates and round trips custom hotkeys", testHotKeyShortcutValidationAndPersistence),
     ("gates automatic update checks and installation", testUpdateAutomationPreferencesGateSchedulingAndInstall),
     ("suspends on screen sleep and session inactivity", testScreenSleepAndSessionInactivityAlwaysSuspend),

@@ -7,6 +7,7 @@ import WallpaperMacCore
 struct WorkshopPropertyEditor: View {
     @ObservedObject var model: LibraryViewModel
     let item: WallpaperItem
+    let isVisible: Bool
 
     @State private var definitions: [WorkshopPropertyDefinition] = []
     @State private var defaults: [String: WorkshopJSONValue] = [:]
@@ -51,7 +52,7 @@ struct WorkshopPropertyEditor: View {
 
     var body: some View {
         Group {
-            if supportsProperties, isLoading {
+            if supportsProperties, isLoading, isVisible {
                 HStack(spacing: 7) {
                     ProgressView().controlSize(.small)
                     Text("正在读取壁纸配置…")
@@ -72,9 +73,12 @@ struct WorkshopPropertyEditor: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if item.type == .scene { SceneInteractionPermissionView() }
+            // Monitoring subscribes to pointer updates. Keep it off when the
+            // configuration tab is hidden, even though the draft stays alive.
+            if isVisible, item.type == .scene { SceneInteractionPermissionView() }
         }
-        .task(id: item.id) {
+        .task(id: isVisible) {
+            guard isVisible, isLoading else { return }
             await loadDefinitions(for: item)
         }
         .onChange(of: item.workshopProperties) { newProperties in
@@ -110,7 +114,7 @@ struct WorkshopPropertyEditor: View {
                 }
             }
 
-            if item.type == .web, isLivePreviewVisible {
+            if item.type == .web, isVisible, isLivePreviewVisible {
                 WorkshopPropertyPreview(item: item, definitions: definitions, values: values)
                     .id(item.id)
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -423,6 +427,11 @@ struct WorkshopPropertyEditor: View {
         selectedFiles.removeAll()
         guard supportsProperties else { isLoading = false; return }
         let source = item.sourceURL
+        guard source.isFileURL else {
+            configurationMessage = "远程网页没有可编辑的项目配置。"
+            isLoading = false
+            return
+        }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
             definitions = []

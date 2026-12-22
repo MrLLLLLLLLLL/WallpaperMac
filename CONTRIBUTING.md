@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.9（2026-12-20）**。开始改动前请阅读 README（[简体中文](README.md) · [English](README.en.md)）、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
+感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.10（2026-12-22）**。开始改动前请阅读 README（[简体中文](README.md) · [English](README.en.md)）、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
 
 本项目采用 [MIT](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
 
@@ -57,7 +57,7 @@ open dist/WallpaperMac.app
 
 - 快捷键使用 Carbon，修饰键必须转换为 Carbon mask，不能直接保存 `NSEvent.ModifierFlags`。新组合先注册成功再替换旧组合；失败不得覆盖旧偏好。
 - 普通全局热键非独占，系统预检和 Carbon 错误不等于能枚举所有第三方冲突，UI/文档必须保留这一限制。
-- 锁屏同步默认关闭。静态模式使用公开的 `NSWorkspace.setDesktopImageURL`。动态模式需单独确认，仅处理当前用户已下载的 Apple 航拍视频，保留可恢复的原件。使用临时目录和注入的刷新回调测试，避免触碰实际航拍文件或重启系统墙纸进程。两种模式都不修改 FileVault/preboot 或登录窗口文件。
+- 锁屏同步默认关闭。macOS 26 及以上经确认后临时替换当前用户的 Apple 航拍视频，保留可恢复的原件。仅在较旧的系统上使用 `NSWorkspace.setDesktopImageURL` 同步静态画面。测试使用临时目录和注入的系统接口，避免触碰实际航拍文件、共享图片缓存或系统墙纸进程。不要修改 FileVault、预启动或登录窗口文件。
 - 更新安装必须复用现有 SHA-256、Ed25519、安装锁、原子交换、健康握手和回滚链路，不另写绕过验证的安装路径。
 
 ## 4. 测试要求
@@ -71,7 +71,10 @@ open dist/WallpaperMac.app
 # 模板校验、Debug 构建和定向核心测试
 ./scripts/test.sh quick "web wallpaper"
 
-# 完整发布验证（已包含上面的构建与核心测试）
+# 隔离验证锁屏同步、旧版恢复、Scene 渲染与视频编码（需要 macOS 图形会话）
+./scripts/lock-screen-runtime-test.sh
+
+# 完整发布验证（已包含上面的构建、核心测试和锁屏运行验证）
 ./scripts/test.sh release
 
 git diff --check
@@ -85,7 +88,7 @@ git diff --check
 - 导入、删除、重定位、资源路径迁移、备份恢复和孤儿清理
 - 队列/绑定/调度、显示器身份和布局纯逻辑
 - 视频容器、流式生命周期和网页授权纯逻辑
-- 快捷键结构、更新节流和锁屏静态资源选择
+- 快捷键结构、更新节流、锁屏文件恢复、缓存占用统计以及手动清理的预览与复核
 
 真实 AppKit、Carbon、AVPlayer、WKWebView、菜单栏、DMG、签名和更新安装依赖本地 macOS 图形会话。准备发布时运行：
 
@@ -99,7 +102,9 @@ git diff --check
 - 图片、视频、网页各至少一个导入、预览、应用、暂停/恢复和删除流程。
 - 多显示器应用、热插拔、全屏暂停、睡眠/锁屏恢复、隐藏模式切换。
 - 自定义快捷键、系统冲突回滚、重启后的偏好保留。
-- 锁屏开关、当前壁纸变化、视频截帧、网页快照、详情覆盖图、静音循环、异常中断恢复和外部文件冲突。
+- 锁屏开关、当前壁纸变化、网页快照、视频和场景静音循环、轮播限频、隐藏壁纸、异常中断恢复与外部文件冲突。
+- 只在临时目录模拟锁屏缓存和废纸篓。验证取消清理不移动文件，确认清理只移动已预览并复核通过的旧 BMP，清理后刷新占用。
+- 壁纸详情与配置切换、未应用的配置草稿、切换选中壁纸和队列设置页。
 - 队列连续切换后的资源释放、播放器内存和更新安装/回滚。
 
 运行时脚本可能启动/终止测试 App、修改临时 defaults 并调用录屏或辅助功能；不要在无人值守的真实工作会话中运行。`scripts/lib/test-state-guard.sh` 负责备份和恢复偏好与 Configuration，新增测试写新偏好键时应同步加入清理列表。

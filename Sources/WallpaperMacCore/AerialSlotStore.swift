@@ -8,6 +8,7 @@ public struct AerialSlotStore: Sendable {
     private let videos: URL
     private let backups: URL
     private let marker = "com.wallpapermac.aerial"
+    private let originalMarker = "com.wallpapermac.aerial.original"
     private var fm: FileManager { .default }
 
     public init(videos: URL, backups: URL) {
@@ -21,17 +22,23 @@ public struct AerialSlotStore: Sendable {
             switch self {
             case .noDownload: return "请在系统设置的“墙纸”中下载并选用一款 Apple 航拍墙纸，开启“显示为屏幕保护程序”，然后重试。"
             case .unsafeFile: return "航拍视频或备份路径异常，已停止替换。"
-            case .changed: return "航拍视频已被其他程序修改，已保留现有文件和备份。"
+            case .changed: return "系统航拍文件已被修改或移除。未覆盖现有文件；原件保留在 WallpaperMac/LockScreen/AerialBackups 中。"
             }
         }
     }
 
-    private func movies(in directory: URL) throws -> [URL] {
-        guard fm.fileExists(atPath: directory.path) else { return [] }
+    private func contents(of directory: URL) throws -> [URL] {
         guard directory.standardizedFileURL.path == directory.resolvingSymlinksInPath().standardizedFileURL.path else {
             throw Failure.unsafeFile
         }
-        return try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+        do { return try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return []
+        }
+    }
+
+    private func movies(in directory: URL) throws -> [URL] {
+        try contents(of: directory)
             .filter { $0.pathExtension.lowercased() == "mov" && UUID(uuidString: $0.deletingPathExtension().lastPathComponent) != nil }
             .sorted { $0.path < $1.path }
     }
@@ -63,6 +70,11 @@ public struct AerialSlotStore: Sendable {
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
+    private func removeAttribute(_ key: String, at file: URL) throws {
+        let result = removexattr(file.path, key, XATTR_NOFOLLOW)
+        guard result == 0 || errno == ENOATTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
     private func clone(_ source: URL, to destination: URL) throws {
         guard clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -75,26 +87,65 @@ public struct AerialSlotStore: Sendable {
         }
     }
 
+    public func hasOriginals() throws -> Bool { !(try movies(in: backups)).isEmpty }
+
     public func checkDownloads() throws {
-        guard !(try movies(in: videos)).isEmpty else { throw Failure.noDownload }
+        _ = try downloadedSlots()
+    }
+
+    private func downloadedSlots() throws -> [URL] {
+        let slots = try movies(in: videos)
+        let names = Set(slots.map(\.lastPathComponent))
+        // A removed download must not silently disappear from our checks
+        // while its original is still in the recovery journal.
+        guard try movies(in: backups).allSatisfy({ names.contains($0.lastPathComponent) }) else {
+            throw Failure.changed
+        }
+        guard !slots.isEmpty else { throw Failure.noDownload }
+        return slots
+    }
+
+    /// Called on restart while holding the sync lease. A crash can leave a
+    /// staged clone, but no staged clone is an original recovery file.
+    public func removeInterruptedStaging() throws {
+        for file in try contents(of: backups) {
+            let name = file.lastPathComponent
+            guard name.hasPrefix("."), name.hasSuffix(".partial"),
+                  UUID(uuidString: String(name.dropFirst().dropLast(8))) != nil else { continue }
+            var info = stat()
+            guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else { continue }
+            try fm.removeItem(at: file)
+        }
     }
 
     public func install(_ movie: URL) throws {
-        let slots = try movies(in: videos)
-        guard !slots.isEmpty else { throw Failure.noDownload }
+        let slots = try downloadedSlots()
         _ = try checkFile(movie)
-        try fm.createDirectory(at: backups, withIntermediateDirectories: true)
-        _ = try movies(in: backups)
+        try fm.createDirectory(at: backups, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Preflight the whole set before moving or cloning anything. Refuse
+        // to adopt a slot that another process replaced while we owned it.
+        let targets = try slots.map { slot in
+            let signature = try signature(slot)
+            let original = backups.appendingPathComponent(slot.lastPathComponent)
+            let hasOriginal = try fileExists(original)
+            if hasOriginal {
+                _ = try checkFile(original)
+                guard try attribute(marker, at: slot) == signature else { throw Failure.changed }
+            } else {
+                guard try attribute(marker, at: slot) == nil else { throw Failure.changed }
+            }
+            return (slot, signature, original, hasOriginal)
+        }
         do {
-            for slot in slots {
-                let before = try signature(slot)
-                let original = backups.appendingPathComponent(slot.lastPathComponent)
-                if fm.fileExists(atPath: original.path) {
-                    _ = try checkFile(original)
-                    guard try attribute(marker, at: slot) == before else { throw Failure.changed }
-                } else {
-                    guard try attribute(marker, at: slot) == nil else { throw Failure.changed }
-                    try clone(slot, to: original)
+            for (slot, before, original, hasOriginal) in targets {
+                if !hasOriginal {
+                    let stagedOriginal = backups.appendingPathComponent(".\(UUID()).partial")
+                    try clone(slot, to: stagedOriginal)
+                    defer { try? fm.removeItem(at: stagedOriginal) }
+                    // If interrupted before replacing the slot, we can
+                    // distinguish the untouched Apple original from a new download.
+                    try setAttribute(originalMarker, data: before, at: stagedOriginal)
+                    try replace(original, with: stagedOriginal)
                 }
                 let staged = backups.appendingPathComponent(".\(UUID()).partial")
                 try clone(movie, to: staged)
@@ -114,8 +165,16 @@ public struct AerialSlotStore: Sendable {
         }
     }
 
-    /// Retry every pending slot even if one restore fails. An external replacement
-    /// wins. Keep its previous original separately rather than overwriting either.
+    private func fileExists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    /// Retry every pending slot even if one restore fails. Use a single,
+    /// persistent backup per slot; an external replacement wins, and we don't
+    /// create an additional .saved file on each retry.
     @discardableResult
     public func restore() throws -> Int {
         let originals = try movies(in: backups)
@@ -127,14 +186,18 @@ public struct AerialSlotStore: Sendable {
             do {
                 _ = try checkFile(original)
                 let slot = videos.appendingPathComponent(original.lastPathComponent)
-                if fm.fileExists(atPath: slot.path) {
-                    let current = try signature(slot)
-                    guard try attribute(marker, at: slot) == current else {
-                        let saved = backups.appendingPathComponent("\(original.lastPathComponent).\(UUID()).saved")
-                        try fm.moveItem(at: original, to: saved)
-                        throw Failure.changed
-                    }
+                guard try fileExists(slot) else { throw Failure.changed }
+                let current = try signature(slot)
+                let installed = try attribute(marker, at: slot)
+                if installed == nil, try attribute(originalMarker, at: original) == current {
+                    // The first clone completed but the original was not
+                    // overwritten. Its untouched live copy is already restored.
+                    try fm.removeItem(at: original)
+                    continue
                 }
+                guard installed == current else { throw Failure.changed }
+                try removeAttribute(originalMarker, at: original)
+                guard try signature(slot) == current else { throw Failure.changed }
                 try replace(slot, with: original)
                 restored += 1
             } catch { failure = error }

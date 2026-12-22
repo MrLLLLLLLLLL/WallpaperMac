@@ -69,9 +69,9 @@ private struct SettingsView: View {
     @AppStorage(SettingsKey.launchAtLogin) private var launchAtLogin = false
     @AppStorage(SettingsKey.autoCheckUpdates) private var autoCheckUpdates = true
     @AppStorage(SettingsKey.autoInstallUpdates) private var autoInstallUpdates = false
-    @AppStorage(SettingsKey.lockScreenAerialEnabled) private var lockScreenAerialEnabled = false
-    @State private var confirmAerial = false
-    @AppStorage(SettingsKey.lockScreenSyncEnabled) private var lockScreenSyncEnabled = false
+    @State private var confirmLockScreenSync = false
+    @AppStorage(SettingsKey.lockScreenSyncEnabled(useAerial: LockScreenAerial.supported))
+    private var lockScreenSyncEnabled = false
     @AppStorage(SettingsKey.workshopBrowseLanguage)
     private var workshopBrowseLanguage = WorkshopBrowseLanguage.system.rawValue
     @AppStorage(SettingsKey.workshopDownloadRetryLimit)
@@ -161,9 +161,6 @@ private struct SettingsView: View {
             // a contradictory "install automatically but never check" state.
             if enabled { autoCheckUpdates = true }
             updateService.updateAutomaticPreferences()
-        }
-        .onChange(of: lockScreenAerialEnabled) { _ in
-            lockScreenService.updatePreference()
         }
         .onChange(of: lockScreenSyncEnabled) { _ in
             lockScreenService.updatePreference()
@@ -352,29 +349,29 @@ private struct SettingsView: View {
             settingsSection("锁屏壁纸") {
                 settingsToggle(
                     "同步当前壁纸到锁屏",
-                    description: lockScreenAerialEnabled && LockScreenAerial.supported
-                        ? "使用共享的航拍视频同步锁屏和屏幕保护程序。关闭同步或退出时尝试恢复原文件。"
-                        : "按显示器设置系统桌面图片，由 macOS 决定是否用于锁屏。视频优先截取高清画面，网页使用当前快照。关闭同步或退出时尝试恢复原图。",
-                    binding: $lockScreenSyncEnabled
+                    description: LockScreenAerial.supported
+                        ? "先在系统设置中下载并选用 Apple 航拍墙纸，开启“显示为屏幕保护程序”。锁屏跟随主显示器，主屏未应用时跟随其他屏幕。"
+                        : "使用静态画面。轮播每 6 小时最多同步一次，测得系统图片缓存达到 1 GiB 时暂停更新。",
+                    binding: Binding(get: { lockScreenSyncEnabled }, set: { enabled in
+                        if enabled { confirmLockScreenSync = true } else { lockScreenSyncEnabled = false }
+                    })
                 )
-                if LockScreenAerial.supported {
-                    ThemeHairline()
-                    settingsToggle(
-                        "动态锁屏（Apple 航拍）",
-                        description: "请先在系统设置中下载并选用一款航拍墙纸，开启“显示为屏幕保护程序”。所有显示器共享主屏画面，主屏未应用时使用首个已应用的屏幕。视频静音，场景录制为 10 秒循环，自定义图片优先。",
-                        binding: Binding(get: { lockScreenAerialEnabled }, set: { enabled in
-                            if enabled { confirmAerial = true } else { lockScreenAerialEnabled = false }
-                        })
-                    )
-                    .confirmationDialog("启用动态锁屏？", isPresented: $confirmAerial, titleVisibility: .visible) {
-                        Button("启用动态锁屏") { lockScreenAerialEnabled = true }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("开启同步后，将备份并临时替换当前用户所有已下载的 Apple 航拍视频，刷新系统墙纸进程。桌面和屏幕保护程序也会受影响。网页快照可能包含私人内容。关闭同步或正常退出时会尝试恢复。")
-                    }
-                    if let status = lockScreenService.aerialStatus {
-                        Text(status).font(AppTheme.Typography.micro).foregroundStyle(AppTheme.Palette.textSecondary)
-                    }
+                .confirmationDialog("开启锁屏同步？", isPresented: $confirmLockScreenSync, titleVisibility: .visible) {
+                    Button("开启同步") { lockScreenSyncEnabled = true }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text(LockScreenAerial.supported
+                         ? "将备份并临时替换本用户已下载的全部 Apple 航拍视频。桌面和屏幕保护程序也可能显示同一静音画面。关闭同步或正常退出时尝试恢复。网页快照可能包含私人内容，隐藏壁纸不会同步。"
+                         : "将把当前壁纸的静态画面设置为系统桌面图片。关闭同步或正常退出时尝试恢复。网页快照可能包含私人内容，隐藏壁纸不会同步。")
+                }
+                if let status = lockScreenService.status {
+                    Text(status).font(AppTheme.Typography.micro).foregroundStyle(AppTheme.Palette.textSecondary)
+                }
+                if let notice = lockScreenService.recoveryNotice {
+                    Text("\(notice)\n请在系统“墙纸”中为这些屏幕重新选图，再点“重试”。如需同步锁屏，请选用 Apple 航拍。")
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let error = lockScreenService.lastError {
                     Text(error)
@@ -382,10 +379,22 @@ private struct SettingsView: View {
                         .foregroundStyle(AppTheme.Palette.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if lockScreenService.lastError != nil {
-                    Button("重试") { lockScreenService.updatePreference() }
+                HStack(spacing: 8) {
+                    if LockScreenAerial.supported || lockScreenService.lastError != nil {
+                        Button("打开系统墙纸设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
                         .buttonStyle(QuietButtonStyle(compact: true))
+                    }
+                    if lockScreenService.lastError != nil || lockScreenService.recoveryNotice != nil {
+                        Button("重试") { lockScreenService.updatePreference() }
+                            .buttonStyle(QuietButtonStyle(compact: true))
+                    }
                 }
+                ThemeHairline()
+                LockScreenCacheUsageView()
             }
 
             settingsSection("快捷键") {
@@ -1209,9 +1218,13 @@ enum SettingsKey {
     static let appearanceTheme = "WallpaperMac.appearanceTheme"
     static let lastUpdateCheckDate = "WallpaperMac.lastUpdateCheckDate"
     static let lastAutomaticUpdateAttemptDate = "WallpaperMac.lastAutomaticUpdateAttemptDate"
-    static let lockScreenAerialEnabled = "WallpaperMac.lockScreenAerialEnabled"
     static let originalDesktopOptions = "WallpaperMac.originalDesktopOptions"
-    static let lockScreenSyncEnabled = "WallpaperMac.lockScreenSyncEnabled"
+    // Permission to write a desktop picture on macOS 13–15 must not turn
+    // into permission to replace downloaded Aerials after an OS upgrade.
+    static func lockScreenSyncEnabled(useAerial: Bool) -> String {
+        useAerial ? "WallpaperMac.lockScreenFollowDesktopEnabled" : "WallpaperMac.lockScreenSyncEnabled"
+    }
+    static let lockScreenLastLegacyQueueWrite = "WallpaperMac.lockScreenLastLegacyQueueWrite"
     static let originalDesktopImages = "WallpaperMac.originalDesktopImages"
     static let lastSyncedDesktopImages = "WallpaperMac.lastSyncedDesktopImages"
     static let automaticUpdateBlockedVersion = "WallpaperMac.automaticUpdateBlockedVersion"

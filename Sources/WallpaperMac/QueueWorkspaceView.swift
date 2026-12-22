@@ -56,23 +56,30 @@ struct QueueWorkspaceView: View {
 
     private func sidebar(_ queue: PlaybackQueue) -> some View {
         VStack(spacing: 0) {
-            Picker("队列右侧面板", selection: $sidebarSection) {
-                Text("壁纸详情").tag(QueueSidebarSection.wallpaper)
-                Text("队列设置").tag(QueueSidebarSection.settings)
+            HStack(spacing: 8) {
+                Picker("队列右侧面板", selection: $sidebarSection) {
+                    Text("壁纸详情").tag(QueueSidebarSection.wallpaper)
+                    Text("壁纸配置").tag(QueueSidebarSection.configuration)
+                    Text("队列设置").tag(QueueSidebarSection.settings)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Spacer(minLength: 0)
+                if sidebarSection != .settings { InspectorFavoriteButton(model: model) }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .padding(12)
             ThemeHairline()
-            if sidebarSection == .wallpaper {
-                InspectorView(model: model)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        rulesSection(queue)
-                        bindingsSection(queue)
+            ZStack {
+                InspectorView(model: model, externalSection: sidebarSection == .configuration ? .configuration : .details)
+                    .inspectorPanelVisible(sidebarSection != .settings)
+                if sidebarSection == .settings {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            rulesSection(queue)
+                            bindingsSection(queue)
+                        }
+                        .padding(16)
                     }
-                    .padding(16)
                 }
             }
         }
@@ -552,6 +559,7 @@ struct QueueWorkspaceView: View {
 
 private enum QueueSidebarSection {
     case wallpaper
+    case configuration
     case settings
 }
 

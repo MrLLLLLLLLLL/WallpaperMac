@@ -2,25 +2,27 @@ import AppKit
 import WallpaperMacCore
 
 extension Notification.Name {
-    /// Posted by WallpaperManager after a display starts presenting a new item
-    /// and after a web page finishes its first real navigation.
+    /// Sent after a wallpaper is presented or its appearance changes.
     static let wallpaperMacAppliedWallpaperChanged = Notification.Name("WallpaperMacAppliedWallpaperChanged")
+    /// Sent once for each web view's first successful navigation. A page
+    /// that timed out before giving us a snapshot can now be retried.
+    static let wallpaperMacLockScreenWebReady = Notification.Name("WallpaperMacLockScreenWebReady")
 }
 
 private enum LockScreenSyncError: LocalizedError {
-    case noStaticImage(String)
-    case snapshotUnavailable(String)
+    case imageUnavailable(String), webNotReady(String)
 
     var errorDescription: String? {
         switch self {
-        case .noStaticImage(let name): return "“\(name)”暂时没有可用于锁屏的静态图片。"
-        case .snapshotUnavailable(let name): return "“\(name)”的页面尚未生成可用快照，请等待页面加载完成。"
+        case .imageUnavailable(let name): return "无法读取“\(name)”的锁屏画面。"
+        case .webNotReady(let name): return "正在等待“\(name)”的网页画面。"
         }
     }
 }
 
-/// Static desktop images are per display. The optional macOS 26 Aerial
-/// backend has a single system-wide output and its own recovery journal.
+/// One opt-in shared output, selected with LiveWallpaper's OS split: a silent
+/// loop in the Apple Aerial slots on macOS 26+, or a static frame on older OSes.
+/// Never fall back to writing desktop pictures on a modern OS.
 @MainActor
 final class LockScreenWallpaperService: ObservableObject {
     static let shared = LockScreenWallpaperService(
@@ -30,77 +32,111 @@ final class LockScreenWallpaperService: ObservableObject {
     )
 
     struct Context {
-        let items: () -> [WallpaperItem]
+        let item: (UUID) -> WallpaperItem?
         let displays: () -> [DisplayService.Display]
-        let appliedWallpaperIDs: () -> [String: UUID]
-        let libraryURL: () -> URL?
+        let applied: () -> [String: UUID]
+        let fitMode: () -> WallpaperFitMode
+        let isQueued: (String) -> Bool
         let snapshot: (String) async throws -> NSImage?
-        /// Optional test seams. Production leaves both nil and uses NSWorkspace.
-        let desktopImageURL: ((NSScreen) -> URL?)?
-        let setDesktopImageURL: ((URL, NSScreen) throws -> Void)?
-
-        init(
-            items: @escaping () -> [WallpaperItem],
-            displays: @escaping () -> [DisplayService.Display],
-            appliedWallpaperIDs: @escaping () -> [String: UUID],
-            libraryURL: @escaping () -> URL?,
-            snapshot: @escaping (String) async throws -> NSImage?,
-            desktopImageURL: ((NSScreen) -> URL?)? = nil,
-            setDesktopImageURL: ((URL, NSScreen) throws -> Void)? = nil
-        ) {
-            self.items = items
-            self.displays = displays
-            self.appliedWallpaperIDs = appliedWallpaperIDs
-            self.libraryURL = libraryURL
-            self.snapshot = snapshot
-            self.desktopImageURL = desktopImageURL
-            self.setDesktopImageURL = setDesktopImageURL
-        }
     }
 
-    /// Errors are kept per display: one successful screen must not hide a
-    /// failure on another screen.
-    @Published private(set) var errorsByDisplay: [String: String] = [:]
-    var lastError: String? {
-        let messages = errorsByDisplay.values.sorted()
-        return messages.isEmpty ? nil : messages.joined(separator: "\n")
+    private struct Input: Equatable {
+        let id: UUID
+        let type: WallpaperType
+        let source: URL
+        let size: CGSize
+        let fitMode: WallpaperFitMode
+        let properties: [String: WorkshopJSONValue]
+        let defaults: [String: WorkshopJSONValue]
     }
 
-    @Published private(set) var aerialStatus: String?
+    private struct Target {
+        let item: WallpaperItem
+        let displayID: String
+        let source: URL
+        let input: Input
+        let isQueued: Bool
+    }
+
+    @Published private(set) var lastError: String?
+    @Published private(set) var recoveryNotice: String?
+    @Published private(set) var status: String?
     private var context: Context?
     private let defaults: UserDefaults
-    private let support: URL
+    private let root: URL
+    private let useAerial: Bool
+    private let access: LockScreenLegacyDesktop.Access
     private let aerial: LockScreenAerial
-    private var enabled: Bool { defaults.bool(forKey: SettingsKey.lockScreenSyncEnabled) }
-    private var usesAerial: Bool {
-        enabled && LockScreenAerial.supported && defaults.bool(forKey: SettingsKey.lockScreenAerialEnabled)
-    }
-    private var pendingTasks: [String: Task<Void, Never>] = [:]
-    private var appliedStills: [String: UUID] = [:]
-    private var aerialConflict = false
-    private var originalDesktopImages: [String: String]
-    private var originalOptions: [String: [String: NSNumber]]
-    private var lastSyncedDesktopImages: [String: String]
+    private let installSpacing: Duration
+    private let queueSpacing: TimeInterval
+    private let now: () -> Date
+    private let measureLegacyCache: () async throws -> LockScreenStorage.Usage
+    private let prepareMovie: (WallpaperItem, CGSize, WallpaperFitMode, CGImage?, URL) async throws -> URL
+    private var legacy: LockScreenLegacyDesktop?
+    private var workspace: LockScreenWorkspace?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var worker: Task<Void, Never>?
+    private var generation = UUID()
+    private var nextInstall = ContinuousClock.now
+    private var lastLegacyQueueInstall: Date?
+    private var pending: Input?
+    private var installed: Input?
+    private var installedStill: URL?
+    private var failure: Input?
+    private var waitingForWeb = false
+    private var mayManageAerial = false
+    private var blocked = false
+    private var terminating = false
+    private var appliedLegacyStill: (url: URL, displays: [String])?
+    private var syncKey: String { SettingsKey.lockScreenSyncEnabled(useAerial: useAerial) }
+    private var enabled: Bool { defaults.bool(forKey: syncKey) }
 
-    init(defaults: UserDefaults, support: URL, refreshAerial: @escaping () -> Void) {
+    init(
+        defaults: UserDefaults,
+        support: URL,
+        refreshAerial: @escaping () -> Void,
+        useAerial: Bool? = nil,
+        desktopAccess: LockScreenLegacyDesktop.Access = .init(),
+        installSpacing: Duration = .seconds(30),
+        queueSpacing: TimeInterval = 6 * 60 * 60,
+        now: @escaping () -> Date = Date.init,
+        measureLegacyCache: @escaping () async throws -> LockScreenStorage.Usage = {
+            try await LockScreenStorage.measure(at: LockScreenStorage.systemImageCache(
+                under: FileManager.default.homeDirectoryForCurrentUser
+            ))
+        },
+        prepareMovie: @escaping (WallpaperItem, CGSize, WallpaperFitMode, CGImage?, URL) async throws -> URL = {
+            try await LockScreenMedia.prepareMovie(item: $0, size: $1, fitMode: $2, still: $3, directory: $4)
+        }
+    ) {
         self.defaults = defaults
-        self.support = support
+        self.root = LockScreenStorage.appFiles(under: support)
+        self.useAerial = useAerial ?? LockScreenAerial.supported
+        self.access = desktopAccess
+        self.installSpacing = installSpacing
+        self.queueSpacing = queueSpacing
+        self.now = now
+        self.measureLegacyCache = measureLegacyCache
+        self.lastLegacyQueueInstall = (defaults.object(forKey: SettingsKey.lockScreenLastLegacyQueueWrite) as? Date)
+            ?? (defaults.dictionary(forKey: "WallpaperMac.lockScreenLastQueueWrites") as? [String: Date])?.values.max()
+        self.prepareMovie = prepareMovie
         aerial = LockScreenAerial(support: support, refresh: refreshAerial)
-        originalDesktopImages = defaults.dictionary(forKey: SettingsKey.originalDesktopImages) as? [String: String] ?? [:]
-        originalOptions = defaults.dictionary(forKey: SettingsKey.originalDesktopOptions) as? [String: [String: NSNumber]] ?? [:]
-        lastSyncedDesktopImages = defaults.dictionary(forKey: SettingsKey.lastSyncedDesktopImages) as? [String: String] ?? [:]
         let center = NotificationCenter.default
-        observers.append((center, center.addObserver(
-            forName: .wallpaperMacAppliedWallpaperChanged, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let displayID = note.userInfo?["displayID"] as? String,
-                  let itemID = note.userInfo?["itemID"] as? UUID else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.context?.appliedWallpaperIDs()[displayID] == itemID else { return }
-                self.synchronizeAll(changedDisplay: displayID)
-            }
-        }))
+        for name in [Notification.Name.wallpaperMacAppliedWallpaperChanged, .wallpaperMacLockScreenWebReady] {
+            observers.append((center, center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let displayID = note.userInfo?["displayID"] as? String,
+                      let itemID = note.userInfo?["itemID"] as? UUID else { return }
+                let webReady = name == .wallpaperMacLockScreenWebReady
+                Task { @MainActor [weak self] in
+                    guard let self, self.context?.applied()[displayID] == itemID else { return }
+                    if webReady {
+                        guard self.target()?.displayID == displayID else { return }
+                        if self.waitingForWeb { self.failure = nil }
+                    }
+                    self.synchronizeAll()
+                }
+            }))
+        }
         for (source, name) in [(center, NSApplication.didChangeScreenParametersNotification),
                                (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification)] {
             observers.append((source, source.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -115,258 +151,373 @@ final class LockScreenWallpaperService: ObservableObject {
 
     func configure(context: Context) {
         self.context = context
+        migrateLegacyPreference()
         updatePreference()
     }
 
+    private func migrateLegacyPreference() {
+        guard useAerial, defaults.object(forKey: syncKey) == nil,
+              defaults.bool(forKey: SettingsKey.lockScreenSyncEnabled(useAerial: false)) else { return }
+        // Static-only users on macOS 26 never accepted replacing their
+        // downloaded videos. Restore their old stills, but request a new
+        // opt-in. Previously opted-in Aerial users retain their preference.
+        let hadAerial = defaults.bool(forKey: "WallpaperMac.lockScreenAerialEnabled")
+        defaults.set(hadAerial, forKey: syncKey)
+    }
+
     func updatePreference() {
-        cancelPending()
-        errorsByDisplay.removeAll()
-        aerialConflict = false
-        restoreAerial()
-        if usesAerial { _ = restoreStaticImages() }
+        guard context != nil else { return }
+        failure = nil
+        waitingForWeb = false
+        blocked = false
+        lastError = nil
         synchronizeAll()
     }
 
-    private func cancelPending() {
-        pendingTasks.values.forEach { $0.cancel() }
-        pendingTasks.removeAll()
+    private func acquireWorkspace() throws -> LockScreenWorkspace {
+        if let workspace { return workspace }
+        let workspace = try LockScreenWorkspace(root: root)
+        try workspace.removeInterruptedWork()
+        try aerial.removeInterruptedStaging()
+        let legacy = LockScreenLegacyDesktop(defaults: defaults, root: root, access: access)
+        try workspace.removeUnusedStills(keeping: legacy.referencedStillPaths)
+        try aerial.restore()
+        self.legacy = legacy
+        self.workspace = workspace
+        return workspace
     }
 
-    private func restoreAerial() {
-        aerialStatus = nil
-        do {
-            try aerial.restore()
-        } catch {
-            aerialConflict = true
-            errorsByDisplay["aerial"] = error.localizedDescription
-        }
-    }
-
-    private func pixelSize(_ display: DisplayService.Display) -> CGSize {
-        let screen = display.screen
-        return CGSize(width: screen.frame.width * screen.backingScaleFactor,
-                      height: screen.frame.height * screen.backingScaleFactor)
-    }
-
-    private func aerialTarget() -> (DisplayService.Display, WallpaperItem)? {
+    private func target() -> Target? {
         guard let context else { return nil }
-        // DisplayService retains NSScreen.screens order (menu-bar display first).
-        let applied = context.appliedWallpaperIDs()
-        let items = context.items()
-        for display in context.displays() {
-            if let id = applied[display.id], let item = items.first(where: { $0.id == id }) {
-                return (display, item)
-            }
-        }
-        return nil
+        let applied = context.applied()
+        // DisplayService retains NSScreen order (menu-bar display first).
+        guard let (display, item) = context.displays().lazy.compactMap({ display -> (DisplayService.Display, WallpaperItem)? in
+            guard let id = applied[display.id], let item = context.item(id),
+                  !item.isHidden, item.availability == .available else { return nil }
+            return (display, item)
+        }).first
+        else { return nil }
+        let frame = display.screen.frame
+        let scale = display.screen.backingScaleFactor
+        let size = LockScreenMedia.boundedSize(CGSize(width: frame.width * scale, height: frame.height * scale))
+        let source = item.playbackURL ?? item.entryURL ?? item.sourceURL
+        let fit = item.effectiveFitMode(global: context.fitMode())
+        let web = item.type == .web
+        let usesProperties = item.type == .scene || web
+        let needsSize = item.type != .video || !useAerial
+        return Target(
+            item: item,
+            displayID: display.id,
+            source: source,
+            input: Input(
+                id: item.id, type: item.type, source: source,
+                size: needsSize ? size : .zero,
+                fitMode: (item.type == .video || web) ? .fill : fit,
+                properties: usesProperties ? item.workshopProperties ?? [:] : [:],
+                defaults: usesProperties ? item.workshopPropertyDefaults ?? [:] : [:]
+            ),
+            isQueued: !useAerial && context.isQueued(display.id)
+        )
     }
 
-    func synchronizeAll(changedDisplay: String? = nil) {
-        guard let context else { return }
-        guard enabled else {
-            if !lastSyncedDesktopImages.isEmpty { _ = restoreStaticImages() }
-            return
-        }
-        if usesAerial {
-            guard !aerialConflict else { return }
-            guard let (display, item) = aerialTarget() else {
-                restoreAerial()
-                return
-            }
-            aerial.schedule(item: item, displayID: display.id, size: pixelSize(display),
-                            force: changedDisplay == display.id, still: { [weak self] in
-                guard let self else { throw CancellationError() }
-                if item.lockScreenOverrideURL != nil || item.type == .image || item.type == .web {
-                    return try await self.stillImage(for: item, display: display)
-                }
-                return nil
-            }, isCurrent: { [weak self] in
-                guard let self, self.usesAerial, let (target, current) = self.aerialTarget() else { return false }
-                return target.id == display.id && current.id == item.id
-            }, report: { [weak self] status, error in
-                self?.aerialStatus = status
-                self?.errorsByDisplay["aerial"] = error?.localizedDescription
-                if error as? AerialSlotStore.Failure == .changed { self?.aerialConflict = true }
-            })
-            return
-        }
-        let applied = context.appliedWallpaperIDs()
-        let items = context.items()
+    func synchronizeAll() {
+        guard let context, !terminating, !blocked else { return }
         let displays = context.displays()
-        let active = Set(displays.map(\.id)).intersection(applied.keys)
-        for id in Set(pendingTasks.keys).subtracting(active) {
-            pendingTasks.removeValue(forKey: id)?.cancel()
-        }
-        _ = restoreStaticImages(excluding: active)
-        for display in displays where changedDisplay == nil || display.id == changedDisplay {
-            guard let id = applied[display.id], let item = items.first(where: { $0.id == id }) else { continue }
-            let key = display.id
-            if changedDisplay == nil, appliedStills[key] == item.id,
-               let last = lastSyncedDesktopImages[key], currentURL(display.screen)?.path == last {
-                continue
-            }
-            pendingTasks[key]?.cancel()
-            pendingTasks[key] = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-                guard let self else { return }
-                await self.applyStill(item, to: display)
-                if !Task.isCancelled { self.pendingTasks[key] = nil }
-            }
-        }
-    }
-
-    private func currentURL(_ screen: NSScreen) -> URL? {
-        if let read = context?.desktopImageURL { return read(screen) }
-        return NSWorkspace.shared.desktopImageURL(for: screen)
-    }
-
-    private func setImage(_ url: URL, for display: DisplayService.Display, restoring: Bool = false) throws {
-        if let write = context?.setDesktopImageURL {
-            try write(url, display.screen)
-            return
-        }
-        let saved = restoring ? originalOptions[display.id] : nil
-        let options: [NSWorkspace.DesktopImageOptionKey: Any] = [
-            .imageScaling: saved?["scaling"] ?? NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
-            .allowClipping: saved?["clipping"] ?? NSNumber(value: true)
-        ]
-        try NSWorkspace.shared.setDesktopImageURL(url, for: display.screen, options: options)
-    }
-
-    private func applyStill(_ item: WallpaperItem, to display: DisplayService.Display) async {
-        let id = display.id
-        func current() -> Bool {
-            !Task.isCancelled && enabled && !usesAerial && context?.appliedWallpaperIDs()[id] == item.id
-                && context?.displays().contains(where: { $0.id == id }) == true
-        }
-        guard current() else { return }
-        do {
-            let url: URL
-            if item.lockScreenOverrideURL == nil, item.type == .image || item.type == .scene,
-               let existing = LockScreenResourceResolver.existingImageURL(for: item) {
-                url = existing
-            } else {
-                let image = try await stillImage(for: item, display: display)
-                guard current() else { return }
-                url = snapshotDirectory(for: display).appendingPathComponent("still-\(UUID()).png")
-                try await LockScreenMedia.write(image, to: url)
-            }
-            guard current() else { removeGeneratedStill(url, for: display); return }
-            let previous = currentURL(display.screen)
-            guard previous?.standardizedFileURL != url.standardizedFileURL else {
-                errorsByDisplay[id] = nil
+        if workspace == nil {
+            // Disabled installs still need crash recovery, without touching
+            // other processes or creating work on a fresh disabled install.
+            let wasConfigured = FileManager.default.fileExists(atPath: root.path)
+                || !((defaults.dictionary(forKey: SettingsKey.lastSyncedDesktopImages) ?? [:]).isEmpty)
+            guard enabled || wasConfigured else { return }
+            do {
+                _ = try acquireWorkspace()
+            } catch {
+                fail(error)
                 return
             }
-            // Capture immediately before the first write. Ownership is checked again
-            // on restore, so a later manual change in System Settings always wins.
-            if let previous, previous.path != lastSyncedDesktopImages[id] {
-                originalDesktopImages[id] = previous.path
-                let options = NSWorkspace.shared.desktopImageOptions(for: display.screen) ?? [:]
-                originalOptions[id] = [
-                    "scaling": options[.imageScaling] as? NSNumber,
-                    "clipping": options[.allowClipping] as? NSNumber
-                ].compactMapValues { $0 }
+        }
+
+        guard enabled, let target = target() else {
+            restoreCurrentOutput(on: displays)
+            if !blocked { status = enabled ? "等待应用可同步的壁纸…" : nil }
+            return
+        }
+
+        if let installed, context.item(installed.id)?.isHidden != false {
+            // The previous wallpaper was hidden (or the library was removed)
+            // after installation. Don't leave it on screen during cooldown.
+            restoreCurrentOutput(on: displays)
+            guard !blocked else { return }
+        }
+
+        // On upgrade from static mode, retry recovery when the display comes
+        // back. This is the only desktop-image write allowed on macOS 26+.
+        if useAerial, let legacy {
+            recoverDesktopImages(on: displays)
+            // Don't install behind our old static pictures. A stale record
+            // on a second display must not block an Aerial on the first one.
+            if recoveryNotice != nil, displays.allSatisfy(legacy.isShowingSnapshot) {
+                if pending != nil { cancelPending() }
+                status = nil
+                return
             }
-            let old = lastSyncedDesktopImages[id]
-            lastSyncedDesktopImages[id] = url.path
-            persistDesktopImageHistory()
-            do { try setImage(url, for: display) } catch {
-                lastSyncedDesktopImages[id] = old
-                persistDesktopImageHistory()
-                removeGeneratedStill(url, for: display)
+        }
+
+        if target.input == installed {
+            if pending != nil { cancelPending() }
+            if failure == target.input { return }
+            failure = nil
+            waitingForWeb = false
+            lastError = nil
+            if let still = installedStill {
+                applyLegacyStill(still, for: target, on: displays)
+            } else {
+                status = statusAfterCommit(target.item.name)
+            }
+            return
+        }
+        if pending == target.input || failure == target.input { return }
+        let previous = worker
+        cancelPending()
+        let ticket = generation
+        pending = target.input
+        failure = nil
+        waitingForWeb = false
+        lastError = nil
+        status = "正在准备“\(target.item.name)”的锁屏画面…"
+        worker = Task { [weak self] in
+            // A cancelled renderer/exporter may take a moment to drain.
+            // Never allow a newer task to encode or commit concurrently.
+            await previous?.value
+            guard let self else { return }
+            defer {
+                if self.generation == ticket {
+                    self.pending = nil
+                    self.worker = nil
+                }
+            }
+            do {
+                guard self.isCurrent(ticket, input: target.input) else { return }
+                try await Task.sleep(for: .milliseconds(400))
+                guard self.isCurrent(ticket, input: target.input) else { return }
+                // Check prerequisites before decoding anything.
+                if self.useAerial { try self.aerial.checkDownloads() }
+                if self.nextInstall > .now {
+                    self.status = "已合并连续切换，等待同步“\(target.item.name)”…"
+                    try await ContinuousClock().sleep(until: self.nextInstall)
+                }
+                // The old system caches every new image path. For queue
+                // playback, additionally cap new stills at one per six hours.
+                if self.target()?.isQueued == true, self.legacyQueueIsCoolingDown {
+                    // A later queue tick can try again. Don't leave a six-hour
+                    // sleeping job to wake into a different presentation mode.
+                    self.status = "静态锁屏已限频，下次轮播切换时会重新检查。"
+                    return
+                }
+                guard self.isCurrent(ticket, input: target.input),
+                      let current = self.target(), let workspace = self.workspace else { return }
+                if !self.useAerial {
+                    // Read only. A smaller app cache does not mean the OS
+                    // stopped retaining its own renders of old snapshots.
+                    if case .measured(let bytes, _) = try await self.measureLegacyCache(),
+                       bytes >= 1_073_741_824 {
+                        guard self.isCurrent(ticket, input: target.input) else { return }
+                        self.status = "系统图片缓存已达 1 GiB，已暂停静态锁屏更新。整理缓存后可手动重试。"
+                        self.lastError = "WallpaperMac 不会自动删除 macOS 的共享缓存。"
+                        self.failure = target.input
+                        return
+                    }
+                }
+                guard self.isCurrent(ticket, input: target.input) else { return }
+                try await self.prepareAndCommit(current, workspace: workspace, ticket: ticket)
+            } catch {
+                guard self.isCurrent(ticket, input: target.input) else { return }
+                self.failure = target.input
+                if case LockScreenSyncError.webNotReady = error {
+                    self.waitingForWeb = true
+                    self.status = error.localizedDescription
+                    self.lastError = "网页加载完成后会自动同步，也可手动重试。"
+                } else if error as? AerialSlotStore.Failure == .changed {
+                    do { try self.aerial.restore() } catch { /* retain the recovery journal */ }
+                    self.installed = nil
+                    self.fail(error)
+                } else {
+                    self.status = self.installed == nil ? nil : "同步失败，保留上次锁屏画面。"
+                    self.lastError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func prepareAndCommit(_ target: Target, workspace: LockScreenWorkspace, ticket: UUID) async throws {
+        let size = target.input.size
+        let image: CGImage?
+        switch target.item.type {
+        case .image:
+            image = await LockScreenMedia.read(target.source, size: size)
+            guard image != nil else { throw LockScreenSyncError.imageUnavailable(target.item.name) }
+        case .web:
+            image = try await webFrame(for: target, ticket: ticket)
+        case .video:
+            image = useAerial ? nil : try await LockScreenMedia.videoFrame(target.source, size: size)
+        case .scene:
+            image = useAerial ? nil : try await LockScreenMedia.sceneFrame(target.item, size: size, fitMode: target.input.fitMode)
+        }
+        guard isCurrent(ticket, input: target.input) else { return }
+        if useAerial {
+            let directory = try workspace.makeWorkDirectory()
+            defer {
+                do { try workspace.removeWorkDirectory(directory) }
+                catch { NSLog("WallpaperMac lock screen workspace cleanup: %@", error.localizedDescription) }
+            }
+            let output = try await prepareMovie(target.item, size, target.input.fitMode, image, directory)
+            guard isCurrent(ticket, input: target.input) else { return }
+            mayManageAerial = true
+            do { try aerial.install(output) }
+            catch {
+                installed = nil
+                do { try aerial.restore() } catch { throw error }
                 throw error
             }
-            appliedStills[id] = item.id
-            if let old, old != originalDesktopImages[id] {
-                removeGeneratedStill(URL(fileURLWithPath: old), for: display)
-            }
-            errorsByDisplay[id] = nil
-        } catch {
-            if current() { errorsByDisplay[id] = "\(display.name)：\(error.localizedDescription)" }
+            installed = target.input
+            nextInstall = .now.advanced(by: installSpacing)
+            status = statusAfterCommit(target.item.name)
+        } else if let image {
+            let data = try await LockScreenMedia.jpeg(image)
+            guard isCurrent(ticket, input: target.input), let current = self.target() else { return }
+            let still = try workspace.storeStill(data)
+            applyLegacyStill(still, for: current, on: context?.displays() ?? [])
         }
     }
 
-    private func stillImage(for item: WallpaperItem, display: DisplayService.Display) async throws -> CGImage {
-        if let override = item.lockScreenOverrideURL {
-            guard let image = await LockScreenMedia.read(override) else { throw LockScreenSyncError.noStaticImage(item.name) }
-            return image
-        }
-        if item.type == .web {
-            guard let image = try await context?.snapshot(display.id),
-                  let frame = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                throw LockScreenSyncError.snapshotUnavailable(item.name)
-            }
-            return frame
-        }
-        if item.type == .video,
-           let frame = try? await LockScreenMedia.videoFrame(item.playbackURL ?? item.sourceURL, size: pixelSize(display)) {
-            return frame
-        }
-        var source = LockScreenResourceResolver.existingImageURL(for: item)
-        if source == nil, let library = context?.libraryURL(),
-           let enriched = await WallpaperResourceMetadataService.enrich(item: item, libraryURL: library) {
-            source = LockScreenResourceResolver.existingImageURL(for: enriched)
-        }
-        guard let source, let image = await LockScreenMedia.read(source) else {
-            throw LockScreenSyncError.noStaticImage(item.name)
-        }
-        return image
+    private var legacyQueueIsCoolingDown: Bool {
+        guard let last = lastLegacyQueueInstall else { return false }
+        return now().timeIntervalSince(last) < queueSpacing
     }
 
-    private func persistDesktopImageHistory() {
-        defaults.set(originalDesktopImages, forKey: SettingsKey.originalDesktopImages)
-        defaults.set(originalOptions, forKey: SettingsKey.originalDesktopOptions)
-        defaults.set(lastSyncedDesktopImages, forKey: SettingsKey.lastSyncedDesktopImages)
+    private func webFrame(for target: Target, ticket: UUID) async throws -> CGImage {
+        // Page-ready notifications don't force a second export. Give the
+        // initial navigation time to finish, then wait for its notification.
+        for attempt in 0..<15 {
+            guard isCurrent(ticket, input: target.input),
+                  let displayID = self.target()?.displayID else { throw CancellationError() }
+            if let raw = try await context?.snapshot(displayID),
+               let image = raw.cgImage(forProposedRect: nil, context: nil, hints: nil) { return image }
+            if attempt != 14 { try await Task.sleep(for: .milliseconds(300)) }
+        }
+        throw LockScreenSyncError.webNotReady(target.item.name)
+    }
+
+    private func applyLegacyStill(_ still: URL, for target: Target, on displays: [DisplayService.Display]) {
+        guard let legacy else { return }
+        let ids = displays.map(\.id)
+        // Do not reassert an already-set still on Space changes, page-ready
+        // notifications, or repeated applies. A manual system change wins.
+        if appliedLegacyStill?.url != still || appliedLegacyStill?.displays != ids {
+            let result = legacy.show(still, on: displays)
+            if result.written > 0 {
+                nextInstall = .now.advanced(by: installSpacing)
+                if target.isQueued {
+                    let date = now()
+                    lastLegacyQueueInstall = date
+                    defaults.set(date, forKey: SettingsKey.lockScreenLastLegacyQueueWrite)
+                }
+            }
+            // On partial success, retry missing displays from the same
+            // file without re-encoding or waiting out the queue cooldown.
+            if result.written > 0 || result.failures.isEmpty {
+                installedStill = still
+                installed = target.input
+            }
+            pruneStills()
+            guard result.failures.isEmpty else {
+                appliedLegacyStill = nil
+                failure = target.input
+                status = nil
+                lastError = result.failures.joined(separator: "\n")
+                return
+            }
+            appliedLegacyStill = (still, ids)
+        }
+        // A different library item may resolve to the same immutable file.
+        installed = target.input
+        lastError = nil
+        status = statusAfterCommit(target.item.name)
+    }
+
+    private func pruneStills() {
+        var paths = legacy?.referencedStillPaths ?? []
+        if let installedStill { paths.insert(installedStill.standardizedFileURL.path) }
+        do { try workspace?.removeUnusedStills(keeping: paths) }
+        catch { NSLog("WallpaperMac lock screen still cleanup: %@", error.localizedDescription) }
+    }
+
+    private func statusAfterCommit(_ name: String) -> String {
+        useAerial ? "已写入 Apple 航拍 · \(name)" : "已同步静态画面 · \(name)"
+    }
+
+    private func isCurrent(_ ticket: UUID, input: Input) -> Bool {
+        !Task.isCancelled && enabled && !terminating && !blocked && generation == ticket && target()?.input == input
+    }
+
+    private func fail(_ error: Error) {
+        blocked = true
+        status = nil
+        lastError = error.localizedDescription
+    }
+
+    private func cancelPending() {
+        generation = UUID()
+        pending = nil
+        worker?.cancel()
+    }
+
+    private func recoverDesktopImages(on displays: [DisplayService.Display]) {
+        guard let legacy else { return }
+        let result = legacy.restore(on: displays)
+        let problem = result.failures.isEmpty ? nil : result.failures.joined(separator: "\n")
+        if useAerial {
+            if recoveryNotice != problem { recoveryNotice = problem }
+        } else if !blocked {
+            lastError = problem
+        }
+    }
+
+    private func restoreCurrentOutput(on displays: [DisplayService.Display]) {
+        if pending != nil { cancelPending() }
+        if useAerial && mayManageAerial {
+            do {
+                try aerial.restore()
+                mayManageAerial = false
+            } catch { fail(error) }
+        }
+        recoverDesktopImages(on: displays)
+        installed = nil
+        installedStill = nil
+        appliedLegacyStill = nil
+        pruneStills()
+        failure = nil
+        waitingForWeb = false
+    }
+
+    @discardableResult
+    func stopPreparingForTermination() -> Task<Void, Never>? {
+        terminating = true
+        cancelPending()
+        return worker
     }
 
     @discardableResult
     func restoreOriginalWallpapers() -> Int {
-        cancelPending()
-        restoreAerial()
-        let count = restoreStaticImages()
-        context = nil // Do not reschedule from AppKit notifications during termination.
-        return count
-    }
-
-    private func restoreStaticImages(excluding active: Set<String> = []) -> Int {
-        guard !lastSyncedDesktopImages.isEmpty, let context else { return 0 }
-        var restored = 0
-        for display in context.displays() where !active.contains(display.id) {
-            let id = display.id
-            guard let synced = lastSyncedDesktopImages[id], let current = currentURL(display.screen) else { continue }
-            if current.standardizedFileURL == URL(fileURLWithPath: synced).standardizedFileURL {
-                guard let path = originalDesktopImages[id], FileManager.default.fileExists(atPath: path) else {
-                    errorsByDisplay[id] = "\(display.name)：未找到原桌面图片，已保留恢复记录。"
-                    continue
-                }
-                do {
-                    try setImage(URL(fileURLWithPath: path), for: display, restoring: true)
-                    restored += 1
-                } catch {
-                    errorsByDisplay[id] = "\(display.name)：\(error.localizedDescription)"
-                    continue
-                }
-            }
-            removeGeneratedStill(URL(fileURLWithPath: synced), for: display)
-            appliedStills[id] = nil
-            lastSyncedDesktopImages[id] = nil
-            originalDesktopImages[id] = nil
-            originalOptions[id] = nil
-            errorsByDisplay[id] = nil
+        stopPreparingForTermination()
+        defer { context = nil } // Ignore late AppKit notifications during termination.
+        guard workspace != nil else { return 0 }
+        if mayManageAerial {
+            do { try aerial.restore() } catch { NSLog("WallpaperMac lock screen restore: %@", error.localizedDescription) }
         }
-        persistDesktopImageHistory()
+        let restored = legacy?.restore(on: context?.displays() ?? []).restored ?? 0
+        installedStill = nil
+        pruneStills()
         return restored
-    }
-
-    private func snapshotDirectory(for display: DisplayService.Display) -> URL {
-        let safeID = display.id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
-        return support.appendingPathComponent("WallpaperMac/LockScreen/\(safeID)", isDirectory: true)
-    }
-
-    private func removeGeneratedStill(_ url: URL, for display: DisplayService.Display) {
-        guard url.deletingLastPathComponent().standardizedFileURL == snapshotDirectory(for: display).standardizedFileURL,
-              url.pathExtension == "png", url.lastPathComponent.hasPrefix("still-"),
-              UUID(uuidString: String(url.deletingPathExtension().lastPathComponent.dropFirst(6))) != nil else { return }
-        try? FileManager.default.removeItem(at: url)
     }
 }

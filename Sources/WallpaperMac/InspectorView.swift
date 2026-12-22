@@ -2,62 +2,89 @@ import AppKit
 import SwiftUI
 import WallpaperMacCore
 
+/// Keep the editor's draft and scroll position, without exposing controls
+/// from inactive panels to clicks, the keyboard or VoiceOver.
+extension View {
+    func inspectorPanelVisible(_ visible: Bool) -> some View {
+        opacity(visible ? 1 : 0)
+            .disabled(!visible)
+            .allowsHitTesting(visible)
+            .accessibilityElement(children: .contain)
+            .accessibilityHidden(!visible)
+    }
+}
+
+struct InspectorFavoriteButton: View {
+    @ObservedObject var model: LibraryViewModel
+
+    var body: some View {
+        if let item = model.selectedWallpaper {
+            Button { model.toggleFavorite(item) } label: {
+                Image(systemName: item.isFavorite ? "star.fill" : "star")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(item.isFavorite ? AppTheme.Palette.accent : AppTheme.Palette.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(item.isFavorite ? AppTheme.Palette.accentWash : Color.clear))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.isFavorite ? "取消收藏" : "收藏壁纸")
+            .help(item.isFavorite ? "取消收藏" : "收藏壁纸")
+        }
+    }
+}
+
 struct InspectorView: View {
     @ObservedObject var model: LibraryViewModel
     @State private var showingRemoveConfirmation = false
+    @State private var section: Section = .details
+
+    /// Queue pages use their own switcher instead of nesting a second set of
+    /// tabs above the same inspector. Library uses the embedded switcher.
+    var externalSection: Section? = nil
+
+    enum Section: Hashable {
+        case details, configuration
+    }
+
+    private var activeSection: Section { externalSection ?? section }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
-                Text("壁纸详情")
-                    .font(AppTheme.Typography.display(18))
-                    .foregroundStyle(AppTheme.Palette.text)
-                Spacer(minLength: 8)
-                if let item = model.selectedWallpaper {
-                    Button {
-                        model.toggleFavorite(item)
-                    } label: {
-                        Image(systemName: item.isFavorite ? "star.fill" : "star")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(
-                                item.isFavorite
-                                    ? AppTheme.Palette.accent
-                                    : AppTheme.Palette.textSecondary
-                            )
-                            .frame(width: 24, height: 24)
-                            .background(
-                                Circle()
-                                    .fill(item.isFavorite ? AppTheme.Palette.accentWash : Color.clear)
-                            )
+            if externalSection == nil {
+                HStack(spacing: 8) {
+                    Picker("壁纸侧栏", selection: $section) {
+                        Text("壁纸详情").tag(Section.details)
+                        Text("壁纸配置").tag(Section.configuration)
                     }
-                    .buttonStyle(.plain)
-                    .help(item.isFavorite ? "取消收藏" : "收藏壁纸")
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityIdentifier("wallpaperInspectorSection")
+                    .disabled(model.selectedWallpaper == nil)
+                    Spacer(minLength: 0)
+                    InspectorFavoriteButton(model: model)
                 }
+                .padding(.horizontal, 16)
+                .frame(height: MainWindowMetrics.libraryHeaderHeight)
+                ThemeHairline()
             }
-            .padding(.horizontal, 16)
-            .frame(height: MainWindowMetrics.libraryHeaderHeight)
-            ThemeHairline()
 
             if let item = model.selectedWallpaper {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        preview(for: item)
-                        titleBlock(for: item)
-                        if item.type == .web {
-                            webInteractionSection(for: item)
+                ZStack {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            preview(for: item)
+                            titleBlock(for: item)
+                            displaySection(for: item)
+                            resourceSection(for: item)
+                            actionSection(for: item)
                         }
-                        WorkshopPropertyEditor(model: model, item: item)
-                        LockScreenPreviewView(model: model, item: item)
-                        displaySection(for: item)
-                        if item.type != .image {
-                            playbackSection(for: item)
-                        }
-                        fitSection(for: item)
-                        resourceSection(for: item)
-                        actionSection(for: item)
+                        .padding(16)
                     }
-                    .padding(16)
+                    .inspectorPanelVisible(activeSection == .details)
+                    configuration(for: item, isVisible: activeSection == .configuration)
+                        .inspectorPanelVisible(activeSection == .configuration)
                 }
+                .id(item.id)
             } else {
                 emptyState
             }
@@ -76,6 +103,18 @@ struct InspectorView: View {
                      ? "这会删除应用库中的副本和记录，原始导入文件不会受到影响。"
                      : "这只会删除壁纸记录，不会删除原文件。")
             }
+        }
+    }
+
+    private func configuration(for item: WallpaperItem, isVisible: Bool) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if item.type != .image { playbackSection(for: item) }
+                fitSection(for: item)
+                if item.type == .web { webInteractionSection(for: item) }
+                WorkshopPropertyEditor(model: model, item: item, isVisible: isVisible)
+            }
+            .padding(16)
         }
     }
 
@@ -119,6 +158,7 @@ struct InspectorView: View {
                 set: { model.setWebInteractionEnabled($0, for: item) }
             ))
             .toggleStyle(.switch)
+            .accessibilityLabel("网页交互")
             .controlSize(.small)
             .tint(AppTheme.Palette.accent)
             .font(AppTheme.Typography.section)
@@ -433,10 +473,10 @@ struct InspectorView: View {
                     .font(.system(size: 20, weight: .light))
                     .foregroundStyle(AppTheme.Palette.textTertiary)
             }
-            Text("选择一个壁纸")
+            Text("选择一张壁纸")
                 .font(AppTheme.Typography.display(17))
                 .foregroundStyle(AppTheme.Palette.text)
-            Text("预览、分配显示器并查看资源信息")
+            Text(activeSection == .details ? "预览画面、分配显示器并查看资源信息" : "调整播放、适配方式和壁纸参数")
                 .font(AppTheme.Typography.caption)
                 .foregroundStyle(AppTheme.Palette.textSecondary)
                 .multilineTextAlignment(.center)

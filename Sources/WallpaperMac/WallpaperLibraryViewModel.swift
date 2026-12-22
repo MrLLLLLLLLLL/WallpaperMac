@@ -68,9 +68,6 @@ final class LibraryViewModel: ObservableObject {
     /// Mirrors WallpaperManager.queueLoadError/queueSaveError so the UI can
     /// surface that queue persistence is disabled instead of failing silently.
     @Published private(set) var queuePersistenceWarning: String?
-    /// Changes when a lock-screen override or a web-ready snapshot changes, so
-    /// the inspector can refresh its preview without rebuilding the library.
-    @Published private(set) var lockScreenPreviewVersion = 0
     @Published private(set) var libraryURL: URL
     @Published var storageMode: StorageMode
     @Published var playbackPolicy: PlaybackPolicy
@@ -343,11 +340,6 @@ final class LibraryViewModel: ObservableObject {
             },
             center.addObserver(forName: .wallpaperMacStatusHideHiddenWallpapers, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.hideHiddenWallpapersFromShortcut() }
-            },
-            center.addObserver(forName: .wallpaperMacAppliedWallpaperChanged, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.lockScreenPreviewVersion += 1
-                }
             }
         ]
         reload(afterLoad: restoreWallpaperAssignments)
@@ -387,10 +379,13 @@ final class LibraryViewModel: ObservableObject {
             .store(in: &observationCancellables)
         LockScreenWallpaperService.shared.configure(
             context: LockScreenWallpaperService.Context(
-                items: { [weak self] in self?.wallpapers ?? [] },
+                item: { [weak self] id in self?.wallpapers.first(where: { $0.id == id }) },
                 displays: { [weak self] in self?.displayService.displays ?? [] },
-                appliedWallpaperIDs: { [weak self] in self?.wallpaperManager.appliedWallpaperIDs ?? [:] },
-                libraryURL: { [weak self] in self?.libraryURL },
+                applied: { [weak self] in self?.wallpaperManager.appliedWallpaperIDs ?? [:] },
+                fitMode: { [weak self] in self?.playbackPolicy.fitMode ?? .fill },
+                isQueued: { [weak self] id in
+                    self?.wallpaperManager.displayAssignments.first(where: { $0.id == id })?.presentationSource == .queue
+                },
                 snapshot: { [weak self] displayID in
                     try await self?.wallpaperManager.lockScreenSnapshot(for: displayID)
                 }
@@ -1524,104 +1519,11 @@ final class LibraryViewModel: ObservableObject {
                     self.refreshVisibleWallpapers()
                 }
                 self.wallpaperManager.updateFitMode(for: persisted)
+                LockScreenWallpaperService.shared.synchronizeAll()
             } catch {
                 guard let self, self.isCurrentLibrarySession(session) else { return }
                 self.lastError = error.localizedDescription
             }
-        }
-    }
-
-    // MARK: - Lock-screen preview overrides
-
-    func lockScreenPreviewImage(for item: WallpaperItem) async -> NSImage? {
-        // For an applied web wallpaper, the live ready page is more useful
-        // than an old library thumbnail. A custom override still wins.
-        if item.type == .web, item.lockScreenOverrideURL == nil,
-           let displayID = wallpaperManager.appliedWallpaperIDs.first(where: { $0.value == item.id })?.key,
-           let image = try? await wallpaperManager.lockScreenSnapshot(for: displayID) {
-            return image
-        }
-        guard let url = LockScreenResourceResolver.existingImageURL(for: item) else { return nil }
-        return ThumbnailCache.shared.image(at: url)
-    }
-
-    func replaceLockScreenImage(for item: WallpaperItem) {
-        let panel = NSOpenPanel()
-        panel.title = "选择锁屏图片"
-        panel.message = "选择一张图片作为该壁纸的锁屏覆盖图。"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let image = NSImage(contentsOf: url),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let data = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else {
-            lastError = "无法读取所选图片，请选择 PNG、JPEG 或其他常见图片格式。"
-            return
-        }
-        let directory = libraryURL.appendingPathComponent("LockScreen", isDirectory: true)
-        let destination = directory.appendingPathComponent("\(item.id.uuidString).png")
-        do {
-            guard LibraryResourcePaths(libraryURL: libraryURL).ownsGeneratedFile(destination, directory: "LockScreen", id: item.id) else {
-                throw WallpaperStoreError.permissionDenied(destination)
-            }
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: destination, options: .atomic)
-        } catch {
-            lastError = "保存锁屏图片失败：\(error.localizedDescription)"
-            return
-        }
-        let worker = storeWorker
-        let session = librarySessionID
-        Task { [weak self] in
-            do {
-                let persisted = try await worker.updateLockScreenOverride(id: item.id, imageURL: destination)
-                guard let self, self.isCurrentLibrarySession(session) else { return }
-                if let index = self.wallpapers.firstIndex(where: { $0.id == item.id }) {
-                    self.wallpapers[index] = persisted
-                }
-                self.lockScreenPreviewVersion += 1
-                self.notifyLockScreenOverrideChanged(for: item.id)
-                self.showToast("锁屏图片已替换")
-            } catch {
-                guard let self, self.isCurrentLibrarySession(session) else { return }
-                self.lastError = error.localizedDescription
-            }
-        }
-    }
-
-    func clearLockScreenOverride(for item: WallpaperItem) {
-        guard let oldURL = item.lockScreenOverrideURL else { return }
-        let worker = storeWorker
-        let session = librarySessionID
-        Task { [weak self] in
-            do {
-                let persisted = try await worker.updateLockScreenOverride(id: item.id, imageURL: nil)
-                guard let self, self.isCurrentLibrarySession(session) else { return }
-                if let index = self.wallpapers.firstIndex(where: { $0.id == item.id }) {
-                    self.wallpapers[index] = persisted
-                }
-                if LibraryResourcePaths(libraryURL: self.libraryURL).ownsGeneratedFile(oldURL, directory: "LockScreen", id: item.id) {
-                    try? FileManager.default.removeItem(at: oldURL)
-                }
-                self.lockScreenPreviewVersion += 1
-                self.notifyLockScreenOverrideChanged(for: item.id)
-                self.showToast("已恢复自动锁屏预览")
-            } catch {
-                guard let self, self.isCurrentLibrarySession(session) else { return }
-                self.lastError = error.localizedDescription
-            }
-        }
-    }
-
-    private func notifyLockScreenOverrideChanged(for itemID: UUID) {
-        for (displayID, appliedID) in wallpaperManager.appliedWallpaperIDs where appliedID == itemID {
-            NotificationCenter.default.post(
-                name: .wallpaperMacAppliedWallpaperChanged,
-                object: nil,
-                userInfo: ["displayID": displayID, "itemID": itemID]
-            )
         }
     }
 
@@ -1827,6 +1729,7 @@ final class LibraryViewModel: ObservableObject {
         hiddenAuthRequest = nil
         hiddenAuthError = nil
         wallpaperManager.setShowsHiddenWallpapers(false, policy: playbackPolicy, items: wallpapers)
+        LockScreenWallpaperService.shared.synchronizeAll()
         pruneHiddenSelection()
         refreshVisibleWallpapers()
     }
@@ -1863,6 +1766,9 @@ final class LibraryViewModel: ObservableObject {
                 )
                 self.pruneHiddenSelection()
             }
+            // An unlocked library may still display a newly hidden item.
+            // The lock screen must stop showing it immediately either way.
+            LockScreenWallpaperService.shared.synchronizeAll()
             self.showToast(isHidden ? "已隐藏 \(updated.count) 项" : "已取消隐藏 \(updated.count) 项")
         }
     }
@@ -2384,6 +2290,7 @@ final class LibraryViewModel: ObservableObject {
             fitMode: WallpaperFitMode(rawValue: defaults.string(forKey: SettingsKey.fitMode) ?? "") ?? .fill
         )
         wallpaperManager.update(policy: playbackPolicy)
+        LockScreenWallpaperService.shared.synchronizeAll()
         if let path = defaults.string(forKey: SettingsKey.libraryPath) {
             let configuredURL = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
             if configuredURL != libraryURL.standardizedFileURL {

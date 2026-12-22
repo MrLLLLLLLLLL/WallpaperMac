@@ -69,6 +69,8 @@ wm_state_guard_restore() {
             WallpaperMac.hideHiddenHotKey \
             WallpaperMac.lockScreenSyncEnabled \
             WallpaperMac.lockScreenAerialEnabled \
+            WallpaperMac.lockScreenFollowDesktopEnabled \
+            WallpaperMac.lockScreenLastLegacyQueueWrite \
             WallpaperMac.originalDesktopOptions \
             WallpaperMac.originalDesktopImages \
             WallpaperMac.lastSyncedDesktopImages; do
