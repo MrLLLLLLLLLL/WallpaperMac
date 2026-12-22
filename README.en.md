@@ -6,9 +6,9 @@
 
 WallpaperMac is a native macOS live wallpaper engine and library manager for **images, videos, web pages, and Wallpaper Engine scenes**. Browse and download Steam Workshop wallpapers, assign independent wallpapers or rotating playlists to each display, and bring scenes to life with mouse-driven X-ray reveals and parallax.
 
-**Version 0.3.11** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
+**Version 0.3.12** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
 
-**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.11/WallpaperMac-v0.3.11-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11) · [Changelog](CHANGELOG.md)
+**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.12/WallpaperMac-v0.3.12-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12) · [Changelog](CHANGELOG.md)
 
 ## Screenshots
 
@@ -39,16 +39,16 @@ WallpaperMac is a native macOS live wallpaper engine and library manager for **i
 
 ### Install from DMG
 
-1. Download `WallpaperMac-v0.3.11-macOS.dmg` using the link above.
+1. Download `WallpaperMac-v0.3.12-macOS.dmg` using the link above.
 2. Open the DMG and drag `WallpaperMac.app` into `Applications`.
 3. Launch it from Applications and follow the onboarding prompt to choose a library folder.
 
 > **First launch**: The app is ad-hoc signed and is not notarized with an Apple Developer ID. Download only from this project's release page. If macOS says the developer cannot be verified, confirm the download source and choose "Open Anyway" in **System Settings → Privacy & Security**.
 
-To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.11-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11):
+To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.12-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12):
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.11-macOS.dmg
+shasum -a 256 WallpaperMac-v0.3.12-macOS.dmg
 ```
 
 ### Upgrading from an older version
@@ -117,6 +117,8 @@ You can choose between two storage modes (default: **Copy to App Library**):
    - **Transition**: Cut, crossfade, slide left/right, or zoom.
 4. Apply the queue to a display from the Library or Displays workspace.
 
+When an external library disconnects, WallpaperMac pauses saving playback state and tries to reload it after the volume remounts. If the warning remains, check the library folder and choose **Retry Load**. Its `playback-state.backup.json` retains the last complete save of queues, display bindings, wallpaper assignments, and profiles.
+
 ### 7. Organize: groups, filters & hidden wallpapers
 
 - **Groups & Ungrouped**: Click **"+"** next to "Groups" in the sidebar. Wallpapers with no group (or whose group was deleted) automatically appear under **"Ungrouped"**. Use the right-click menu to move single or multiple items in and out of groups.
@@ -130,7 +132,7 @@ You can choose between two storage modes (default: **Copy to App Library**):
 - **Optional Accessibility enhancement**: To distinguish clicks and drags on empty desktop space from desktop icons, tap **"Request Access…"** in **Settings → Interaction → Scene Wallpapers** or under the scene's **"Wallpaper Configuration"**.
 - **Multi-display & idle sleep**: Moving the pointer past a screen edge immediately clears the old screen's reveal and drag state. When the pointer stops and parallax settles, static scenes pause rendering to save power and wake on the next move.
 - **Troubleshooting**: Check **Settings → Interaction → Scene Wallpapers → Mouse Self-Test** to see live global coordinates (origin at the bottom-left of the main display; secondary displays may report negative values). If coordinates move but the wallpaper doesn't react, that scene may not use pointer input, or it may require **holding the left mouse button** to reveal.
-- **Audio reactivity**: On macOS 14.2+, supported scenes can react to system audio. Screen & System Audio Recording permission is requested only while a visible, supported scene is playing, and is separate from Accessibility.
+- **Audio reactivity** on macOS 14.2+ is opt-in under **Settings → Interaction → Scene Wallpapers → Audio Reactivity**. In macOS **Screen & System Audio Recording** settings, allow system audio only. WallpaperMac remembers your choice for the same signing identity. macOS manages the actual permission, and you can turn audio reactivity off in the app at any time.
 
 ### 9. Lock screen sync
 

@@ -1,6 +1,8 @@
 import Accelerate
+import Combine
 import CoreAudio
 import Foundation
+import Security
 import os
 
 // Audio response: what the Mac is playing, as a spectrum for scenes that move with music.
@@ -13,7 +15,7 @@ enum SceneAudioTapError: Error {
 
 typealias SceneSpectrumHandler = @Sendable ([Float], [Float]) -> Void
 
-protocol SceneSpectrumCapturing: AnyObject {
+protocol SceneSpectrumCapturing: AnyObject, Sendable {
     func start() throws
     func stop()
 }
@@ -21,43 +23,157 @@ protocol SceneSpectrumCapturing: AnyObject {
 /// Independent scenes all listen to the same output. Keep one tap and one pair of FFTs
 /// until the last visible, playing, audio-responsive scene unsubscribes.
 @available(macOS 14.2, *)
-@MainActor final class SceneAudioSource {
+@MainActor final class SceneAudioSource: ObservableObject {
     static let shared = SceneAudioSource()
+    private static let preferenceKey = "WallpaperMac.sceneAudioOptInSigningRequirement"
+
+    /// This is the user's in-app choice. macOS independently controls access
+    /// and may deny, revoke or request confirmation for the actual capture.
+    @Published private(set) var isEnabled: Bool
+    @Published private(set) var requiresNewConfirmation: Bool
+    @Published private(set) var lastError: String?
+    @Published private(set) var isRequestingAccess = false
+
     private let handlers = OSAllocatedUnfairLock(initialState: [UUID: SceneSpectrumHandler]())
+    private let defaults: UserDefaults
+    private let signingRequirement: Data?
     private let makeCapture: (@escaping SceneSpectrumHandler) -> SceneSpectrumCapturing
     private var capture: SceneSpectrumCapturing?
+    private var isStartingCapture = false
+    private var permissionProbe: Task<Void, Never>?
 
-    init(makeCapture: @escaping (@escaping SceneSpectrumHandler) -> SceneSpectrumCapturing = SystemAudioTap.init) {
+    init(
+        defaults: UserDefaults = .standard,
+        signingRequirement: Data? = SceneAudioSource.runningCodeRequirement(),
+        makeCapture: @escaping (@escaping SceneSpectrumHandler) -> SceneSpectrumCapturing = SystemAudioTap.init
+    ) {
+        self.defaults = defaults
+        self.signingRequirement = signingRequirement
         self.makeCapture = makeCapture
+        let previous = defaults.data(forKey: Self.preferenceKey)
+        isEnabled = previous != nil && previous == signingRequirement
+        requiresNewConfirmation = previous != nil && previous != signingRequirement
     }
 
-    func subscribe(_ receive: @escaping SceneSpectrumHandler) throws -> UUID {
-        if capture == nil {
-            let source = makeCapture { [handlers] left, right in
-                // Copy-on-write snapshot. No renderer or hardware calls while holding the lock.
-                let sinks = handlers.withLock { $0 }
-                for sink in sinks.values { sink(left, right) }
-            }
-            do { try source.start() } catch {
-                source.stop()
-                throw error
-            }
-            capture = source
+    /// Only the settings page calls this. Briefly start the same audio-only
+    /// tap even if no Scene is playing, so macOS can present its own prompt.
+    func requestAccess() {
+        guard !isRequestingAccess else { return }
+        lastError = nil
+        isRequestingAccess = true
+        if capture != nil {
+            finishAccessRequest()
+        } else {
+            startCaptureIfNeeded()
         }
+    }
+
+    private func finishAccessRequest() {
+        if let signingRequirement {
+            defaults.set(signingRequirement, forKey: Self.preferenceKey)
+        }
+        requiresNewConfirmation = false
+        isRequestingAccess = false
+        isEnabled = true
+        guard handlers.withLock({ $0.isEmpty }) else { return }
+        permissionProbe?.cancel()
+        permissionProbe = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.permissionProbe = nil
+            self.stopCaptureIfUnused()
+        }
+    }
+
+    func disable() {
+        defaults.removeObject(forKey: Self.preferenceKey)
+        requiresNewConfirmation = false
+        lastError = nil
+        isRequestingAccess = false
+        isEnabled = false
+        permissionProbe?.cancel()
+        permissionProbe = nil
+        handlers.withLock { $0.removeAll() }
+        stopCaptureIfUnused()
+    }
+
+    func subscribe(_ receive: @escaping SceneSpectrumHandler) -> UUID? {
+        guard isEnabled, lastError == nil else { return nil }
         let token = UUID()
         handlers.withLock { $0[token] = receive }
+        permissionProbe?.cancel()
+        permissionProbe = nil
+        startCaptureIfNeeded()
         return token
     }
 
     func unsubscribe(_ token: UUID) {
-        let empty = handlers.withLock {
-            $0[token] = nil
-            return $0.isEmpty
+        handlers.withLock { $0[token] = nil }
+        stopCaptureIfUnused()
+    }
+
+    private func startCaptureIfNeeded() {
+        guard capture == nil, !isStartingCapture else { return }
+        isStartingCapture = true
+        let source = makeCapture { [handlers] left, right in
+            let sinks = handlers.withLock { $0 }
+            for sink in sinks.values { sink(left, right) }
         }
-        if empty {
-            capture?.stop()
-            capture = nil
+        // Negotiating with Core Audio (including a system prompt) can wait.
+        // Keep that work off the main actor and the settings UI responsive.
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try source.start() }
+            }.value
+            guard let self else {
+                source.stop()
+                return
+            }
+            self.isStartingCapture = false
+            switch result {
+            case .success:
+                self.capture = source
+                if self.isRequestingAccess { self.finishAccessRequest() }
+                self.stopCaptureIfUnused()
+            case .failure(let error):
+                source.stop()
+                if self.isEnabled || self.isRequestingAccess {
+                    // Wait for a deliberate retry after a failure.
+                    self.reportFailure(error)
+                }
+                self.isRequestingAccess = false
+            }
         }
+    }
+
+    private func stopCaptureIfUnused() {
+        guard permissionProbe == nil, handlers.withLock({ $0.isEmpty }) else { return }
+        capture?.stop()
+        capture = nil
+    }
+
+    private func reportFailure(_ error: Error) {
+        lastError = "无法启动音频响应。请检查系统设置中的「仅系统音频录制」权限和当前音频输出设备，再重试。"
+        NSLog("WallpaperMac Scene audio capture unavailable: %@", String(describing: error))
+    }
+
+    /// A Developer ID build can keep the same requirement across updates.
+    /// An ad-hoc rebuild has a new requirement, so don't trigger a fresh
+    /// system prompt automatically using a previous build's preference.
+    nonisolated static func runningCodeRequirement() -> Data? {
+        let flags = SecCSFlags(rawValue: 0)
+        var code: SecCode?
+        guard SecCodeCopySelf(flags, &code) == errSecSuccess, let code else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, flags, &staticCode) == errSecSuccess, let staticCode else { return nil }
+        var requirement: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(staticCode, flags, &requirement) == errSecSuccess,
+              let requirement else { return nil }
+        var data: CFData?
+        guard SecRequirementCopyData(requirement, flags, &data) == errSecSuccess, let data else {
+            return nil
+        }
+        return data as Data
     }
 }
 
@@ -100,7 +216,9 @@ final class SystemAudioTap: SceneSpectrumCapturing, @unchecked Sendable {
             kAudioAggregateDeviceUIDKey: "WallpaperMac-\(UUID().uuidString)",
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
-            kAudioAggregateDeviceTapAutoStartKey: true,
+            // Explicit authorization should work even when no app is
+            // currently playing audio. Start IO without waiting for sound.
+            kAudioAggregateDeviceTapAutoStartKey: false,
             kAudioAggregateDeviceTapListKey: [[
                 kAudioSubTapUIDKey: description.uuid.uuidString,
                 kAudioSubTapDriftCompensationKey: true,

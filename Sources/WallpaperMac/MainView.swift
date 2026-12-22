@@ -183,7 +183,9 @@ struct MainView: View {
                         Text(warning)
                             .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("重试加载") { model.retryQueuePersistence() }
+                        Button(model.wallpaperManager.isQueuePersistenceBlocked ? "重试加载" : "重试保存") {
+                            model.retryQueuePersistence()
+                        }
                             .buttonStyle(.borderless)
                             .foregroundStyle(AppTheme.Palette.accent)
                     }

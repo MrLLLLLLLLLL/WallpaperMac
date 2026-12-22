@@ -349,6 +349,10 @@ private struct SettingsView: View {
         case .interaction:
             settingsSection("场景壁纸") {
                 SceneInteractionPermissionView()
+                if #available(macOS 14.2, *) {
+                    ThemeHairline()
+                    SceneAudioPermissionView()
+                }
             }
 
             settingsSection("锁屏壁纸") {

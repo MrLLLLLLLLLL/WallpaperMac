@@ -86,6 +86,9 @@ printf '%s\n' '== Native Scene renderer =='
 printf '%s\n' '== Core behavior tests =='
 swift run WallpaperMacCoreTests
 
+printf '%s\n' '== Scene audio permission behavior =='
+./scripts/scene-audio-permission-test.sh
+
 printf '%s\n' '== Debug build =='
 swift build
 

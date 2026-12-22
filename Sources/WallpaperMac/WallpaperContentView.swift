@@ -70,6 +70,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
     private var scenePropertyValues: [String: WorkshopJSONValue] = [:]
     private var sceneUsesAudio = false
     private var sceneAudioToken: UUID?
+    private var sceneAudioConsentCancellable: AnyCancellable?
     private var appliedSceneVisible: Bool?
     private var sceneRendererTask: Task<Void, Never>?
     private var sceneRendererGeneration = UUID()
@@ -161,6 +162,7 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
         sceneRendererTask?.cancel()
         sceneRendererTask = nil
         scenePermissionCancellable = nil
+        sceneAudioConsentCancellable = nil
         stopSceneAudioCapture()
         sceneRendererBox = nil
         scenePropertyValues = [:]
@@ -719,8 +721,13 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
             scenePropertyValues = item.workshopProperties ?? [:]
         }
         sceneUsesAudio = renderer.usesAudio()
-        if sceneUsesAudio {
-            renderer.setAudioResponse(enabled: true)
+        if sceneUsesAudio, #available(macOS 14.2, *) {
+            let audio = SceneAudioSource.shared
+            sceneAudioConsentCancellable = audio.$isEnabled
+                .combineLatest(audio.$lastError)
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.updateSceneAudioCapture() }
         }
         (window as? WallpaperWindow)?.setAllowsMouseEvents(SceneDesktopInteraction.shared.hasPermission)
         scenePermissionCancellable = SceneDesktopInteraction.shared.$hasPermission
@@ -789,25 +796,25 @@ final class WallpaperContentView: NSView, WKNavigationDelegate, WKUIDelegate {
 
     /// System audio is captured only while a visible, playing scene actually uses audio uniforms.
     private func updateSceneAudioCapture() {
+        guard #available(macOS 14.2, *) else { return }
+        let source = SceneAudioSource.shared
         let shouldCapture = sceneUsesAudio && sceneRenderer != nil && !isTornDown
-            && isPlaying && !isSystemSuspended && !isWindowOccluded
+            && isPlaying && !isSystemSuspended && !isWindowOccluded && source.isEnabled && source.lastError == nil
         guard shouldCapture else {
             stopSceneAudioCapture()
             return
         }
-        guard #available(macOS 14.2, *), sceneAudioToken == nil, let box = sceneRendererBox else { return }
-        do {
-            sceneAudioToken = try SceneAudioSource.shared.subscribe { left, right in
-                box.renderer.setAudioSpectrum(left: left, right: right)
-            }
-        } catch {
-            NSLog("WallpaperMac Scene audio capture unavailable: %@", error.localizedDescription)
+        guard sceneAudioToken == nil, let box = sceneRendererBox else { return }
+        sceneAudioToken = source.subscribe { left, right in
+            box.renderer.setAudioSpectrum(left: left, right: right)
         }
+        box.renderer.setAudioResponse(enabled: sceneAudioToken != nil)
     }
 
     private func stopSceneAudioCapture() {
         guard let token = sceneAudioToken else { return }
         sceneAudioToken = nil
+        sceneRenderer?.setAudioResponse(enabled: false)
         if #available(macOS 14.2, *) {
             SceneAudioSource.shared.unsubscribe(token)
         }

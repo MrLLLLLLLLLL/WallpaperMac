@@ -4941,7 +4941,12 @@ let tests: [(String, () throws -> Void)] = [
     ("keeps legacy display state when modern bindings are empty", testEmptyModernBindingsDoNotRetireNonEmptyLegacyQueues),
     ("blocks queue persistence after a load failure", testLibraryPersistenceGateBlocksAfterLoadFailure),
     ("load failure blocks writes and preserves bytes", testQueueLoadFailureBlocksWritesAndPreservesBytes),
-    ("missing queue files allow writes", testMissingQueueFilesAllowWrites),
+    ("new reachable library can initialize queue files", testMissingQueueFilesAllowWrites),
+    ("waits for a disconnected playback library", testPlaybackStateWaitsForUnavailableLibrary),
+    ("protects all playback files after a read failure", testPlaybackStateMissingOrUnreadableFilesBlockEveryWrite),
+    ("blocks missing queues in a previously migrated library", testPlaybackStateChecksPreviousMigrationEvidence),
+    ("rejects stale playback saves and replaced directories", testPlaybackStateRejectsDelayedWritesAndReplacementDirectories),
+    ("replays the full playback journal after interruption", testPlaybackStateReplaysFullJournal),
     ("recovers interrupted queue configuration save", testInterruptedQueueConfigurationSaveRecoversAsPair),
     ("queue load recovers after repair", testQueueLoadRecoversAfterRepair),
     ("decodes legacy items with safe fallbacks", testWallpaperItemLegacyDecodeUsesSafeFallbacks),
@@ -7980,6 +7985,7 @@ func testQueueLoadFailureBlocksWritesAndPreservesBytes() throws {
 
 func testMissingQueueFilesAllowWrites() throws {
     let fixture = try Fixture()
+    try FileManager.default.createDirectory(at: fixture.library, withIntermediateDirectories: false)
     let store = WallpaperStore(libraryURL: fixture.library)
     let result = store.loadPlaybackQueueConfiguration()
     try expect(result.queuesFile, equals: .missing, "a new library has no queue file")

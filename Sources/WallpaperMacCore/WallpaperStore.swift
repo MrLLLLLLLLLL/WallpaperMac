@@ -41,11 +41,15 @@ public struct PlaybackQueueLoadResult: Equatable, Sendable {
     public let bindings: [DisplayPlaybackBinding]
     public let queuesFile: PlaybackQueueFileState
     public let bindingsFile: PlaybackQueueFileState
+    public let profiles: DisplayProfileDocument?
+    public let assignments: [DisplayAssignment]
+    public let loadID: UUID?
+    fileprivate let configurationError: String?
 
     public var loadError: String? {
         if case .failed(let message) = queuesFile { return message }
         if case .failed(let message) = bindingsFile { return message }
-        return nil
+        return configurationError
     }
 
     /// A read/decode failure means the in-memory fallback must never be
@@ -60,6 +64,14 @@ public final class WallpaperStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var queuePersistenceGate = LibraryPersistenceGate()
+    private let playbackPersistenceLock = NSLock()
+    private var loadedPlaybackFiles: LoadedPlaybackFiles?
+
+    private struct LoadedPlaybackFiles {
+        let id: UUID
+        let directory: PlaybackLibraryDirectory
+        let contents: [URL: Data]
+    }
 
     // This in-memory cache lives only as long as this library and this build
     // of the normalization rules. Never trust the index for file identity.
@@ -117,6 +129,10 @@ public final class WallpaperStore {
 
     private var queueConfigurationTransactionURL: URL {
         libraryURL.appendingPathComponent("playback-queue-configuration.pending.json")
+    }
+
+    private var playbackConfigurationBackupURL: URL {
+        libraryURL.appendingPathComponent("playback-state.backup.json")
     }
 
     private var displayProfilesURL: URL {
@@ -195,6 +211,8 @@ public final class WallpaperStore {
     }
 
     public func save(playbackQueues: [PlaybackQueue]) throws {
+        playbackPersistenceLock.lock()
+        defer { playbackPersistenceLock.unlock() }
         try ensureQueuePersistenceAllowed()
         try recoverPendingQueueConfigurationTransaction()
         try ensureLibraryDirectories()
@@ -212,6 +230,8 @@ public final class WallpaperStore {
     }
 
     public func save(displayPlaybackBindings: [DisplayPlaybackBinding]) throws {
+        playbackPersistenceLock.lock()
+        defer { playbackPersistenceLock.unlock() }
         try ensureQueuePersistenceAllowed()
         try recoverPendingQueueConfigurationTransaction()
         try ensureLibraryDirectories()
@@ -220,56 +240,199 @@ public final class WallpaperStore {
     }
 
     public var isPlaybackQueuePersistenceBlocked: Bool {
-        queuePersistenceGate.blocksPersistence
+        playbackPersistenceLock.withLock { queuePersistenceGate.blocksPersistence }
     }
 
     public var playbackQueuePersistenceError: String? {
-        queuePersistenceGate.loadError
+        playbackPersistenceLock.withLock { queuePersistenceGate.loadError }
     }
 
-    /// Loads both queue files as one recovery point and records whether a
-    /// failed read must block all future writes. A missing file is a normal
-    /// first-run state and stays writable; only a present-but-unreadable file
-    /// blocks persistence.
+    /// Reads one playback state before allowing any of its four files to be
+    /// saved. Only an accessible library with no evidence of prior queues can
+    /// initialize a new queue pair.
     public func loadPlaybackQueueConfiguration() -> PlaybackQueueLoadResult {
-        let queuesExisted = fileManager.fileExists(atPath: playbackQueuesURL.path)
-        var queues: [PlaybackQueue] = [.defaultQueue]
-        var queuesFile: PlaybackQueueFileState = .missing
-        do {
-            queues = try playbackQueues()
-            queuesFile = queuesExisted ? .loaded : .missing
-        } catch {
-            queuesFile = .failed("无法读取播放队列：\(error.localizedDescription)")
-        }
-
-        let bindingsExisted = fileManager.fileExists(atPath: displayPlaybackBindingsURL.path)
-        var bindings: [DisplayPlaybackBinding] = []
-        var bindingsFile: PlaybackQueueFileState = .missing
-        do {
-            bindings = try displayPlaybackBindings()
-            bindingsFile = bindingsExisted ? .loaded : .missing
-        } catch {
-            bindingsFile = .failed("无法读取显示器队列绑定：\(error.localizedDescription)")
-        }
-
-        let result = PlaybackQueueLoadResult(
-            queues: queues,
-            bindings: bindings,
-            queuesFile: queuesFile,
-            bindingsFile: bindingsFile
-        )
-        if let error = result.loadError {
-            queuePersistenceGate.recordLoadFailure(error)
-        } else {
+        playbackPersistenceLock.withLock {
+            let result = readPlaybackConfiguration()
             queuePersistenceGate.recordSuccessfulLoad()
+            if let error = result.loadError { queuePersistenceGate.recordLoadFailure(error) }
+            return result
         }
-        return result
+    }
+
+    private var playbackStateURLs: [URL] {
+        [playbackQueuesURL, displayPlaybackBindingsURL, assignmentsURL, displayProfilesURL]
+    }
+
+    private func readPlaybackConfiguration() -> PlaybackQueueLoadResult {
+        var contents: [URL: Data] = [:]
+        let directory: PlaybackLibraryDirectory
+        var errors: [URL: String] = [:]
+        var configurationError: String?
+        var expectedFiles = Set(loadedPlaybackFiles?.contents.keys.map { $0 } ?? [])
+
+        do {
+            directory = try PlaybackLibraryDirectory(at: libraryURL)
+            // The legacy marker proves that the queue pair existed. The
+            // backup from this version proves the same for all four files.
+            let retiredLegacyURL = libraryURL.appendingPathComponent("display-queues.json.migrated")
+            if try readOptionalPlaybackFile(migrationMarkerURL) != nil
+                || readOptionalPlaybackFile(retiredLegacyURL) != nil {
+                expectedFiles.formUnion([playbackQueuesURL, displayPlaybackBindingsURL])
+            }
+            if try readOptionalPlaybackFile(playbackConfigurationBackupURL) != nil {
+                expectedFiles.formUnion(playbackStateURLs)
+            }
+            if expectedFiles.isEmpty {
+                try migrateLegacyDisplayQueuesIfNeeded(in: directory)
+            } else {
+                // Only an actual journal can repair known files during load.
+                // A stale legacy file must not replace a newer queue pair.
+                try recoverPendingQueueConfigurationTransaction(in: directory)
+            }
+        } catch {
+            return PlaybackQueueLoadResult(
+                queues: [.defaultQueue], bindings: [], queuesFile: .missing, bindingsFile: .missing,
+                profiles: nil, assignments: [], loadID: nil, configurationError: error.localizedDescription
+            )
+        }
+
+        func decode<T: Decodable>(_ type: T.Type, at url: URL) -> T? {
+            do {
+                guard let data = try readOptionalPlaybackFile(url) else { return nil }
+                contents[url] = data
+                return try decoder.decode(type, from: data)
+            } catch {
+                errors[url] = "无法读取 \(url.lastPathComponent)（\(error.localizedDescription)）"
+                return nil
+            }
+        }
+
+        let rawQueues = decode([PlaybackQueue].self, at: playbackQueuesURL)
+        let bindings = decode([DisplayPlaybackBinding].self, at: displayPlaybackBindingsURL) ?? []
+        let assignments = decode([DisplayAssignment].self, at: assignmentsURL) ?? []
+        let profiles = decode(DisplayProfileDocument.self, at: displayProfilesURL)
+
+        if contents[playbackQueuesURL] != nil || contents[displayPlaybackBindingsURL] != nil
+            || profiles?.profiles.contains(where: { $0.binding != nil }) == true
+            || profiles?.unmatchedLegacyBindings.isEmpty == false {
+            expectedFiles.formUnion([playbackQueuesURL, displayPlaybackBindingsURL])
+        }
+        if rawQueues?.isEmpty == true {
+            errors[playbackQueuesURL] = "playback-queues.json 缺少默认队列。"
+        }
+        if let profiles, profiles.schemaVersion > DisplayProfileDocument.currentSchemaVersion {
+            errors[displayProfilesURL] = "display-profiles.json 来自较新版本，无法安全保存。"
+        }
+        for url in expectedFiles where contents[url] == nil && errors[url] == nil {
+            errors[url] = "已有壁纸库缺少 \(url.lastPathComponent)。请确认壁纸库已挂载且文件可读，再重试加载。"
+        }
+        configurationError = errors[displayProfilesURL] ?? errors[assignmentsURL]
+        do {
+            try verifyPlaybackDirectory(directory)
+        } catch {
+            configurationError = error.localizedDescription
+        }
+
+        func state(for url: URL) -> PlaybackQueueFileState {
+            if let error = errors[url] { return .failed(error) }
+            return contents[url] == nil ? .missing : .loaded
+        }
+        let loadID = errors.isEmpty && configurationError == nil ? UUID() : nil
+        if let loadID {
+            loadedPlaybackFiles = LoadedPlaybackFiles(id: loadID, directory: directory, contents: contents)
+        }
+        return PlaybackQueueLoadResult(
+            queues: normalizedQueues(rawQueues ?? []).sorted { lhs, rhs in
+                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+                return lhs.createdAt < rhs.createdAt
+            },
+            bindings: bindings,
+            queuesFile: state(for: playbackQueuesURL),
+            bindingsFile: state(for: displayPlaybackBindingsURL),
+            profiles: profiles,
+            assignments: assignments,
+            loadID: loadID,
+            configurationError: configurationError
+        )
+    }
+
+    /// The main app saves all playback state as a unit. The files from the
+    /// successful read must still be present and unchanged when the delayed
+    /// save runs. A stale snapshot must never recreate a missing file.
+    public func savePlaybackState(
+        loadID: UUID,
+        queues: [PlaybackQueue],
+        bindings: [DisplayPlaybackBinding],
+        assignments: [DisplayAssignment],
+        profiles: DisplayProfileDocument
+    ) throws {
+        try playbackPersistenceLock.withLock {
+            try ensureQueuePersistenceAllowed()
+            guard let loaded = loadedPlaybackFiles, loaded.id == loadID else {
+                throw WallpaperStoreError.queuePersistenceBlocked("库已经重新加载，本次保存已取消。")
+            }
+            do {
+                try verifyPlaybackDirectory(loaded.directory)
+                guard try readOptionalPlaybackFile(queueConfigurationTransactionURL) == nil else {
+                    throw WallpaperStoreError.queuePersistenceBlocked("有未完成的播放状态保存，请重试加载。")
+                }
+                for url in playbackStateURLs {
+                    guard try readOptionalPlaybackFile(url) == loaded.contents[url] else {
+                        throw WallpaperStoreError.queuePersistenceBlocked("\(url.lastPathComponent) 在加载后已缺失或变更，请重试加载。")
+                    }
+                }
+            } catch {
+                queuePersistenceGate.recordLoadFailure(error.localizedDescription)
+                throw WallpaperStoreError.queuePersistenceBlocked(error.localizedDescription)
+            }
+
+            let transaction = QueueConfigurationTransaction(
+                queues: normalizedQueues(queues), bindings: bindings, assignments: assignments, profiles: profiles
+            )
+            let data = try encoder.encode(transaction)
+            try verifyPlaybackDirectory(loaded.directory)
+            try data.write(to: queueConfigurationTransactionURL, options: .atomic)
+            do {
+                let written = try writeQueueConfigurationFiles(transaction, in: loaded.directory)
+                try verifyPlaybackDirectory(loaded.directory)
+                try data.write(to: playbackConfigurationBackupURL, options: .atomic)
+                try verifyPlaybackDirectory(loaded.directory)
+                try fileManager.removeItem(at: queueConfigurationTransactionURL)
+                loadedPlaybackFiles = LoadedPlaybackFiles(id: loadID, directory: loaded.directory, contents: written)
+            } catch {
+                let message = "播放状态未写完，已保留恢复记录。\(error.localizedDescription)"
+                queuePersistenceGate.recordLoadFailure(message)
+                throw WallpaperStoreError.queuePersistenceBlocked(message)
+            }
+        }
+    }
+
+    private func readOptionalPlaybackFile(_ url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+    }
+
+    private func verifyPlaybackDirectory(_ expected: PlaybackLibraryDirectory) throws {
+        guard try PlaybackLibraryDirectory(at: libraryURL) == expected else {
+            throw WallpaperStoreError.queuePersistenceBlocked("壁纸库所在的卷或目录已变化，请重试加载。")
+        }
+    }
+
+    /// A mount notification can arrive before the next queued save. Block the
+    /// store too, so an already submitted snapshot cannot bypass the UI gate.
+    public func suspendPlaybackPersistence(reason: String) {
+        playbackPersistenceLock.withLock { queuePersistenceGate.recordLoadFailure(reason) }
     }
 
     public func save(
         playbackQueues: [PlaybackQueue],
         displayPlaybackBindings: [DisplayPlaybackBinding]
     ) throws {
+        playbackPersistenceLock.lock()
+        defer { playbackPersistenceLock.unlock() }
         try ensureQueuePersistenceAllowed()
         try ensureLibraryDirectories()
         let transaction = QueueConfigurationTransaction(
@@ -285,21 +448,47 @@ public final class WallpaperStore {
     private struct QueueConfigurationTransaction: Codable {
         let queues: [PlaybackQueue]
         let bindings: [DisplayPlaybackBinding]
+        var assignments: [DisplayAssignment]? = nil
+        var profiles: DisplayProfileDocument? = nil
     }
 
-    private func writeQueueConfigurationFiles(_ transaction: QueueConfigurationTransaction) throws {
-        try ensureLibraryDirectories()
-        let queuesData = try encoder.encode(normalizedQueues(transaction.queues))
-        let bindingsData = try encoder.encode(transaction.bindings)
-        try queuesData.write(to: playbackQueuesURL, options: .atomic)
-        try bindingsData.write(to: displayPlaybackBindingsURL, options: .atomic)
+    @discardableResult
+    private func writeQueueConfigurationFiles(
+        _ transaction: QueueConfigurationTransaction,
+        in directory: PlaybackLibraryDirectory? = nil
+    ) throws -> [URL: Data] {
+        let directory = try directory ?? PlaybackLibraryDirectory(at: libraryURL)
+        var files: [(URL, Data)] = [
+            (playbackQueuesURL, try encoder.encode(normalizedQueues(transaction.queues))),
+            (displayPlaybackBindingsURL, try encoder.encode(transaction.bindings))
+        ]
+        if let assignments = transaction.assignments, let profiles = transaction.profiles {
+            files.append((assignmentsURL, try encoder.encode(assignments)))
+            files.append((displayProfilesURL, try encoder.encode(profiles)))
+        }
+        for (url, data) in files {
+            try verifyPlaybackDirectory(directory)
+            if try readOptionalPlaybackFile(url) != data {
+                try data.write(to: url, options: .atomic)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: files)
     }
 
-    private func recoverPendingQueueConfigurationTransaction() throws {
-        guard fileManager.fileExists(atPath: queueConfigurationTransactionURL.path) else { return }
-        let data = try Data(contentsOf: queueConfigurationTransactionURL)
+    private func recoverPendingQueueConfigurationTransaction(in expectedDirectory: PlaybackLibraryDirectory? = nil) throws {
+        guard let data = try readOptionalPlaybackFile(queueConfigurationTransactionURL) else { return }
+        let directory = try expectedDirectory ?? PlaybackLibraryDirectory(at: libraryURL)
         let transaction = try decoder.decode(QueueConfigurationTransaction.self, from: data)
-        try writeQueueConfigurationFiles(transaction)
+        guard !transaction.queues.isEmpty, (transaction.assignments == nil) == (transaction.profiles == nil),
+              transaction.profiles.map({ $0.schemaVersion <= DisplayProfileDocument.currentSchemaVersion }) ?? true else {
+            throw WallpaperStoreError.queuePersistenceBlocked("播放状态恢复记录不完整或来自较新版本。")
+        }
+        try writeQueueConfigurationFiles(transaction, in: directory)
+        if transaction.assignments != nil, transaction.profiles != nil {
+            try verifyPlaybackDirectory(directory)
+            try data.write(to: playbackConfigurationBackupURL, options: .atomic)
+        }
+        try verifyPlaybackDirectory(directory)
         try fileManager.removeItem(at: queueConfigurationTransactionURL)
     }
 
@@ -339,8 +528,8 @@ public final class WallpaperStore {
     /// - `display-queues.migrated` — commit marker. Modern files without a
     ///   marker are treated as an untrusted partial migration and can be
     ///   regenerated from the still-present legacy file.
-    private func migrateLegacyDisplayQueuesIfNeeded() throws {
-        try recoverPendingQueueConfigurationTransaction()
+    private func migrateLegacyDisplayQueuesIfNeeded(in directory: PlaybackLibraryDirectory? = nil) throws {
+        try recoverPendingQueueConfigurationTransaction(in: directory)
         if fileManager.fileExists(atPath: migrationMarkerURL.path) {
             return
         }
@@ -348,7 +537,7 @@ public final class WallpaperStore {
         // Resume an interrupted migration first: the plan already holds the
         // canonical queue UUIDs, so regenerating cannot orphan bindings.
         if fileManager.fileExists(atPath: migrationPlanURL.path) {
-            try resumeMigrationFromPlan()
+            try resumeMigrationFromPlan(in: directory)
             return
         }
 
@@ -356,7 +545,7 @@ public final class WallpaperStore {
             // No legacy source. If a complete modern pair already decodes,
             // record the marker so future loads skip this path.
             if validatesModernQueueFiles() {
-                try commitMigration(removingLegacy: false)
+                try commitMigration(removingLegacy: false, in: directory)
             }
             return
         }
@@ -380,7 +569,7 @@ public final class WallpaperStore {
         // incomplete migration, not an authoritative modern state: retiring it
         // would silently drop every display's active queue and progress.
         if validatesModernQueueFiles(requiringBindingsFor: legacyQueues) {
-            try commitMigration(removingLegacy: true)
+            try commitMigration(removingLegacy: true, in: directory)
             return
         }
 
@@ -421,11 +610,12 @@ public final class WallpaperStore {
             ))
         }
 
-        try ensureLibraryDirectories()
+        let directory = try directory ?? PlaybackLibraryDirectory(at: libraryURL)
+        try verifyPlaybackDirectory(directory)
         let plan = MigrationPlan(queues: queues, bindings: bindings)
         try encoder.encode(plan).write(to: migrationPlanURL, options: .atomic)
-        try writeMigrationOutputs(queues: queues, bindings: bindings)
-        try commitMigration(removingLegacy: true)
+        try writeMigrationOutputs(queues: queues, bindings: bindings, in: directory)
+        try commitMigration(removingLegacy: true, in: directory)
     }
 
     private struct MigrationPlan: Codable {
@@ -433,23 +623,29 @@ public final class WallpaperStore {
         let bindings: [DisplayPlaybackBinding]
     }
 
-    private func resumeMigrationFromPlan() throws {
+    private func resumeMigrationFromPlan(in directory: PlaybackLibraryDirectory?) throws {
+        let directory = try directory ?? PlaybackLibraryDirectory(at: libraryURL)
+        try verifyPlaybackDirectory(directory)
         let data = try Data(contentsOf: migrationPlanURL)
         let plan = try decoder.decode(MigrationPlan.self, from: data)
-        try writeMigrationOutputs(queues: plan.queues, bindings: plan.bindings)
-        try commitMigration(removingLegacy: true)
+        try writeMigrationOutputs(queues: plan.queues, bindings: plan.bindings, in: directory)
+        try commitMigration(removingLegacy: true, in: directory)
     }
 
-    private func writeMigrationOutputs(queues: [PlaybackQueue], bindings: [DisplayPlaybackBinding]) throws {
-        try ensureLibraryDirectories()
+    private func writeMigrationOutputs(
+        queues: [PlaybackQueue], bindings: [DisplayPlaybackBinding], in directory: PlaybackLibraryDirectory
+    ) throws {
+        try verifyPlaybackDirectory(directory)
         // Bindings first: a crash here leaves only the plan + legacy (or plan
         // alone), never a queues file that cannot be reconciled without it.
         try encoder.encode(bindings).write(to: displayPlaybackBindingsURL, options: .atomic)
+        try verifyPlaybackDirectory(directory)
         try encoder.encode(queues).write(to: playbackQueuesURL, options: .atomic)
     }
 
-    private func commitMigration(removingLegacy: Bool) throws {
-        try ensureLibraryDirectories()
+    private func commitMigration(removingLegacy: Bool, in directory: PlaybackLibraryDirectory?) throws {
+        let directory = try directory ?? PlaybackLibraryDirectory(at: libraryURL)
+        try verifyPlaybackDirectory(directory)
         let stamp = ISO8601DateFormatter().string(from: Date())
         try Data("migrated \(stamp)\n".utf8).write(to: migrationMarkerURL, options: .atomic)
         try? fileManager.removeItem(at: migrationPlanURL)
@@ -1303,6 +1499,9 @@ public final class WallpaperStore {
     }
 
     public func save(displayAssignments: [DisplayAssignment]) throws {
+        playbackPersistenceLock.lock()
+        defer { playbackPersistenceLock.unlock() }
+        try ensureQueuePersistenceAllowed()
         try ensureLibraryDirectories()
         let data = try encoder.encode(displayAssignments)
         try data.write(to: assignmentsURL, options: .atomic)
@@ -1317,6 +1516,9 @@ public final class WallpaperStore {
     }
 
     public func save(displayProfilesDocument: DisplayProfileDocument) throws {
+        playbackPersistenceLock.lock()
+        defer { playbackPersistenceLock.unlock() }
+        try ensureQueuePersistenceAllowed()
         try ensureLibraryDirectories()
         let data = try encoder.encode(displayProfilesDocument)
         try data.write(to: displayProfilesURL, options: .atomic)

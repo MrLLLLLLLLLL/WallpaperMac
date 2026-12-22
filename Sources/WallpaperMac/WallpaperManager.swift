@@ -76,6 +76,7 @@ final class WallpaperManager: ObservableObject {
     private var bindings: [String: DisplayPlaybackBinding] = [:]
     private weak var store: WallpaperStore?
     private var persistenceGate = LibraryPersistenceGate()
+    private var playbackLoadID: UUID?
     private var persistenceSession = UUID()
     private var diskWriter: LibrarySnapshotWriter?
     private var isDrainingLibrary = false
@@ -96,6 +97,11 @@ final class WallpaperManager: ObservableObject {
             onError: { [weak self] error in
                 Task { @MainActor [weak self] in
                     guard let self, self.persistenceSession == session else { return }
+                    if case WallpaperStoreError.queuePersistenceBlocked(let reason) = error {
+                        self.persistenceGate.recordLoadFailure(reason)
+                        self.queueLoadError = self.persistenceGate.loadError
+                        return
+                    }
                     self.queueSaveError = "保存播放状态失败：\(error.localizedDescription)"
                 }
             }
@@ -140,6 +146,15 @@ final class WallpaperManager: ObservableObject {
     }
 
     func configure(store: WallpaperStore, policy: PlaybackPolicy = PlaybackPolicy()) {
+        resetPlaybackRuntime()
+        showsHiddenWallpapers = false
+        installWriter()
+        self.store = store
+        self.playbackPolicy = policy
+        installPlaybackConfiguration(store.loadPlaybackQueueConfiguration())
+    }
+
+    private func resetPlaybackRuntime() {
         for displayID in Set(queueTimers.keys).union(hardDeadlineTimers.keys) {
             invalidateQueueTimers(for: displayID)
         }
@@ -147,18 +162,10 @@ final class WallpaperManager: ObservableObject {
         controllers.removeAll()
         currentSessions.removeAll()
         sessionDurations.removeAll()
-        displayProfiles = [:]
-        connectedIdentities = [:]
-        unmatchedLegacyAssignments = []
-        unmatchedLegacyBindings = []
-        showsHiddenWallpapers = false
+        connectedDisplays.removeAll()
+        queueItems.removeAll()
         didMigrateQueueSlots = false
         systemSuspendedDisplayIDs.removeAll()
-        installWriter()
-        self.store = store
-        self.playbackPolicy = policy
-        loadQueues()
-        loadAssignments()
     }
 
     func update(policy: PlaybackPolicy) {
@@ -651,10 +658,9 @@ final class WallpaperManager: ObservableObject {
     }
 
     func restoreAssignments(to displays: [DisplayService.Display], policy: PlaybackPolicy, items: [WallpaperItem]) {
-        // A crash between committing the main index and cleaning queue
-        // references can leave IDs that no longer exist. The index is the
-        // authority for existence; prune those dangling IDs before replaying.
-        pruneDanglingQueueMembers(knownItemIDs: Set(items.map(\.id)))
+        // The index can temporarily look empty, or be recovered from an
+        // older copy. Only an explicit deletion may remove queue members.
+        guard !items.isEmpty || !playbackQueues.contains(where: { !$0.wallpaperIDs.isEmpty }) else { return }
         reapply(to: displays, policy: policy, items: items)
     }
 
@@ -727,29 +733,6 @@ final class WallpaperManager: ObservableObject {
                   connectedDisplays[displayID] != nil else { continue }
             activateQueueSlot(for: displayID)
         }
-    }
-
-    private func pruneDanglingQueueMembers(knownItemIDs: Set<UUID>) {
-        var changed = false
-        for (queueID, queue) in queueLibrary {
-            let dangling = Set(queue.wallpaperIDs).subtracting(knownItemIDs)
-            guard !dangling.isEmpty else { continue }
-            var updated = queue
-            updated.removeWallpaperIDs(dangling)
-            queueLibrary[queueID] = updated
-            changed = true
-            for displayID in bindings.keys {
-                guard var binding = bindings[displayID],
-                      var state = binding.queueStates[queueID] else { continue }
-                state.normalize(for: updated)
-                binding.queueStates[queueID] = state
-                bindings[displayID] = binding
-            }
-        }
-        guard changed else { return }
-        publishQueueLibrary()
-        publishLegacyQueues()
-        persistQueues()
     }
 
     func queue(for displayID: String) -> DisplayPlaybackQueue? {
@@ -1032,6 +1015,12 @@ final class WallpaperManager: ObservableObject {
                 suspendPresentation(displayID: display.id)
                 return
             }
+            if !queue.wallpaperIDs.isEmpty {
+                // Assets on a disconnected volume can be temporarily
+                // unavailable. Keep the saved position and playback intent.
+                invalidateQueueTimers(for: display.id)
+                return
+            }
             state.isEnabled = false
             state.isPlaying = false
             state.currentIndex = 0
@@ -1261,29 +1250,20 @@ final class WallpaperManager: ObservableObject {
         playbackQueues.first(where: { $0.isDefault })?.id ?? PlaybackQueue.defaultQueue.id
     }
 
-    private func loadQueues() {
-        guard let store else {
-            playbackQueues = [.defaultQueue]
-            queueLibrary = [PlaybackQueue.defaultQueue.id: .defaultQueue]
-            bindings = [:]
-            displayQueues = [:]
-            persistenceGate.recordSuccessfulLoad()
-            queueLoadError = nil
-            queueSaveError = nil
-            return
-        }
-        let loadResult = store.loadPlaybackQueueConfiguration()
+    private func installPlaybackConfiguration(_ loadResult: PlaybackQueueLoadResult) {
+        persistenceGate.recordSuccessfulLoad()
         if let loadError = loadResult.loadError {
             persistenceGate.recordLoadFailure(loadError)
-        } else {
-            persistenceGate.recordSuccessfulLoad()
         }
+        playbackLoadID = loadResult.loadID
         queueLoadError = persistenceGate.loadError
         queueSaveError = nil
         playbackQueues = loadResult.queues
         queueLibrary = UniquedDictionary.build(loadResult.queues.map { ($0.id, $0) }, label: "playback queues")
         prepareDisplayProfiles(
-            legacyBindings: loadResult.loadError == nil ? loadResult.bindings : nil
+            existing: loadResult.profiles,
+            legacyAssignments: loadResult.assignments,
+            legacyBindings: loadResult.bindings
         )
         let profileBindings = displayProfiles.values.compactMap { profile -> DisplayPlaybackBinding? in
             guard let binding = profile.binding else { return nil }
@@ -1308,26 +1288,23 @@ final class WallpaperManager: ObservableObject {
         }
         publishQueueLibrary()
         publishLegacyQueues()
+        loadAssignments()
     }
 
     /// Creates or refreshes stable display profiles before assignments and
     /// bindings are loaded. Runtime `CGDirectDisplayID` values are never used
     /// as persisted keys.
-    private func prepareDisplayProfiles(legacyBindings: [DisplayPlaybackBinding]? = nil) {
-        guard let store else {
-            displayProfiles = [:]
-            unmatchedLegacyAssignments = []
-            unmatchedLegacyBindings = []
-            connectedIdentities = [:]
-            return
-        }
+    private func prepareDisplayProfiles(
+        existing: DisplayProfileDocument?,
+        legacyAssignments: [DisplayAssignment],
+        legacyBindings: [DisplayPlaybackBinding]
+    ) {
         let displays = currentDisplays()
         connectedIdentities = UniquedDictionary.build(
             displays.map { ($0.id, $0.identity) },
             label: "connected identities"
         )
         let now = Date()
-        let existing = (try? store.displayProfilesDocument()) ?? nil
 
         if let document = existing {
             // Import legacy files only when they are newer than the profile
@@ -1346,23 +1323,21 @@ final class WallpaperManager: ObservableObject {
             let merged = DisplayProfileMigrator.merge(
                 document: document,
                 identities: displays.map(\.identity),
-                legacyAssignments: (try? store.displayAssignments()) ?? [],
-                legacyBindings: legacyBindings ?? [],
+                legacyAssignments: legacyAssignments,
+                legacyBindings: legacyBindings,
                 overwriteAssignments: importAssignments,
                 overwriteBindings: importBindings,
                 now: now
             )
             applyDisplayProfileDocument(merged)
-            saveProfiles(store: store)
         } else {
             let migration = DisplayProfileMigrator.migrate(
-                legacyAssignments: (try? store.displayAssignments()) ?? [],
-                legacyBindings: legacyBindings ?? [],
+                legacyAssignments: legacyAssignments,
+                legacyBindings: legacyBindings,
                 identities: displays.map(\.identity),
                 now: now
             )
             applyDisplayProfileDocument(migration.document)
-            saveProfiles(store: store)
         }
     }
 
@@ -1431,16 +1406,6 @@ final class WallpaperManager: ObservableObject {
         )
     }
 
-    private func saveProfiles(store: WallpaperStore) {
-        let document = displayProfilesDocumentSnapshot()
-        do {
-            try store.save(displayProfilesDocument: document)
-        } catch {
-            queueSaveError = "保存显示器档案失败：\(error.localizedDescription)"
-            NSLog("WallpaperMac failed to save display profiles: \(error.localizedDescription)")
-        }
-    }
-
     private func legacyAssignmentSnapshot() -> [DisplayAssignment] {
         let connectedLegacyIDs = Set(
             connectedIdentities.values.map(DisplayProfileMigrator.legacyDisplayID(for:))
@@ -1487,15 +1452,39 @@ final class WallpaperManager: ObservableObject {
         return snapshot
     }
 
-    /// True while a corrupt queue/bindings file keeps queue writes disabled.
+    /// True while playback files cannot be safely read or saved.
     var isQueuePersistenceBlocked: Bool { persistenceGate.blocksPersistence }
+
+    func retrySavingPlaybackState() {
+        guard queueSaveError != nil else { return }
+        schedulePersistence()
+    }
+
+    func suspendPlaybackPersistence(reason: String) {
+        store?.suspendPlaybackPersistence(reason: reason)
+        persistenceGate.recordLoadFailure(reason)
+        queueLoadError = persistenceGate.loadError
+        for displayID in Set(queueTimers.keys).union(hardDeadlineTimers.keys) {
+            freezeQueueTimers(for: displayID)
+        }
+    }
 
     /// Re-reads the queue files after the user repairs/restores them.
     /// Returns true when persistence is available again.
     @discardableResult
     func retryLoadingQueues() -> Bool {
-        loadQueues()
-        return !persistenceGate.blocksPersistence
+        guard let store, !isDrainingLibrary else { return false }
+        let result = store.loadPlaybackQueueConfiguration()
+        if let error = result.loadError {
+            persistenceGate.recordSuccessfulLoad()
+            persistenceGate.recordLoadFailure(error)
+            queueLoadError = error
+            return false
+        }
+        resetPlaybackRuntime()
+        installWriter()
+        installPlaybackConfiguration(result)
+        return true
     }
 
     private func publishQueueLibrary() {
@@ -1613,33 +1602,22 @@ final class WallpaperManager: ObservableObject {
     /// persistAssignments call silently drop a pending persistQueues write.
     /// Latest-full-snapshot-wins keeps every domain durable and ordered.
     private func schedulePersistence() {
-        guard let store, let diskWriter else { return }
+        guard !persistenceGate.blocksPersistence, let loadID = playbackLoadID,
+              let store, let diskWriter else { return }
         guard !isDrainingLibrary else {
             needsSaveAfterDrain = true
             return
         }
         syncProfilesFromRuntime()
-        let blocked = persistenceGate.blocksPersistence
         let queues = playbackQueues
         let bindingsSnapshot = legacyBindingSnapshot()
         let assignmentsSnapshot = legacyAssignmentSnapshot()
         let profiles = displayProfilesDocumentSnapshot()
         diskWriter.schedule {
-            var failures: [String] = []
-            func attempt(_ name: String, _ write: () throws -> Void) {
-                do { try write() } catch { failures.append("\(name)：\(error.localizedDescription)") }
-            }
-            attempt("显示器档案") { try store.save(displayProfilesDocument: profiles) }
-            attempt("壁纸分配") { try store.save(displayAssignments: assignmentsSnapshot) }
-            if !blocked {
-                attempt("队列和绑定") {
-                    try store.save(playbackQueues: queues, displayPlaybackBindings: bindingsSnapshot)
-                }
-            }
-            if !failures.isEmpty {
-                throw NSError(domain: "WallpaperMac.PlaybackPersistence", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "、")])
-            }
+            try store.savePlaybackState(
+                loadID: loadID, queues: queues, bindings: bindingsSnapshot,
+                assignments: assignmentsSnapshot, profiles: profiles
+            )
         }
     }
 
@@ -1650,7 +1628,9 @@ final class WallpaperManager: ObservableObject {
         for id in Set(queueTimers.keys).union(hardDeadlineTimers.keys) {
             freezeQueueTimers(for: id)
         }
-        try await diskWriter?.flush()
+        if !persistenceGate.blocksPersistence {
+            try await diskWriter?.flush()
+        }
     }
 
     func resumeLibrary() {
@@ -2108,8 +2088,8 @@ final class WallpaperManager: ObservableObject {
     }
 
     private func handleScreenChange() {
-        guard let store, let items = try? store.items() else { return }
-        reapply(to: currentDisplays(), policy: playbackPolicy, items: items)
+        guard !persistenceGate.blocksPersistence, let store, let items = try? store.items() else { return }
+        restoreAssignments(to: currentDisplays(), policy: playbackPolicy, items: items)
     }
 
     private func currentDisplays() -> [DisplayService.Display] {

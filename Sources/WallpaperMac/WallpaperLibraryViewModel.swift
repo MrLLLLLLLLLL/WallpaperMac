@@ -99,6 +99,7 @@ final class LibraryViewModel: ObservableObject {
     private var settingsObserver: NSObjectProtocol?
     private var migrationRequestObserver: NSObjectProtocol?
     private var librarySelectionRequestObserver: NSObjectProtocol?
+    private var libraryVolumeObservers: [NSObjectProtocol] = []
     private var statusBarObservers: [NSObjectProtocol] = []
     private var observationCancellables = Set<AnyCancellable>()
     private let libraryAccess: WallpaperLibraryAccess
@@ -330,6 +331,25 @@ final class LibraryViewModel: ObservableObject {
                 self?.chooseExistingLibrary()
             }
         }
+        let volumeCenter = NSWorkspace.shared.notificationCenter
+        libraryVolumeObservers = [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification].map { name in
+            volumeCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                guard let volume = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isMigratingLibrary,
+                          self.libraryURL.standardizedFileURL.pathComponents.starts(
+                            with: volume.standardizedFileURL.pathComponents
+                          ) else { return }
+                    if name == NSWorkspace.didMountNotification {
+                        _ = self.libraryAccess.restore(defaultURL: Self.defaultLibraryURL, persistedPath: self.libraryURL.path)
+                        self.reload(afterLoad: self.restoreWallpaperAssignments)
+                    } else {
+                        self.libraryLoadTask?.cancel()
+                        self.wallpaperManager.suspendPlaybackPersistence(reason: "壁纸库所在的卷已断开，已暂停保存播放状态。")
+                    }
+                }
+            }
+        }
         let center = NotificationCenter.default
         statusBarObservers = [
             center.addObserver(forName: .wallpaperMacStatusTogglePlayback, object: nil, queue: .main) { [weak self] _ in
@@ -395,28 +415,28 @@ final class LibraryViewModel: ObservableObject {
     }
 
     private func refreshQueuePersistenceWarning() {
-        if let saveError = wallpaperManager.queueSaveError {
-            queuePersistenceWarning = saveError
-        } else if wallpaperManager.isQueuePersistenceBlocked {
+        if wallpaperManager.isQueuePersistenceBlocked {
             queuePersistenceWarning = wallpaperManager.queueLoadError
-                ?? "队列文件损坏，已暂停保存以保护原数据。"
+                ?? "无法确认播放状态，已暂停保存以保护原数据。"
         } else {
-            queuePersistenceWarning = nil
+            queuePersistenceWarning = wallpaperManager.queueSaveError
         }
     }
 
-    /// Re-reads queue files after the user repaired them and reports whether
-    /// persistence is available again. Only meaningful when writes are blocked
-    /// (load failure) — a save failure must NOT reload, or it would replace the
-    /// unsaved in-memory edits with the stale on-disk state.
+    /// Reloads a library with a failed read, or retries saving the current
+    /// in-memory state after a regular write failure.
     func retryQueuePersistence() {
-        guard wallpaperManager.isQueuePersistenceBlocked else { return }
-        let recovered = wallpaperManager.retryLoadingQueues()
-        refreshQueuePersistenceWarning()
-        if recovered {
-            showToast("队列已恢复保存。")
-        } else {
-            lastError = "队列文件仍然无法读取，请检查 playback-queues.json 与 display-playback-bindings.json 后再重试。"
+        guard !isMigratingLibrary else { return }
+        guard wallpaperManager.isQueuePersistenceBlocked else {
+            wallpaperManager.retrySavingPlaybackState()
+            return
+        }
+        reload { [weak self] in
+            guard let self else { return }
+            self.restoreWallpaperAssignments()
+            if !self.wallpaperManager.isQueuePersistenceBlocked {
+                self.showToast("播放状态已重新加载。")
+            }
         }
     }
 
@@ -450,6 +470,7 @@ final class LibraryViewModel: ObservableObject {
         if let librarySelectionRequestObserver {
             NotificationCenter.default.removeObserver(librarySelectionRequestObserver)
         }
+        libraryVolumeObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         statusBarObservers.forEach(NotificationCenter.default.removeObserver)
         metadataEnrichmentTask?.cancel()
         libraryLoadTask?.cancel()
@@ -484,7 +505,7 @@ final class LibraryViewModel: ObservableObject {
     func prepareLibrary() {
         do {
             if !FileManager.default.fileExists(atPath: libraryURL.path), !shouldCreateMissingLibraryDirectory {
-                lastError = "壁纸库目录不可用：\(libraryURL.path)。请重新选择壁纸库位置，原有壁纸记录不会被删除。"
+                lastError = "壁纸库目录不可用：\(libraryURL.path)。请确认存储设备已连接，再重试加载。"
                 return
             }
             try FileManager.default.createDirectory(at: libraryURL, withIntermediateDirectories: true)
@@ -561,6 +582,10 @@ final class LibraryViewModel: ObservableObject {
     /// prevents a later reload from cancelling the only task responsible for starting
     /// persisted display queues.
     private func restoreWallpaperAssignments() {
+        if wallpaperManager.isQueuePersistenceBlocked {
+            guard wallpaperManager.retryLoadingQueues() else { return }
+            hiddenPasswordIsSet = (try? store.hiddenWallpaperLock()) != nil
+        }
         wallpaperManager.restoreAssignments(
             to: displayService.displays,
             policy: playbackPolicy,
@@ -1424,6 +1449,10 @@ final class LibraryViewModel: ObservableObject {
 
     func migrateLibrary(to destination: URL) {
         guard !isMigratingLibrary else { return }
+        guard !wallpaperManager.isQueuePersistenceBlocked else {
+            lastError = "请先恢复壁纸库的播放状态，再迁移壁纸库。"
+            return
+        }
         let source = libraryURL.standardizedFileURL
         let destination = destination.standardizedFileURL
         guard !Self.isTemporaryLibraryURL(destination) else {

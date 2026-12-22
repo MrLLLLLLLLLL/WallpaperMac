@@ -36,7 +36,9 @@ public struct DisplayProfileDocument: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
-        self.profiles = try container.decodeIfPresent([DisplayProfile].self, forKey: .profiles) ?? []
+        // All written versions include the authoritative profiles array.
+        // A truncated object must not silently become an empty document.
+        self.profiles = try container.decode([DisplayProfile].self, forKey: .profiles)
         self.unmatchedLegacyAssignments =
             try container.decodeIfPresent([DisplayAssignment].self, forKey: .unmatchedLegacyAssignments) ?? []
         self.unmatchedLegacyBindings =

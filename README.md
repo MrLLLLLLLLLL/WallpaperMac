@@ -6,9 +6,9 @@
 
 WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支持**图片、视频、网页和 Wallpaper Engine 场景壁纸**。你可以直接浏览并下载 Steam 创意工坊的壁纸，为每块显示器设置独立的壁纸或自动轮播队列，还能让场景壁纸跟随鼠标产生 X-ray 透视和视差效果。
 
-**版本 0.3.11** · macOS 13 及以上 · 仅支持 Apple Silicon（M 系列芯片） · [MIT 许可](LICENSE)
+**版本 0.3.12** · macOS 13 及以上 · 仅支持 Apple Silicon（M 系列芯片） · [MIT 许可](LICENSE)
 
-**[官方网站](https://wallpapermac.mrleft-zjb.com)** · **[下载 DMG 安装包](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.11/WallpaperMac-v0.3.11-macOS.dmg)** · [发布页与校验文件](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11) · [更新记录](CHANGELOG.md)
+**[官方网站](https://wallpapermac.mrleft-zjb.com)** · **[下载 DMG 安装包](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.12/WallpaperMac-v0.3.12-macOS.dmg)** · [发布页与校验文件](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12) · [更新记录](CHANGELOG.md)
 
 ## 界面预览
 
@@ -39,7 +39,7 @@ WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支
 
 ### 使用 DMG 安装
 
-1. 点击上方链接下载 `WallpaperMac-v0.3.11-macOS.dmg`。
+1. 点击上方链接下载 `WallpaperMac-v0.3.12-macOS.dmg`。
 2. 打开 DMG，将 `WallpaperMac.app` 拖入 `Applications`（应用程序）文件夹。
 3. 从“应用程序”启动，按引导选择壁纸库位置即可开始使用。
 
@@ -48,10 +48,10 @@ WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支
 如需核对下载文件是否完整，可在“终端”中进入下载目录并运行：
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.11-macOS.dmg
+shasum -a 256 WallpaperMac-v0.3.12-macOS.dmg
 ```
 
-将输出结果与[发布页](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11)中 `WallpaperMac-v0.3.11-SHA256SUMS.txt` 的 DMG 一行对比即可。
+将输出结果与[发布页](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12)中 `WallpaperMac-v0.3.12-SHA256SUMS.txt` 的 DMG 一行对比即可。
 
 ### 从旧版本升级
 
@@ -119,6 +119,8 @@ shasum -a 256 WallpaperMac-v0.3.11-macOS.dmg
    - **转场效果**：立即切换、淡入淡出、向左/右滑入或缩放。
 4. 回到“壁纸库”或“显示器”工作区，将该队列应用到目标显示器即可开始轮播。
 
+外置壁纸库断开时，应用会暂停保存播放状态，重新挂载后尝试恢复。若仍提示文件异常，可检查库目录并点击「重试加载」。库中的 `playback-state.backup.json` 保留最近一次完整保存的队列、显示器绑定、壁纸分配和档案。
+
 ### 7. 整理壁纸库：分组、筛选与隐藏壁纸
 
 - **分组与“未分组”**：在侧栏“分组”旁点击 **“+”** 创建分组。未归入任何分组（或原分组已删除）的壁纸会自动出现在 **“未分组”** 中。通过右键菜单“移到分组”可将单张或批量选中的壁纸移入或移出分组。
@@ -132,7 +134,7 @@ shasum -a 256 WallpaperMac-v0.3.11-macOS.dmg
 - **可选的辅助功能增强**：如果希望精确识别“桌面空白处”的点击和拖动（避免遮挡 Finder 图标），可在“设置 → 交互 → 场景壁纸”或场景的“壁纸配置”中手动点击 **“申请授权…”**。
 - **跨屏与休眠**：鼠标移出某块显示器边缘时，旧屏的透视和按下状态会立即清除；鼠标停下且视差缓动结束后，静态场景会自动停帧以节省电量，移动鼠标即刻恢复。
 - **排查交互问题**：打开“设置 → 交互 → 场景壁纸”，底部的 **“鼠标自测”** 会实时显示全局坐标（以主屏左下角为原点，副屏坐标可能为负）。若坐标不动请检查监听状态；若坐标变化但画面无透视，通常是该场景未使用鼠标参数，部分 X-ray 壁纸也需要**按住鼠标左键拖动**才生效。
-- **音频响应**：macOS 14.2 及以上支持场景跟随系统音频变化。仅在支持的可见场景播放时才会请求“系统音频录制”权限，与辅助功能无关。
+- **音频响应**：macOS 14.2 及以上，在「设置 → 交互 → 场景壁纸 → 音频响应」申请权限。请在 macOS 的「屏幕与系统音频录制」中只允许系统音频。相同签名会记住应用内的开启选择，实际授权由 macOS 管理，也可随时在应用中关闭。
 
 ### 9. 锁屏壁纸同步
 
