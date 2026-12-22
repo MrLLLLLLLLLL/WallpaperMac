@@ -22,6 +22,8 @@ private final class Fixtures {
     var items: [UUID: WallpaperItem] = [:]
     var applied: [String: UUID] = [:]
     var isQueued = false
+    var showsHidden = false
+    var disconnected: Set<String> = []
     var webSnapshot: NSImage?
     var readsWeb = 0
     var refreshes = 0
@@ -56,6 +58,33 @@ private final class Fixtures {
         let file = videos.appendingPathComponent("\(UUID()).mov")
         try Data(contents.utf8).write(to: file)
         return file
+    }
+
+    func setSelections(_ slots: [URL?], shared: Bool = false) throws {
+        func entry(_ url: URL?) throws -> [String: Any] {
+            var choice: [String: Any] = ["Provider": "com.apple.wallpaper.choice.image"]
+            if let url {
+                let asset = url.deletingPathExtension().lastPathComponent
+                choice = ["Provider": "com.apple.wallpaper.choice.aerials",
+                          "Configuration": try PropertyListSerialization.data(fromPropertyList: ["assetID": asset], format: .binary, options: 0)]
+            }
+            return ["Desktop": ["Content": ["Choices": [choice]]]]
+        }
+        var index: [String: Any] = [:]
+        if shared {
+            index["AllSpacesAndDisplays"] = try entry(slots[0])
+        } else {
+            var records: [String: Any] = [:]
+            for (screen, slot) in zip(screens, slots) {
+                guard let uuid = screen.identity.uuid else { throw Failure("display needs a UUID") }
+                records[uuid] = try entry(slot)
+            }
+            index["Displays"] = records
+        }
+        let dir = support.appendingPathComponent("com.apple.wallpaper/Store")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: index, format: .binary, options: 0)
+        try data.write(to: dir.appendingPathComponent("Index.plist"), options: .atomic)
     }
 
     func wallpaper(_ name: String, color: NSColor, type: WallpaperType = .image) throws -> WallpaperItem {
@@ -124,10 +153,11 @@ private final class Fixtures {
         )
         service.configure(context: .init(
             item: { [weak self] in self?.items[$0] },
-            displays: { [weak self] in self?.screens ?? [] },
+            displays: { [weak self] in self?.screens.filter { self?.disconnected.contains($0.id) != true } ?? [] },
             applied: { [weak self] in self?.applied ?? [:] },
             fitMode: { .fill },
             isQueued: { [weak self] _ in self?.isQueued == true },
+            showsHidden: { [weak self] in self?.showsHidden == true },
             snapshot: { [weak self] _ in
                 self?.readsWeb += 1
                 return self?.webSnapshot
@@ -189,10 +219,11 @@ private func testAerial(_ f: Fixtures) async throws {
 
     let slot1 = try f.aerialSlot()
     let slot2 = try f.aerialSlot(contents: "second original")
+    try f.setSelections([slot1], shared: true)
     if f.screens.count > 1 { f.select(green, on: f.screens[1].id) }
     service.updatePreference()
     try await wait("main image not installed") { service.status?.contains("· red") == true }
-    try require(try String(contentsOf: slot1, encoding: .utf8) == "red" && String(contentsOf: slot2, encoding: .utf8) == "red", "main wallpaper is shared")
+    try require(try String(contentsOf: slot1, encoding: .utf8) == "red" && String(contentsOf: slot2, encoding: .utf8) == "second original", "only the shared Aerial may be replaced")
     try require(f.exports == ["red"] && f.refreshes == 1, "one install on enable")
 
     // Repeated notifications, second-display changes and metadata enrichment
@@ -213,7 +244,7 @@ private func testAerial(_ f: Fixtures) async throws {
     try require(f.exports == ["red", "blue", "green"] && f.refreshes == 2 && f.peakActive == 1, "coalesce then serialize")
     let work = f.root.appendingPathComponent("Work")
     try require(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty, "exports left temporary files")
-    try require(try FileManager.default.contentsOfDirectory(atPath: f.backup.path).count == 2, "backups grew with rotation")
+    try require(try FileManager.default.contentsOfDirectory(atPath: f.backup.path).count == 1, "backups grew with rotation")
 
     let web = try f.wallpaper("web", color: .orange, type: .web)
     f.select(web)
@@ -260,10 +291,194 @@ private func testAerial(_ f: Fixtures) async throws {
 }
 
 @MainActor
+private func testIndependentAerials(_ f: Fixtures) async throws {
+    let a = try f.aerialSlot(contents: "A")
+    let b = try f.aerialSlot(contents: "B")
+    let first = f.firstID
+    let second = f.screens[1].id
+    let red = try f.wallpaper("primary", color: .red)
+    let blue = try f.wallpaper("secondary", color: .blue)
+    let green = try f.wallpaper("next", color: .green)
+    let missing = f.root.appendingPathComponent("stale.png")
+    f.currentDesktop[second] = missing
+    f.applied = [first: red.id, second: blue.id]
+    f.isQueued = true
+    try f.setSelections([a, nil])
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: true))
+    let service = f.makeService(useAerial: true, installSpacing: .milliseconds(800))
+    func output(_ file: URL) throws -> String { try String(contentsOf: file, encoding: .utf8) }
+    try await wait("stale secondary prevented first screen sync") { try output(a) == red.name }
+    try require(service.setupNotice?.contains(f.screens[1].name) == true && service.setupNotice?.contains("旧锁屏图片") == true,
+                "missing legacy picture requires a named setup instruction even without a restore record")
+    try require(try output(b) == "B" && f.exports == [red.name] && f.desktops.isEmpty, "non-Aerial screen caused a stray write")
+    try f.setSelections([a, a])
+    service.updatePreference()
+    try require(service.setupNotice?.contains("共用") == true, "shared Aerial should explain why pictures must match")
+    f.currentDesktop[second] = f.original
+    try f.setSelections([a, b])
+    service.updatePreference()
+    try await wait("second monitor did not join") { try output(b) == blue.name }
+    try require(try output(a) == red.name && f.exports == [red.name, blue.name], "joining the second screen restarted the first")
+    try require(service.setupNotice == nil && service.lastError == nil, "setup guidance should clear on retry")
+    f.delays[green.id] = 0.6
+    f.select(green, on: second)
+    try await wait("second monitor export was starved") { f.exports.last == green.name }
+    f.select(blue, on: first)
+    for _ in 0..<10 { f.announce(blue, display: first) }
+    try await wait("independent rotations failed") { try output(a) == blue.name && output(b) == green.name }
+    try require(f.exports == [red.name, blue.name, green.name, blue.name] && f.peakActive == 1, "cross-display cancellation or concurrent encoding")
+    f.disconnected.insert(second)
+    service.synchronizeAll()
+    try require(try output(a) == blue.name && output(b) == "B", "detaching the secondary should only restore its movie")
+    f.disconnected.remove(second)
+    f.select(red, on: second)
+    try await wait("secondary didn't rejoin after reconnect") { try output(b) == red.name }
+    try f.setSelections([b, a])
+    service.synchronizeAll()
+    try await wait("changed Aerial ownership did not remap both displays") { try output(a) == red.name && output(b) == blue.name }
+    try require(f.desktops.isEmpty, "modern multi-display sync generated static wallpapers")
+    service.restoreOriginalWallpapers()
+    try require(try output(a) == "A" && output(b) == "B", "each slot must recover its own original")
+}
+
+@MainActor
+private func testHiddenQueues(_ f: Fixtures) async throws {
+    let first = f.firstID
+    let second = f.screens[1].id
+    let a = try f.aerialSlot(contents: "A")
+    let b = try f.aerialSlot(contents: "B")
+    try f.setSelections([a, b])
+    let red = try f.wallpaper("open-red", color: .red)
+    let blue = try f.wallpaper("open-blue", color: .blue)
+    let x = try f.wallpaper("private-a", color: .orange)
+    let y = try f.wallpaper("private-b", color: .purple)
+    let z = try f.wallpaper("private-c", color: .gray)
+    for id in [x.id, y.id, z.id] { f.items[id]?.isHidden = true }
+    func output(_ file: URL) throws -> String { try String(contentsOf: file, encoding: .utf8) }
+    f.isQueued = true
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: true))
+    f.applied = [first: red.id, second: blue.id]
+    let service = f.makeService(useAerial: true, installSpacing: .milliseconds(650))
+    try await wait("two public playlists did not render") { try output(a) == red.name && output(b) == blue.name }
+    try require(f.refreshes == 1, "two screens must coalesce system refreshes")
+    f.showsHidden = true
+    f.applied = [first: x.id, second: y.id]
+    service.synchronizeAll()
+    try require(service.status?.contains("保留上次公开画面") == true && service.status?.contains("等待应用") == false, "opt-out should clearly explain privacy")
+    try await Task.sleep(for: .milliseconds(700))
+    try require(try output(a) == red.name && output(b) == blue.name && f.exports.count == 2, "unlocking alone disclosed private media")
+    f.defaults.set(true, forKey: SettingsKey.lockScreenIncludeHidden)
+    service.updatePreference()
+    try await wait("unlocked hidden queues did not render after consent") { try output(a) == x.name && output(b) == y.name }
+    try require(service.status?.contains("private") == false && service.status?.contains("隐藏壁纸") == true, "do not publish private titles")
+    f.delays[z.id] = 0.7
+    f.select(z, on: second)
+    try await wait("secondary hidden rotation did not start") { f.exports.last == z.name }
+    f.showsHidden = false
+    service.synchronizeAll()
+    try require(try output(a) == "A" && output(b) == "B", "relocking did not immediately withdraw every private frame")
+    try await Task.sleep(for: .milliseconds(850))
+    try require(try output(a) == "A" && output(b) == "B", "stale private export replaced a restored slot")
+    f.applied = [first: red.id, second: blue.id]
+    service.synchronizeAll()
+    try await wait("public playback failed to return after relock") { try output(a) == red.name && output(b) == blue.name }
+    f.showsHidden = true
+    f.applied = [first: x.id, second: y.id]
+    service.synchronizeAll()
+    try await wait("opt-in was lost across visibility changes") { try output(a) == x.name && output(b) == y.name }
+    f.defaults.set(false, forKey: SettingsKey.lockScreenIncludeHidden)
+    service.updatePreference()
+    try require(try output(a) == "A" && output(b) == "B", "revoking permission kept private media installed")
+    try require(try FileManager.default.contentsOfDirectory(atPath: f.backup.path).isEmpty, "withdrawal left stale backups")
+    service.restoreOriginalWallpapers()
+}
+
+@MainActor
+private func testIndependentLegacy(_ f: Fixtures) async throws {
+    let first = f.firstID
+    let second = f.screens[1].id
+    let red = try f.wallpaper("red", color: .red)
+    let blue = try f.wallpaper("blue", color: .blue)
+    f.isQueued = true
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: false))
+    f.applied = [first: red.id]
+    let service = f.makeService(useAerial: false)
+    try await wait("legacy primary only") { f.desktops.count == 1 }
+    let redFile = f.currentDesktop[first]!
+    try require(f.currentDesktop[second] == f.original, "idle secondary was overwritten")
+    f.date.addTimeInterval(60)
+    f.select(blue, on: second)
+    try await wait("secondary blocked by primary queue cooldown") { f.desktops.count == 2 }
+    let blueFile = f.currentDesktop[second]!
+    try require(redFile != blueFile && blueFile != f.original, "two screens should have different stills")
+    f.date.addTimeInterval(6 * 60 * 60 - 60)
+    f.applied = [first: blue.id, second: red.id]
+    service.synchronizeAll()
+    try await wait("independent cooldown did not expire") { f.desktops.count == 3 }
+    try require(f.currentDesktop[first] == blueFile && f.currentDesktop[second] == blueFile, "one screen should still be cooling down")
+    try require(FileManager.default.fileExists(atPath: blueFile.path), "shared snapshot deleted while still referenced")
+    f.date.addTimeInterval(61)
+    service.synchronizeAll()
+    try await wait("secondary legacy cadence did not expire") { f.desktops.count == 4 }
+    try require(f.currentDesktop[second] == redFile && f.currentDesktop[first] == blueFile, "secondary did not resume independently")
+    try require((f.defaults.dictionary(forKey: SettingsKey.lockScreenLastQueueWrites) as? [String: Date])?.count == 2,
+                "per-display legacy queue cooldowns must persist")
+    service.restoreOriginalWallpapers()
+    try require(f.currentDesktop.values.allSatisfy { $0 == f.original }, "failed to restore original legacy desktops")
+}
+
+@MainActor
+private func testIndependentRecovery(_ f: Fixtures) async throws {
+    let lost = try f.aerialSlot(contents: "lost original")
+    let working = try f.aerialSlot(contents: "secondary original")
+    try f.setSelections([lost, working])
+    let interrupted = AerialSlotStore(videos: f.videos, backups: f.backup)
+    try interrupted.install(f.original)
+    try FileManager.default.removeItem(at: lost)
+    let item = try f.wallpaper("secondary", color: .orange)
+    f.applied = [f.firstID: item.id, f.screens[1].id: item.id]
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: true))
+    let service = f.makeService(useAerial: true)
+    try await wait("failed recovery blocked an unrelated display") {
+        (try? String(contentsOf: working, encoding: .utf8)) == item.name
+    }
+    try require(service.lastError != nil && f.exports == [item.name], "the missing movie must be reported and skipped")
+    service.restoreOriginalWallpapers()
+    try require(try String(contentsOf: working, encoding: .utf8) == "secondary original", "secondary recovery failed")
+    try require(try String(contentsOf: f.backup.appendingPathComponent(lost.lastPathComponent), encoding: .utf8) == "lost original",
+                "unresolved backup was removed")
+    try require(!FileManager.default.fileExists(atPath: lost.path), "external removal was reversed")
+}
+
+@MainActor
+private func testLegacyHiddenRecovery(_ f: Fixtures) async throws {
+    let item = try f.wallpaper("secret", color: .green)
+    f.items[item.id]?.isHidden = true
+    f.showsHidden = true
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: false))
+    f.defaults.set(true, forKey: SettingsKey.lockScreenIncludeHidden)
+    f.applied = [f.firstID: item.id]
+    f.currentDesktop[f.firstID] = f.support.appendingPathComponent("missing-original.jpg")
+    let service = f.makeService(useAerial: false)
+    try await wait("private still attempted without a safe original") { service.lastError?.contains("原桌面图片不可用") == true }
+    try require(f.desktops.isEmpty && service.lastError?.contains(item.name) == false, "private information leaked")
+    f.currentDesktop[f.firstID] = f.original
+    service.updatePreference()
+    try await wait("private still wasn't applied after fixing the original") { f.desktops.count == 1 }
+    let still = f.currentDesktop[f.firstID]!
+    f.showsHidden = false
+    service.synchronizeAll()
+    try require(f.currentDesktop[f.firstID] == f.original && !FileManager.default.fileExists(atPath: still.path),
+                "private still retained after relock")
+    service.restoreOriginalWallpapers()
+}
+
+@MainActor
 private func testStaleDesktopHistory(_ f: Fixtures) async throws {
     let fm = FileManager.default
     let wallpaper = try f.wallpaper("current", color: .green)
     let slot = try f.aerialSlot()
+    try f.setSelections([slot], shared: true)
     var synced: [String: String] = [:]
     var originals: [String: String] = [:]
     for display in f.screens {
@@ -350,12 +565,12 @@ private func testLegacy(_ f: Fixtures) async throws {
 private func testLegacyFailures(_ f: Fixtures) async throws {
     let red = try f.wallpaper("red", color: .red)
     f.isQueued = true
-    f.select(red)
+    for display in f.screens { f.select(red, on: display.id) }
     f.deniedDisplays = Set(f.screens.map(\.id))
     f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: false))
     let service = f.makeService(useAerial: false)
     try await wait("write failure didn't reach settings") { service.lastError?.contains("display write rejected") == true }
-    try require(service.status == nil && f.desktops.isEmpty, "failed write was presented as a success")
+    try await wait("failed write was presented as a success") { service.status == nil && f.desktops.isEmpty }
     try require(f.defaults.object(forKey: SettingsKey.lockScreenLastLegacyQueueWrite) == nil, "failed write charged cooldown")
     try require((f.defaults.dictionary(forKey: SettingsKey.lastSyncedDesktopImages) ?? [:]).isEmpty, "failed write left a journal")
     let stillDirectory = f.root.appendingPathComponent("Stills")
@@ -364,12 +579,12 @@ private func testLegacyFailures(_ f: Fixtures) async throws {
         f.deniedDisplays = [f.firstID]
         service.updatePreference()
         try await wait("partial failure wasn't reported") { service.lastError != nil && !f.desktops.isEmpty }
-        try require(service.status == nil && f.desktops.count == f.screens.count - 1, "reported a partial commit as successful")
+        try require(service.status?.contains("· red") == true && f.desktops.count == f.screens.count - 1, "partial success must be displayed separately")
         for _ in 0..<5 { service.synchronizeAll() }
     }
     f.deniedDisplays = []
     service.updatePreference()
-    try await wait("manual retry was blocked") { service.status?.contains("· red") == true }
+    try await wait("manual retry was blocked") { service.status?.contains("· red") == true && f.desktops.count == f.screens.count }
     try require(f.desktops.count == f.screens.count && service.lastError == nil, "successful screens were updated twice")
     f.deniedDisplays = [f.firstID]
     f.defaults.set(false, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: false))
@@ -435,6 +650,56 @@ private func testSceneMovie(_ root: URL) async throws {
     try require(try FileManager.default.contentsOfDirectory(atPath: source.path).count == 2, "scene project accumulated caches")
 }
 
+/// Real video and Scene paths from the preceding AVFoundation/Metal probes.
+/// A successful in-memory route is insufficient: decode the installed movies.
+@MainActor
+private func testEncodedAerials(_ f: Fixtures, movie: URL, scene: URL) async throws {
+    let a = try f.aerialSlot(contents: "A")
+    let b = try f.aerialSlot(contents: "B")
+    try f.setSelections([a, b])
+    var red = WallpaperItem(name: "private-video", type: .video, sourceURL: movie, storageMode: .externalReference)
+    var green = WallpaperItem(name: "private-scene", type: .scene, sourceURL: scene, storageMode: .externalReference)
+    red.isHidden = true
+    green.isHidden = true
+    f.items = [red.id: red, green.id: green]
+    f.applied = [f.firstID: red.id, f.screens[1].id: green.id]
+    f.showsHidden = true
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: true))
+    f.defaults.set(true, forKey: SettingsKey.lockScreenIncludeHidden)
+    let service = LockScreenWallpaperService(
+        defaults: f.defaults, support: f.support, refreshAerial: { f.refreshes += 1 }, useAerial: true,
+        desktopAccess: .init(get: { _ in f.original }, options: { _ in [:] },
+                             set: { _, _, _ in throw Failure("unexpected desktop write") })
+    )
+    service.configure(context: .init(
+        item: { f.items[$0] }, displays: { f.screens }, applied: { f.applied }, fitMode: { .fill },
+        isQueued: { _ in true }, showsHidden: { f.showsHidden }, snapshot: { _ in nil }
+    ))
+    defer { service.restoreOriginalWallpapers() }
+    try await wait("real dual-display encode timed out", seconds: 75) {
+        if let error = service.lastError { throw Failure(error) }
+        return f.refreshes == 1
+    }
+    let size = CGSize(width: 160, height: 90)
+    for (file, expectsRed) in [(a, true), (b, false)] {
+        let image = try await LockScreenMedia.videoFrame(file, size: size)
+        guard let color = NSBitmapImageRep(cgImage: image).colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.deviceRGB) else {
+            throw Failure("installed frame cannot be sampled")
+        }
+        try require(expectsRed ? color.redComponent > 0.7 && color.greenComponent < 0.3
+                              : color.greenComponent > 0.7 && color.redComponent < 0.3,
+                    "display received the wrong movie")
+        let audio = try await AVURLAsset(url: file).loadTracks(withMediaType: .audio)
+        try require(audio.isEmpty, "installed lock screen movie contains audio")
+    }
+    f.showsHidden = false
+    service.synchronizeAll()
+    try require(try Data(contentsOf: a) == Data("A".utf8) && Data(contentsOf: b) == Data("B".utf8),
+                "relock left private movies during the 30-second cooldown")
+    try require(try FileManager.default.contentsOfDirectory(atPath: f.root.appendingPathComponent("Work").path).isEmpty,
+                "real dual export left scratch files")
+}
+
 @main
 struct RunLockScreenProbe {
     @MainActor static func main() async {
@@ -456,16 +721,36 @@ struct RunLockScreenProbe {
         try require(!screens.isEmpty, "requires macOS GUI session")
         try await testAerial(Fixtures(root: root.appendingPathComponent("aerial"), screens: screens))
         print("AERIAL DEDUP, QUEUE, MIGRATION, WEB READY AND RESTORE PASSED (\(screens.count) displays)")
+        if screens.count >= 2 {
+            let pair = Array(screens.prefix(2))
+            try await testIndependentAerials(Fixtures(root: root.appendingPathComponent("multi"), screens: pair))
+            print("INDEPENDENT AERIALS, STALE SECONDARY, SHARED SLOT, RECONNECT AND REMAPPING PASSED")
+            try await testIndependentRecovery(Fixtures(root: root.appendingPathComponent("crash"), screens: pair))
+            print("SECONDARY RECOVERED DESPITE MISSING PRIMARY AFTER CRASH")
+            try await testHiddenQueues(Fixtures(root: root.appendingPathComponent("hidden"), screens: pair))
+            print("HIDDEN QUEUES, OPT-IN, RELOCK, CANCELLATION AND REVOCATION PASSED")
+            try await testIndependentLegacy(Fixtures(root: root.appendingPathComponent("stills"), screens: pair))
+            print("INDEPENDENT LEGACY ROTATION AND COOLDOWNS PASSED")
+        }
         try await testStaleDesktopHistory(Fixtures(root: root.appendingPathComponent("migration"), screens: screens))
         print("MISSING ORIGINAL, MANUAL DESKTOP CHANGE AND STALE SECONDARY RECORD PASSED")
         try await testLegacy(Fixtures(root: root.appendingPathComponent("legacy"), screens: screens))
         print("LEGACY STORAGE LIMIT, OVERRIDE REMOVAL, QUEUE CADENCE AND RESTORE PASSED")
+        try await testLegacyHiddenRecovery(Fixtures(root: root.appendingPathComponent("legacy-hidden"), screens: screens))
+        print("LEGACY HIDDEN WALLPAPER PROTECTION AND WITHDRAWAL PASSED")
         try await testLegacyFailures(Fixtures(root: root.appendingPathComponent("errors"), screens: screens))
         print("LEGACY WRITE FAILURE, PARTIAL RETRY AND RESTORATION RETRY PASSED")
         try await testRealMovie(root.appendingPathComponent("movies"))
         print("REAL AVFOUNDATION SILENT LOOP ENCODE, DECODE AND EXPORT PASSED")
         try await testSceneMovie(root.appendingPathComponent("scene"))
         print("METAL SCENE FRAME AND SILENT MOVIE PASSED")
+        if screens.count >= 2 {
+            try await testEncodedAerials(
+                Fixtures(root: root.appendingPathComponent("encoded"), screens: Array(screens.prefix(2))),
+                movie: root.appendingPathComponent("movies/silent.mov"), scene: root.appendingPathComponent("scene/source")
+            )
+            print("TWO DISTINCT REAL VIDEO AND SCENE FRAMES, SILENT AUDIO AND IMMEDIATE RELOCK PASSED")
+        }
         print("LOCK_SCREEN_RUNTIME_TEST_PASSED")
     }
 }

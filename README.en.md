@@ -6,9 +6,9 @@
 
 WallpaperMac is a native macOS live wallpaper engine and library manager for **images, videos, web pages, and Wallpaper Engine scenes**. Browse and download Steam Workshop wallpapers, assign independent wallpapers or rotating playlists to each display, and bring scenes to life with mouse-driven X-ray reveals and parallax.
 
-**Version 0.3.10** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
+**Version 0.3.11** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
 
-**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.10/WallpaperMac-v0.3.10-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.10) · [Changelog](CHANGELOG.md)
+**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.11/WallpaperMac-v0.3.11-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11) · [Changelog](CHANGELOG.md)
 
 ## Screenshots
 
@@ -39,16 +39,16 @@ WallpaperMac is a native macOS live wallpaper engine and library manager for **i
 
 ### Install from DMG
 
-1. Download `WallpaperMac-v0.3.10-macOS.dmg` using the link above.
+1. Download `WallpaperMac-v0.3.11-macOS.dmg` using the link above.
 2. Open the DMG and drag `WallpaperMac.app` into `Applications`.
 3. Launch it from Applications and follow the onboarding prompt to choose a library folder.
 
 > **First launch**: The app is ad-hoc signed and is not notarized with an Apple Developer ID. Download only from this project's release page. If macOS says the developer cannot be verified, confirm the download source and choose "Open Anyway" in **System Settings → Privacy & Security**.
 
-To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.10-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.10):
+To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.11-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11):
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.10-macOS.dmg
+shasum -a 256 WallpaperMac-v0.3.11-macOS.dmg
 ```
 
 ### Upgrading from an older version
@@ -134,15 +134,17 @@ You can choose between two storage modes (default: **Copy to App Library**):
 
 ### 9. Lock screen sync
 
-Turn on **Sync Current Wallpaper to Lock Screen** under **Settings → Interaction → Lock Screen Wallpaper**. It is off by default. All screens share the main display's wallpaper or the first other applied wallpaper. Hidden wallpapers are excluded. Older per-wallpaper overrides are ignored but not automatically deleted.
+Turn on **Sync Current Wallpaper to Lock Screen** under **Settings → Interaction → Lock Screen Wallpaper**. It is off by default. Each display follows its own active wallpaper or queue. Settings shows the sync status for each display. Older per-wallpaper overrides are ignored but not automatically deleted.
 
-- **macOS 26 or newer** uses [LiveWallpaper's Apple Aerial strategy](https://github.com/NOOB-3301/LiveWallpaper/blob/566acde/Sources/PaperFlowService/LockScreen.swift). Open Wallpaper settings, download and select an Aerial and enable **Show as screen saver**. Videos are muted, scenes become short loops, and images and web snapshots stay still. Rapid changes keep only the latest request, with at least 30 seconds between installs. If no Aerial is available, the app shows instructions and leaves desktop images alone.
+- **macOS 26 or newer** uses [LiveWallpaper's Apple Aerial strategy](https://github.com/NOOB-3301/LiveWallpaper/blob/566acde/Sources/PaperFlowService/LockScreen.swift). Open Wallpaper settings, download and select an Aerial and enable **Show as screen saver**. Videos are muted, scenes become short loops, and images and web snapshots stay still. Each display keeps its latest request, with at least 30 seconds between installs. If no Aerial is available, the app shows instructions and leaves desktop images alone.
+- **Independent displays** require different Aerials. Turn off **Show on all Spaces** in [Wallpaper settings](https://support.apple.com/guide/mac-help/mchlp1103/mac), select a different fixed Aerial for each display, wait for downloads to finish and click **Retry** in WallpaperMac. Displays that share an Aerial show the same picture, with priority given to the main display.
+- **Sync Hidden Wallpapers** is off by default. Unlock hidden mode in the library and confirm this option separately in lock screen settings. Each time you unlock hidden mode, anyone looking at the lock screen may see those wallpapers. Leaving hidden mode or revoking consent cancels pending private exports and attempts to restore the originals. macOS may retain cached images.
 - **Upgrading from still sync to Aerials** requires a new confirmation. If the previous desktop image is unavailable, select an Aerial for each affected display, return to WallpaperMac, click **Retry** and enable sync. The app keeps any snapshot still in use until you change that wallpaper.
-- **Older macOS**: Uses a still. Identical frames reuse the same file, queue updates are limited to once every six hours, and new stills stop when the readable macOS image cache reaches 1 GiB. Desktop rotation is not affected.
-- **Measure Storage** shows the size and file count of the shared macOS image cache and WallpaperMac’s lock screen files separately.
+- **Older macOS**: Uses a still. Identical frames reuse the same file, queue updates are limited to once every six hours per display, and new stills stop when the readable macOS image cache reaches 1 GiB. Desktop rotation is not affected.
+- **Measure Storage** shows the size and file count of the shared macOS image cache and WallpaperMac’s lock screen files separately. Click **Open in Finder** on either row to open its folder, or hover over the button to see the full path.
 - **Clean Lock Screen Cache…** previews the estimated count and size of old BMP images. The shared cache can include images from other apps. After confirmation, WallpaperMac moves eligible images to the Trash. It keeps recognizable current images, files used within the last hour and the three newest images per resolution. The database, original wallpapers and Aerial backups stay intact. Check your desktop and lock screen before deleting those images from the Trash to reclaim space. macOS may rebuild some cached images.
 
-> **Scope**: Aerial sync backs up and temporarily replaces the current user's downloaded Aerial videos. The desktop and screen saver may show the same wallpaper. Turning sync off or quitting normally restores the originals when possible. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` before restoration completes. FileVault and the pre-boot login screen aren't changed. Web snapshots can contain private content.
+> **Scope**: Aerial sync backs up and temporarily replaces the downloaded Aerial videos selected by your displays. The desktop and screen saver may show the same wallpaper. Turning sync off or quitting normally restores the originals when possible. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` before restoration completes. FileVault and the pre-boot login screen aren't changed. Web snapshots can contain private content.
 
 ### 10. Menu bar & automatic updates
 

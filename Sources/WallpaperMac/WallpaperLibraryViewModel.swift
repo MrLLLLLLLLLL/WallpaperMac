@@ -386,6 +386,7 @@ final class LibraryViewModel: ObservableObject {
                 isQueued: { [weak self] id in
                     self?.wallpaperManager.displayAssignments.first(where: { $0.id == id })?.presentationSource == .queue
                 },
+                showsHidden: { [weak self] in self?.showsHiddenWallpapers == true },
                 snapshot: { [weak self] displayID in
                     try await self?.wallpaperManager.lockScreenSnapshot(for: displayID)
                 }
@@ -1274,6 +1275,7 @@ final class LibraryViewModel: ObservableObject {
         activeToastID = nil
         lastError = nil
         showsHiddenWallpapers = false
+        LockScreenWallpaperService.shared.synchronizeAll()
         hiddenPasswordIsSet = false
         hiddenAuthRequest = nil
         hiddenAuthError = nil
@@ -1709,6 +1711,7 @@ final class LibraryViewModel: ObservableObject {
         case .enableVisibility:
             showsHiddenWallpapers = true
             wallpaperManager.setShowsHiddenWallpapers(true, policy: playbackPolicy, items: wallpapers)
+            LockScreenWallpaperService.shared.synchronizeAll()
             refreshVisibleWallpapers()
         case .hide(let ids):
             persistHidden(true, for: ids)
@@ -1766,8 +1769,7 @@ final class LibraryViewModel: ObservableObject {
                 )
                 self.pruneHiddenSelection()
             }
-            // An unlocked library may still display a newly hidden item.
-            // The lock screen must stop showing it immediately either way.
+            // Re-evaluate consent even when the applied ID did not change.
             LockScreenWallpaperService.shared.synchronizeAll()
             self.showToast(isHidden ? "已隐藏 \(updated.count) 项" : "已取消隐藏 \(updated.count) 项")
         }

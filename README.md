@@ -6,9 +6,9 @@
 
 WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支持**图片、视频、网页和 Wallpaper Engine 场景壁纸**。你可以直接浏览并下载 Steam 创意工坊的壁纸，为每块显示器设置独立的壁纸或自动轮播队列，还能让场景壁纸跟随鼠标产生 X-ray 透视和视差效果。
 
-**版本 0.3.10** · macOS 13 及以上 · 仅支持 Apple Silicon（M 系列芯片） · [MIT 许可](LICENSE)
+**版本 0.3.11** · macOS 13 及以上 · 仅支持 Apple Silicon（M 系列芯片） · [MIT 许可](LICENSE)
 
-**[官方网站](https://wallpapermac.mrleft-zjb.com)** · **[下载 DMG 安装包](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.10/WallpaperMac-v0.3.10-macOS.dmg)** · [发布页与校验文件](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.10) · [更新记录](CHANGELOG.md)
+**[官方网站](https://wallpapermac.mrleft-zjb.com)** · **[下载 DMG 安装包](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.11/WallpaperMac-v0.3.11-macOS.dmg)** · [发布页与校验文件](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11) · [更新记录](CHANGELOG.md)
 
 ## 界面预览
 
@@ -39,7 +39,7 @@ WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支
 
 ### 使用 DMG 安装
 
-1. 点击上方链接下载 `WallpaperMac-v0.3.10-macOS.dmg`。
+1. 点击上方链接下载 `WallpaperMac-v0.3.11-macOS.dmg`。
 2. 打开 DMG，将 `WallpaperMac.app` 拖入 `Applications`（应用程序）文件夹。
 3. 从“应用程序”启动，按引导选择壁纸库位置即可开始使用。
 
@@ -48,10 +48,10 @@ WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支
 如需核对下载文件是否完整，可在“终端”中进入下载目录并运行：
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.10-macOS.dmg
+shasum -a 256 WallpaperMac-v0.3.11-macOS.dmg
 ```
 
-将输出结果与[发布页](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.10)中 `WallpaperMac-v0.3.10-SHA256SUMS.txt` 的 DMG 一行对比即可。
+将输出结果与[发布页](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.11)中 `WallpaperMac-v0.3.11-SHA256SUMS.txt` 的 DMG 一行对比即可。
 
 ### 从旧版本升级
 
@@ -136,15 +136,17 @@ shasum -a 256 WallpaperMac-v0.3.10-macOS.dmg
 
 ### 9. 锁屏壁纸同步
 
-在 **“设置 → 交互 → 锁屏壁纸”** 打开 **“同步当前壁纸到锁屏”**（默认关闭）。所有屏幕共享主显示器的当前壁纸；主屏未应用时使用其他屏幕上的壁纸。隐藏壁纸不会同步，旧版的单张锁屏覆盖图不再使用，也不会自动删除。
+在 **“设置 → 交互 → 锁屏壁纸”** 打开 **“同步当前壁纸到锁屏”**（默认关闭）。每块显示器跟随自己正在播放的壁纸或队列，设置页会分别显示同步状态。旧版的单张锁屏覆盖图不再使用，也不会自动删除。
 
-- **macOS 26 及以上**采用 [LiveWallpaper 的 Apple 航拍视频方案](https://github.com/NOOB-3301/LiveWallpaper/blob/566acde/Sources/PaperFlowService/LockScreen.swift)。点“打开系统墙纸设置”，下载并选用一款航拍墙纸，开启“显示为屏幕保护程序”。视频静音播放，场景录成短循环，图片和网页快照保持静止。连续切换时只处理最新请求，两次写入至少间隔 30 秒。未下载航拍时会提示，不会切换到静态图片方案。
+- **macOS 26 及以上**采用 [LiveWallpaper 的 Apple 航拍视频方案](https://github.com/NOOB-3301/LiveWallpaper/blob/566acde/Sources/PaperFlowService/LockScreen.swift)。点“打开系统墙纸设置”，下载并选用一款固定的航拍墙纸，开启“显示为屏幕保护程序”。视频静音播放，场景录成短循环，图片和网页快照保持静止。每块屏幕连续切换时只处理最新请求，两次写入至少间隔 30 秒。未下载航拍时会提示，不会切换到静态图片方案。
+- **多屏独立同步**需要在[系统墙纸设置](https://support.apple.com/zh-cn/guide/mac-help/mchlp1103/26/mac/26)中关闭“在所有空间中显示”，为每块屏幕选择不同的航拍，等下载完成后回到应用点“重试”。共用同一段航拍的屏幕只能显示同一画面，优先使用主屏的壁纸。
+- **同步隐藏壁纸**默认关闭。在壁纸库解锁隐藏模式后，可在锁屏设置中单独确认开启。此后每次解锁隐藏模式时，隐藏壁纸也会参与同步，任何人都可能在锁屏上看到。退出隐藏模式或撤销授权时，应用会取消待处理的隐藏画面并尝试恢复原件。系统可能留有缓存。
 - **从旧版静态同步升级到航拍**需要重新确认。若提示原桌面图片不可用，请先为受影响的屏幕选用航拍墙纸，返回应用点“重试”，再开启同步。仍在使用的快照会保留到换图后。
-- **较旧的 macOS**：同步静态画面。同一画面复用文件，轮播最多每 6 小时更新一次；若可读取的系统图片缓存达到 1 GiB，暂停生成新静态画面。不会改变桌面轮播速度。
-- 点击**“统计占用”**可分别查看 macOS 系统图片缓存与 WallpaperMac 锁屏文件的大小和数量。
+- **较旧的 macOS**：同步静态画面。同一画面复用文件，每块屏幕的轮播最多每 6 小时更新一次。若可读取的系统图片缓存达到 1 GiB，暂停生成新静态画面。不会改变桌面轮播速度。
+- 点击**“统计占用”**可分别查看 macOS 系统图片缓存与 WallpaperMac 锁屏文件的大小和数量。点击各行右侧的**“在访达中打开”**可进入对应文件夹，鼠标悬停在按钮上可查看完整路径。
 - 点击**“清理锁屏缓存…”**会先显示预计可清理的图片数量和大小。系统缓存由所有墙纸共享，可能包含其他应用生成的图片。确认后只把符合条件的旧 BMP 移到废纸篓，保留可识别的当前画面、最近一小时使用过的图片和每种分辨率最新的 3 张。清理不会改动数据库、壁纸原文件或航拍备份。确认桌面和锁屏正常后，可从废纸篓中删除这些图片以释放空间。系统可能重新生成部分缓存。
 
-> **影响范围**：航拍同步会备份并临时替换当前用户已下载的 Apple 航拍视频，桌面和屏幕保护程序也可能显示该画面。关闭或正常退出时会尝试恢复；恢复前不要删除 `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/`。不会修改 FileVault 或预启动登录界面。网页快照可能含私人内容，只对可信页面使用同步。
+> **影响范围**：航拍同步会备份并临时替换各屏幕选用的 Apple 航拍视频，桌面和屏幕保护程序也可能显示该画面。关闭或正常退出时会尝试恢复；恢复前不要删除 `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/`。不会修改 FileVault 或预启动登录界面。网页快照可能含私人内容，只对可信页面使用同步。
 
 ### 10. 菜单栏与自动更新
 

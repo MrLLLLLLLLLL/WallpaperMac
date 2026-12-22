@@ -93,12 +93,32 @@ public struct AerialSlotStore: Sendable {
         _ = try downloadedSlots()
     }
 
-    private func downloadedSlots() throws -> [URL] {
-        let slots = try movies(in: videos)
+    public func downloadedIDs() throws -> Set<UUID> {
+        Set(try movies(in: videos).compactMap(Self.movieID))
+    }
+
+    public func recoveryIDs() throws -> Set<UUID> {
+        Set(try movies(in: backups).compactMap(Self.movieID))
+    }
+
+    private static func movieID(_ url: URL) -> UUID? {
+        UUID(uuidString: url.deletingPathExtension().lastPathComponent)
+    }
+
+    private func movies(in directory: URL, matching id: UUID?) throws -> [URL] {
+        let files = try movies(in: directory)
+        guard let id else { return files }
+        let matching = files.filter { Self.movieID($0) == id }
+        guard matching.count <= 1 else { throw Failure.unsafeFile }
+        return matching
+    }
+
+    private func downloadedSlots(matching id: UUID? = nil) throws -> [URL] {
+        let slots = try movies(in: videos, matching: id)
         let names = Set(slots.map(\.lastPathComponent))
         // A removed download must not silently disappear from our checks
         // while its original is still in the recovery journal.
-        guard try movies(in: backups).allSatisfy({ names.contains($0.lastPathComponent) }) else {
+        guard try movies(in: backups, matching: id).allSatisfy({ names.contains($0.lastPathComponent) }) else {
             throw Failure.changed
         }
         guard !slots.isEmpty else { throw Failure.noDownload }
@@ -118,8 +138,8 @@ public struct AerialSlotStore: Sendable {
         }
     }
 
-    public func install(_ movie: URL) throws {
-        let slots = try downloadedSlots()
+    public func install(_ movie: URL, in id: UUID? = nil) throws {
+        let slots = try downloadedSlots(matching: id)
         _ = try checkFile(movie)
         try fm.createDirectory(at: backups, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // Preflight the whole set before moving or cloning anything. Refuse
@@ -160,7 +180,7 @@ public struct AerialSlotStore: Sendable {
                 try replace(slot, with: staged)
             }
         } catch {
-            _ = try? restore()
+            _ = try? restore(only: id)
             throw error
         }
     }
@@ -176,8 +196,8 @@ public struct AerialSlotStore: Sendable {
     /// persistent backup per slot; an external replacement wins, and we don't
     /// create an additional .saved file on each retry.
     @discardableResult
-    public func restore() throws -> Int {
-        let originals = try movies(in: backups)
+    public func restore(only id: UUID? = nil) throws -> Int {
+        let originals = try movies(in: backups, matching: id)
         guard !originals.isEmpty else { return 0 }
         _ = try movies(in: videos)
         var restored = 0

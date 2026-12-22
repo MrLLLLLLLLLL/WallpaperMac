@@ -13,7 +13,7 @@ struct LockScreenCacheUsageView: View {
     @State private var appUsage: LockScreenStorage.Usage?
     @State private var scanID: UUID?
     @State private var isScanning = false
-    @State private var finderFailed = false
+    @State private var finderFailures: Set<URL> = []
     @State private var cleanupPlan: LockScreenCacheCleanup.Plan?
     @State private var cleanupTask: Task<Void, Never>?
     @State private var cleanupMessage: String?
@@ -40,8 +40,10 @@ struct LockScreenCacheUsageView: View {
             Text("锁屏缓存占用")
                 .font(AppTheme.Typography.body)
                 .foregroundStyle(AppTheme.Palette.text)
-            usageRow("macOS 系统图片缓存", systemUsage)
-            usageRow("WallpaperMac 锁屏文件", appUsage)
+            usageRow("macOS 系统图片缓存", systemUsage,
+                     directory: systemDirectory, identifier: "openSystemImageCache")
+            usageRow("WallpaperMac 锁屏文件", appUsage,
+                     directory: appDirectory, identifier: "openWallpaperMacLockScreenFiles")
             Text("系统图片缓存由所有墙纸共享。清理只会将旧 BMP 移到废纸篓，保留最近一小时使用过的图片和每种分辨率最新的 3 张。应用的临时视频和航拍备份不参与清理。")
                 .font(AppTheme.Typography.micro)
                 .foregroundStyle(AppTheme.Palette.textTertiary)
@@ -54,11 +56,6 @@ struct LockScreenCacheUsageView: View {
                     .buttonStyle(QuietButtonStyle(compact: true))
                     .accessibilityIdentifier("previewLockScreenCacheCleanup")
                     .disabled(isScanning || cleanupTask != nil)
-                Button("在访达中打开系统缓存") {
-                    finderFailed = !NSWorkspace.shared.open(systemDirectory)
-                }
-                .buttonStyle(QuietButtonStyle(compact: true))
-                .help(systemDirectory.path)
                 if isScanning || cleanupTask != nil {
                     ProgressView().controlSize(.small).accessibilityLabel("正在处理锁屏缓存")
                 }
@@ -72,15 +69,6 @@ struct LockScreenCacheUsageView: View {
                     .font(AppTheme.Typography.micro)
                     .foregroundStyle(AppTheme.Palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-            if finderFailed || systemUsage == .unavailable || systemUsage == .missing {
-                Text("如无法读取，可在访达按 ⇧⌘G 前往下列路径并查看简介。")
-                    .font(AppTheme.Typography.micro)
-                    .foregroundStyle(AppTheme.Palette.textSecondary)
-                Text(systemDirectory.path)
-                    .font(AppTheme.Typography.micro)
-                    .foregroundStyle(AppTheme.Palette.textSecondary)
                     .textSelection(.enabled)
             }
         }
@@ -160,6 +148,7 @@ struct LockScreenCacheUsageView: View {
     @MainActor
     private func refresh(includeSystem: Bool) async {
         isScanning = true
+        finderFailures.removeAll()
         defer { if !Task.isCancelled { isScanning = false } }
         do {
             appUsage = try await LockScreenStorage.measure(at: appDirectory)
@@ -171,17 +160,44 @@ struct LockScreenCacheUsageView: View {
         }
     }
 
-    private func usageRow(_ title: String, _ usage: LockScreenStorage.Usage?) -> some View {
+    @ViewBuilder
+    private func usageRow(_ title: String, _ usage: LockScreenStorage.Usage?, directory: URL, identifier: String) -> some View {
         HStack(spacing: 10) {
-            Text(title)
-            Spacer(minLength: 8)
-            Text(description(for: usage))
-                .monospacedDigit()
-                .multilineTextAlignment(.trailing)
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer(minLength: 8)
+                Text(description(for: usage))
+                    .monospacedDigit()
+                    .multilineTextAlignment(.trailing)
+            }
+            .font(AppTheme.Typography.micro)
+            .foregroundStyle(AppTheme.Palette.textSecondary)
+            .accessibilityElement(children: .combine)
+            Button {
+                if NSWorkspace.shared.open(directory) {
+                    finderFailures.remove(directory)
+                } else {
+                    finderFailures.insert(directory)
+                }
+            } label: {
+                Label("在访达中打开", systemImage: "folder")
+            }
+            .buttonStyle(QuietButtonStyle(compact: true))
+            .fixedSize()
+            .help(directory.path)
+            .accessibilityLabel("在访达中打开 \(title)")
+            .accessibilityIdentifier(identifier)
         }
-        .font(AppTheme.Typography.micro)
-        .foregroundStyle(AppTheme.Palette.textSecondary)
-        .accessibilityElement(children: .combine)
+        if finderFailures.contains(directory) || usage == .unavailable || usage == .missing {
+            Text(usage == .missing ? "此目录尚不存在。" : "如无法打开，可在访达按 ⇧⌘G 前往下列路径。")
+                .font(AppTheme.Typography.micro)
+                .foregroundStyle(AppTheme.Palette.textSecondary)
+            Text(directory.path)
+                .font(AppTheme.Typography.micro)
+                .foregroundStyle(AppTheme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
     }
 
     private func description(for usage: LockScreenStorage.Usage?) -> String {
@@ -195,6 +211,6 @@ struct LockScreenCacheUsageView: View {
     }
 
     private func size(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

@@ -4801,6 +4801,8 @@ let tests: [(String, () throws -> Void)] = [
     ("normalizes and persists display queue", testDisplayQueueNormalizesAndPersists),
     ("keeps display queues independent", testDisplayQueuesStayIndependent),
     ("evaluates playback suspension rules", testPlaybackPolicySuspensionRules),
+    ("resolves Apple Aerial choices by display UUID", testAerialDisplaySelection),
+    ("isolates Aerial installs and restores across displays", testAerialIndependentSlotRecovery),
     ("aerial slots recover after rotations and external changes", testAerialSlotRecovery),
     ("aerial storage stays bounded across 100 rotations and a removed download", testAerialFilesStayBoundedWhenRotating),
     ("aerial slot failures roll back and reject symlinks", testAerialRollbackAndSymlinks),

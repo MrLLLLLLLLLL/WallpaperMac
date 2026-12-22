@@ -44,48 +44,49 @@ final class LockScreenLegacyDesktop {
         url.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/")
     }
 
-    func show(_ url: URL, on displays: [DisplayService.Display]) -> (written: Int, failures: [String]) {
-        var written = 0
-        var failures: [String] = []
-        for display in displays {
-            let id = display.id
-            guard let previous = access.get(display.screen)?.standardizedFileURL, previous.isFileURL else {
-                failures.append("\(display.name)：无法记录当前系统壁纸，未进行替换。")
-                continue
-            }
-            guard previous != url.standardizedFileURL else { continue }
-            let saved = originals[id]
-            let savedOptions = options[id]
-            let last = synced[id]
-            if previous.path != last, !isGenerated(previous) {
-                originals[id] = previous.path
-                let current = access.options(display.screen)
-                options[id] = [
-                    "scaling": current[.imageScaling] as? NSNumber,
-                    "clipping": current[.allowClipping] as? NSNumber
-                ].compactMapValues { $0 }
-            }
-            synced[id] = url.path
-            persist()
-            do {
-                try access.set(url, display.screen, imageOptions(nil))
-                written += 1
-            } catch {
-                // If the write failed after switching, preserve the new
-                // journal entry. If it didn't switch, retain the prior entry.
-                let current = access.get(display.screen)?.standardizedFileURL
-                if current == previous {
-                    originals[id] = saved
-                    options[id] = savedOptions
-                    synced[id] = last
-                    persist()
-                } else if current == url.standardizedFileURL {
-                    written += 1
-                }
-                failures.append("\(display.name)：\(error.localizedDescription)")
+    func show(
+        _ url: URL, on display: DisplayService.Display, requireRestorableOriginal: Bool
+    ) -> (written: Bool, failure: String?) {
+        let id = display.id
+        guard let previous = access.get(display.screen)?.standardizedFileURL, previous.isFileURL else {
+            return (false, "无法记录当前系统壁纸，未进行替换。")
+        }
+        let saved = originals[id]
+        let savedOptions = options[id]
+        let last = synced[id]
+        if requireRestorableOriginal {
+            let original = previous.path == last || isGenerated(previous) ? saved.map { URL(fileURLWithPath: $0) } : previous
+            guard let original, !isGenerated(original), FileManager.default.isReadableFile(atPath: original.path) else {
+                return (false, "原桌面图片不可用，未写入隐藏画面。请先在系统设置中选择可恢复的图片。")
             }
         }
-        return (written, failures)
+        guard previous != url.standardizedFileURL else { return (false, nil) }
+        if previous.path != last, !isGenerated(previous) {
+            originals[id] = previous.path
+            let current = access.options(display.screen)
+            options[id] = [
+                "scaling": current[.imageScaling] as? NSNumber,
+                "clipping": current[.allowClipping] as? NSNumber
+            ].compactMapValues { $0 }
+        }
+        synced[id] = url.path
+        persist()
+        do {
+            try access.set(url, display.screen, imageOptions(nil))
+            return (true, nil)
+        } catch {
+            // A system write can throw after actually switching wallpapers.
+            // Keep the journal and charge the cooldown in that case.
+            let current = access.get(display.screen)?.standardizedFileURL
+            if current == previous {
+                originals[id] = saved
+                options[id] = savedOptions
+                synced[id] = last
+                persist()
+            }
+            let reason = requireRestorableOriginal ? "静态锁屏写入失败，请检查系统墙纸设置。" : error.localizedDescription
+            return (current == url.standardizedFileURL, reason)
+        }
     }
 
     /// A newer manual wallpaper always wins. Keep a record for a disconnected

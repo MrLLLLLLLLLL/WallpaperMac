@@ -70,6 +70,8 @@ wm_state_guard_restore() {
             WallpaperMac.lockScreenSyncEnabled \
             WallpaperMac.lockScreenAerialEnabled \
             WallpaperMac.lockScreenFollowDesktopEnabled \
+            WallpaperMac.lockScreenIncludeHidden \
+            WallpaperMac.lockScreenLastQueueWrites \
             WallpaperMac.lockScreenLastLegacyQueueWrite \
             WallpaperMac.originalDesktopOptions \
             WallpaperMac.originalDesktopImages \

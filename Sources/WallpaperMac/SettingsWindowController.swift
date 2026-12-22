@@ -70,6 +70,8 @@ private struct SettingsView: View {
     @AppStorage(SettingsKey.autoCheckUpdates) private var autoCheckUpdates = true
     @AppStorage(SettingsKey.autoInstallUpdates) private var autoInstallUpdates = false
     @State private var confirmLockScreenSync = false
+    @State private var confirmHiddenSync = false
+    @AppStorage(SettingsKey.lockScreenIncludeHidden) private var lockScreenIncludeHidden = false
     @AppStorage(SettingsKey.lockScreenSyncEnabled(useAerial: LockScreenAerial.supported))
     private var lockScreenSyncEnabled = false
     @AppStorage(SettingsKey.workshopBrowseLanguage)
@@ -163,6 +165,9 @@ private struct SettingsView: View {
             updateService.updateAutomaticPreferences()
         }
         .onChange(of: lockScreenSyncEnabled) { _ in
+            lockScreenService.updatePreference()
+        }
+        .onChange(of: lockScreenIncludeHidden) { _ in
             lockScreenService.updatePreference()
         }
         .onChange(of: workshopPreviewCacheLimitMB) { megabytes in
@@ -350,10 +355,15 @@ private struct SettingsView: View {
                 settingsToggle(
                     "同步当前壁纸到锁屏",
                     description: LockScreenAerial.supported
-                        ? "先在系统设置中下载并选用 Apple 航拍墙纸，开启“显示为屏幕保护程序”。锁屏跟随主显示器，主屏未应用时跟随其他屏幕。"
-                        : "使用静态画面。轮播每 6 小时最多同步一次，测得系统图片缓存达到 1 GiB 时暂停更新。",
+                        ? "要独立同步，请在系统“墙纸”中关闭“在所有空间中显示”，为每块屏幕选用不同的 Apple 航拍，并开启“显示为屏幕保护程序”。"
+                        : "各屏幕使用自己的静态画面。每块屏幕的轮播每 6 小时最多同步一次，测得系统图片缓存达到 1 GiB 时暂停更新。",
                     binding: Binding(get: { lockScreenSyncEnabled }, set: { enabled in
-                        if enabled { confirmLockScreenSync = true } else { lockScreenSyncEnabled = false }
+                        if enabled {
+                            confirmLockScreenSync = true
+                        } else {
+                            lockScreenSyncEnabled = false
+                            lockScreenIncludeHidden = false
+                        }
                     })
                 )
                 .confirmationDialog("开启锁屏同步？", isPresented: $confirmLockScreenSync, titleVisibility: .visible) {
@@ -361,11 +371,40 @@ private struct SettingsView: View {
                     Button("取消", role: .cancel) {}
                 } message: {
                     Text(LockScreenAerial.supported
-                         ? "将备份并临时替换本用户已下载的全部 Apple 航拍视频。桌面和屏幕保护程序也可能显示同一静音画面。关闭同步或正常退出时尝试恢复。网页快照可能包含私人内容，隐藏壁纸不会同步。"
-                         : "将把当前壁纸的静态画面设置为系统桌面图片。关闭同步或正常退出时尝试恢复。网页快照可能包含私人内容，隐藏壁纸不会同步。")
+                         ? "将备份并临时替换各显示器选用的 Apple 航拍视频。共用航拍的屏幕会显示同一画面，桌面和屏幕保护程序也可能显示同步内容。关闭同步或正常退出时尝试恢复。网页快照可能包含私人内容。"
+                         : "将把各显示器当前壁纸的静态画面设置为对应的系统桌面图片。关闭同步或正常退出时尝试恢复。网页快照可能包含私人内容。")
+                }
+                if lockScreenSyncEnabled {
+                    settingsToggle(
+                        "同步隐藏壁纸",
+                        description: lockScreenService.hiddenMode
+                            ? "仅在隐藏模式已解锁时生效。关闭后撤回隐藏画面，未开启时尽量保留上次公开画面。"
+                            : "请先在壁纸库解锁隐藏模式。退出隐藏模式时会撤回已同步的隐藏画面。",
+                        binding: Binding(get: { lockScreenIncludeHidden }, set: { enabled in
+                            if enabled { confirmHiddenSync = true } else { lockScreenIncludeHidden = false }
+                        })
+                    )
+                    .disabled(!lockScreenService.hiddenMode && !lockScreenIncludeHidden)
+                    .confirmationDialog("允许隐藏壁纸出现在锁屏上？", isPresented: $confirmHiddenSync, titleVisibility: .visible) {
+                        Button("允许同步隐藏壁纸") {
+                            if lockScreenService.hiddenMode { lockScreenIncludeHidden = true }
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("以后每次解锁隐藏模式，隐藏壁纸都可能显示在锁屏、系统桌面、屏幕保护程序或共用同一航拍的其他屏幕上。任何人无需密码即可看到，系统也可能保留缓存。")
+                    }
                 }
                 if let status = lockScreenService.status {
-                    Text(status).font(AppTheme.Typography.micro).foregroundStyle(AppTheme.Palette.textSecondary)
+                    Text(status)
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let notice = lockScreenService.setupNotice {
+                    Text(notice)
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let notice = lockScreenService.recoveryNotice {
                     Text("\(notice)\n请在系统“墙纸”中为这些屏幕重新选图，再点“重试”。如需同步锁屏，请选用 Apple 航拍。")
@@ -388,7 +427,7 @@ private struct SettingsView: View {
                         }
                         .buttonStyle(QuietButtonStyle(compact: true))
                     }
-                    if lockScreenService.lastError != nil || lockScreenService.recoveryNotice != nil {
+                    if lockScreenService.lastError != nil || lockScreenService.recoveryNotice != nil || lockScreenService.setupNotice != nil {
                         Button("重试") { lockScreenService.updatePreference() }
                             .buttonStyle(QuietButtonStyle(compact: true))
                     }
@@ -1224,6 +1263,8 @@ enum SettingsKey {
     static func lockScreenSyncEnabled(useAerial: Bool) -> String {
         useAerial ? "WallpaperMac.lockScreenFollowDesktopEnabled" : "WallpaperMac.lockScreenSyncEnabled"
     }
+    static let lockScreenIncludeHidden = "WallpaperMac.lockScreenIncludeHidden"
+    static let lockScreenLastQueueWrites = "WallpaperMac.lockScreenLastQueueWrites"
     static let lockScreenLastLegacyQueueWrite = "WallpaperMac.lockScreenLastLegacyQueueWrite"
     static let originalDesktopImages = "WallpaperMac.originalDesktopImages"
     static let lastSyncedDesktopImages = "WallpaperMac.lastSyncedDesktopImages"

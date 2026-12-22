@@ -34,6 +34,10 @@ public enum LockScreenStorage {
     private static func measureFiles(at directory: URL) throws -> Usage {
         try Task.checkCancellation()
         guard directory.isFileURL else { return .unavailable }
+        // Settings reuses the same URL when refreshing after a Finder change.
+        // Recheck the directory and link flags even if a previous scan succeeded.
+        var directory = directory
+        directory.removeAllCachedResourceValues()
         let kindKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         do {
             let root = try directory.resourceValues(forKeys: kindKeys)

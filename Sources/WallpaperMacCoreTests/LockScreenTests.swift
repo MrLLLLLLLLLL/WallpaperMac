@@ -36,6 +36,16 @@ func testLockScreenStorageUsesAllocatedBytesAndIgnoresLinks() async throws {
     try expect(cacheBytes >= 8_195 && cacheBytes < 32 * 1_048_576, "count allocation, not sparse logical size")
     try expect(appBytes >= 32_000, "recursive app measurement includes generated files")
 
+    let moved = root.appendingPathComponent("MovedCache", isDirectory: true)
+    try fm.moveItem(at: cache, to: moved)
+    try expect(try await LockScreenStorage.measure(at: cache), equals: .missing, "refresh detects a moved directory")
+    try fm.createSymbolicLink(at: cache, withDestinationURL: moved)
+    try expect(try await LockScreenStorage.measure(at: cache), equals: .unavailable, "refresh rejects replacement symlinks")
+    try fm.removeItem(at: cache)
+    try fm.moveItem(at: moved, to: cache)
+    try expect(try await LockScreenStorage.measure(at: cache),
+               equals: .measured(allocatedBytes: cacheBytes, fileCount: 2), "refresh detects a restored directory")
+
     let cancelled = await withTaskGroup(of: Bool.self) { group in
         group.cancelAll()
         group.addTask {
@@ -363,4 +373,76 @@ func testLockScreenCleanupRequiresAStablePreview() async throws {
         })
         throw TestFailure(message: "a different directory must invalidate the confirmation")
     } catch LockScreenCacheCleanup.Failure.changed {}
+}
+
+func testAerialDisplaySelection() throws {
+    let first = UUID(), second = UUID(), third = UUID()
+    let a = UUID(), b = UUID()
+    func binary(_ plist: Any) throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+    }
+    func wallpaper(_ asset: String, linked: Bool = false) throws -> [String: Any] {
+        let choice: [String: Any] = ["Provider": "com.apple.wallpaper.choice.aerials",
+                                     "Configuration": try binary(["assetID": asset])]
+        return [linked ? "Linked" : "Desktop": ["Content": ["Choices": [choice]]]]
+    }
+    let standard = ["Desktop": ["Content": ["Choices": [["Provider": "default"]]]]]
+    let still = ["Desktop": ["Content": ["Choices": [["Provider": "com.apple.wallpaper.choice.image"]]]]]
+    var root: [String: Any] = [
+        "AllSpacesAndDisplays": "$null",
+        "Displays": [first.uuidString.lowercased(): try wallpaper(a.uuidString, linked: true),
+                     second.uuidString: try wallpaper(b.uuidString.lowercased()), third.uuidString: still],
+        "Spaces": ["": ["Displays": [first.uuidString: standard]], "old": ["Displays": [third.uuidString: standard]]]
+    ]
+    let selections = try AerialDisplaySelection(data: binary(root), systemMajorVersion: 26)
+    try expect(selections.choice(for: first.uuidString), equals: .movie(a), "linked display by hardware UUID")
+    try expect(selections.choice(for: second.uuidString), equals: .movie(b), "independent secondary Aerial")
+    try expect(selections.choice(for: third.uuidString), equals: .other, "inactive Spaces cannot override a static selection")
+    try expect(selections.choice(for: nil), equals: .unknown, "unknown monitor never gets an arbitrary movie")
+    root["AllSpacesAndDisplays"] = try wallpaper(b.uuidString)
+    let shared = try AerialDisplaySelection(data: binary(root), systemMajorVersion: 26)
+    try expect(shared.choice(for: first.uuidString), equals: .movie(b), "show on all Spaces wins over remembered settings")
+    root["AllSpacesAndDisplays"] = standard
+    let tahoe = try AerialDisplaySelection(data: binary(root), systemMajorVersion: 26)
+    let future = try AerialDisplaySelection(data: binary(root), systemMajorVersion: 27)
+    try expect(tahoe.choice(for: nil), equals: .movie(UUID(uuidString: "4C108785-A7BA-422E-9C79-B0129F1D5550")!), "Tahoe default")
+    try expect(future.choice(for: nil), equals: .unknown, "no assumption about newer system defaults")
+    root["AllSpacesAndDisplays"] = try wallpaper("shuffle-all-aerials")
+    let shuffle = try AerialDisplaySelection(data: binary(root), systemMajorVersion: 26)
+    try expect(shuffle.choice(for: first.uuidString), equals: .unknown, "shuffle isn't a unique file")
+}
+
+func testAerialIndependentSlotRecovery() throws {
+    let root = try Fixture().root.resolvingSymlinksInPath()
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: root) }
+    let videos = root.appendingPathComponent("Videos")
+    let backups = root.appendingPathComponent("Backups")
+    let store = AerialSlotStore(videos: videos, backups: backups)
+    let a = UUID(), b = UUID()
+    let first = videos.appendingPathComponent("\(a.uuidString.lowercased()).mov")
+    let second = videos.appendingPathComponent("\(b).mov")
+    let movie = root.appendingPathComponent("loop.mov")
+    try fm.createDirectory(at: videos, withIntermediateDirectories: true)
+    try Data("first".utf8).write(to: first)
+    try Data("second".utf8).write(to: second)
+    try expect(try store.downloadedIDs(), equals: Set([a, b]), "identify actual downloads")
+    try Data("primary".utf8).write(to: movie)
+    try store.install(movie, in: a)
+    try expect(try Data(contentsOf: second), equals: Data("second".utf8), "primary leaves other slots intact")
+    try Data("secondary".utf8).write(to: movie)
+    try store.install(movie, in: b)
+    try expect(try Data(contentsOf: first), equals: Data("primary".utf8), "secondary does not replace primary")
+    try expect(try Data(contentsOf: second), equals: Data("secondary".utf8), "independent second source")
+    try expect(try store.restore(only: b), equals: 1, "withdraw only secondary")
+    try expect(try Data(contentsOf: first), equals: Data("primary".utf8), "secondary release cannot reset primary")
+    try expect(try Data(contentsOf: second), equals: Data("second".utf8), "secondary original recovered")
+    try fm.removeItem(at: first)
+    try store.install(movie, in: b)
+    try expect(try store.restore(only: b), equals: 1, "unrelated missing primary cannot block secondary")
+    try expect(try fm.contentsOfDirectory(atPath: backups.path), equals: [first.lastPathComponent], "preserve unavailable primary's original")
+    do {
+        try store.install(movie, in: UUID())
+        throw TestFailure(message: "nonexistent slot must not replace any movie")
+    } catch AerialSlotStore.Failure.noDownload {}
 }
