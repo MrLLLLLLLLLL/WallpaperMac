@@ -3,11 +3,17 @@ import Combine
 import SwiftUI
 import WallpaperMacCore
 
+private final class SettingsNavigation: ObservableObject {
+    @Published var category: SettingsCategory = .general
+    @Published var updateRequest = 0
+}
+
 @MainActor
 final class SettingsWindowController: NSWindowController {
     private var themeCancellable: AnyCancellable?
+    private let navigation = SettingsNavigation()
 
-    init() {
+    init(updateService: UpdateService) {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 820, height: 700),
             styleMask: [.titled, .closable],
@@ -21,7 +27,7 @@ final class SettingsWindowController: NSWindowController {
         window.center()
         let initialTheme = ThemeStore.shared.activeTheme
         window.appearance = NSAppearance(named: initialTheme.colorScheme == .light ? .aqua : .darkAqua)
-        window.contentView = NSHostingView(rootView: SettingsView())
+        window.contentView = NSHostingView(rootView: SettingsView(updateService: updateService, navigation: navigation))
         super.init(window: window)
         applyThemeAppearance(ThemeStore.shared.activeTheme)
         themeCancellable = ThemeStore.shared.$activeTheme
@@ -29,6 +35,11 @@ final class SettingsWindowController: NSWindowController {
             .sink { [weak self] theme in
                 self?.applyThemeAppearance(theme)
             }
+    }
+
+    func showUpdates() {
+        navigation.category = .startup
+        navigation.updateRequest += 1
     }
 
     override func showWindow(_ sender: Any?) {
@@ -83,9 +94,10 @@ private struct SettingsView: View {
     @ObservedObject private var lockScreenService = LockScreenWallpaperService.shared
     @State private var launchAtLoginError: String?
     @State private var isSyncingLoginToggle = false
-    @ObservedObject private var updateService = UpdateService.shared
+    @ObservedObject var updateService: UpdateService
+    @ObservedObject var navigation: SettingsNavigation
     @ObservedObject private var themeStore = ThemeStore.shared
-    @State private var category: SettingsCategory = .general
+    private var category: SettingsCategory { navigation.category }
     @State private var hideHiddenHotKey = HotKeyShortcut.defaultHideHidden
     @State private var hotKeyMessage: String?
     @State private var isRecordingHotKey = false
@@ -124,6 +136,7 @@ private struct SettingsView: View {
                     .padding(24)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .id(navigation.updateRequest)
             }
         }
         .id(themeStore.activeTheme.id)
@@ -136,8 +149,6 @@ private struct SettingsView: View {
             isSyncingLoginToggle = true
             launchAtLogin = LoginItemService.isEnabled
             isSyncingLoginToggle = false
-            // First open of settings may still trigger a missed daily check.
-            updateService.updateAutomaticPreferences()
             hideHiddenHotKey = GlobalHotKeyService.shared.selectedShortcut
             hotKeyMessage = GlobalHotKeyService.shared.lastRegistrationResult?.message
             Task {
@@ -159,7 +170,7 @@ private struct SettingsView: View {
             updateService.updateAutomaticPreferences()
         }
         .onChange(of: autoInstallUpdates) { enabled in
-            // Auto-install includes the daily check; enabling it never leaves
+            // Auto-install includes automatic checks; enabling it never leaves
             // a contradictory "install automatically but never check" state.
             if enabled { autoCheckUpdates = true }
             updateService.updateAutomaticPreferences()
@@ -213,7 +224,7 @@ private struct SettingsView: View {
             VStack(spacing: 2) {
                 ForEach(SettingsCategory.allCases) { item in
                     SettingsCategoryRow(category: item, isSelected: category == item) {
-                        category = item
+                        navigation.category = item
                     }
                 }
             }
@@ -642,6 +653,26 @@ private struct SettingsView: View {
             }
 
         case .startup:
+            settingsSection("软件更新") {
+                updateSectionContent
+                ThemeHairline()
+                settingsToggle(
+                    "自动检查更新",
+                    description: "运行时约每 5 分钟检查一次，启动、唤醒或网络恢复时补查。发现新版本后在菜单栏和主窗口提示。",
+                    binding: $autoCheckUpdates
+                )
+                ThemeHairline()
+                UpdateNotificationToggle(checksEnabled: autoCheckUpdates) {
+                    updateService.updateNotificationPreference()
+                }
+                ThemeHairline()
+                settingsToggle(
+                    "自动下载并安装更新",
+                    description: "同时开启自动检查。新版本通过校验后会自动安装并重启应用。",
+                    binding: $autoInstallUpdates
+                )
+            }
+
             settingsSection("启动") {
                 settingsToggle("登录时启动", description: "登录 macOS 后自动打开 WallpaperMac。", binding: $launchAtLogin)
                 HStack(spacing: 8) {
@@ -660,26 +691,11 @@ private struct SettingsView: View {
                 }
             }
 
-            settingsSection("软件更新") {
-                updateSectionContent
-                ThemeHairline()
-                settingsToggle(
-                    "每天检查更新",
-                    description: "每天最多检查一次 GitHub 发布，只在发现新版本时提示。",
-                    binding: $autoCheckUpdates
-                )
-                ThemeHairline()
-                settingsToggle(
-                    "每天自动检查并安装更新",
-                    description: "开启后每天定时检查；发现新版本会自动下载、校验并安装，应用将重启。关闭时只提示更新。",
-                    binding: $autoInstallUpdates
-                )
-            }
-
         case .about:
             settingsSection("关于 WallpaperMac") {
                 HStack(spacing: 14) {
-                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                    Image(nsImage: AppArtwork.logo)
+                        .renderingMode(.original)
                         .resizable()
                         .scaledToFit()
                         .frame(width: 52, height: 52)
@@ -793,33 +809,49 @@ private struct SettingsView: View {
     @ViewBuilder
     private var updateSectionContent: some View {
         HStack {
-            Text("当前版本 \(applicationVersionInfo.version)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("当前版本 \(applicationVersionInfo.version)")
+                    .font(AppTheme.Typography.bodyMedium)
+                    .foregroundStyle(AppTheme.Palette.text)
+                if let last = updateService.lastCheckDate {
+                    Text("上次检查 \(last.formatted(date: .abbreviated, time: .shortened))")
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.textSecondary)
+                }
+            }
             Spacer()
-            if updateService.phase == .checking {
+            InstalledReleaseNotesButton(version: applicationVersionInfo.version)
+            if updateService.isChecking {
                 ProgressView()
                     .controlSize(.small)
                 Text("正在检查…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Button("检查更新") { updateService.checkForUpdates(userInitiated: true) }
+                Button("检查更新") { updateService.scheduleCheck(.manual) }
+                    .buttonStyle(QuietButtonStyle(compact: true))
                     .disabled(updateService.isBusy)
             }
         }
+        if let message = updateService.checkMessage {
+            Text(message)
+                .font(AppTheme.Typography.caption)
+                .foregroundStyle(AppTheme.Palette.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        }
         switch updateService.phase {
-        case .idle, .checking:
+        case .idle:
             EmptyView()
-        case .upToDate(let version):
-            Text("当前已是最新版本（\(version)）")
+        case .upToDate:
+            Label("已是最新版本", systemImage: "checkmark.circle")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.Palette.applied)
         case .available(let update):
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("发现新版本 \(update.version)")
-                        .font(.headline)
+                        .font(AppTheme.Typography.display(17))
+                        .foregroundStyle(AppTheme.Palette.text)
                     Spacer()
                     if let size = update.downloadSizeBytes {
                         Text("更新包大小 \(byteCountText(size))")
@@ -832,28 +864,28 @@ private struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if !update.releaseNotes.isEmpty {
-                    ScrollView {
-                        Text(update.releaseNotes)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 120)
-                }
-                Text("下载并校验通过后会自动安装，应用将重启。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 HStack {
                     Button("立即更新") { updateService.installUpdate(update) }
-                        .keyboardShortcut(.defaultAction)
-                    Button("稍后再说") {
+                        .buttonStyle(AccentActionButtonStyle(compact: true))
+                        .disabled(updateService.isBusy || !update.hasVerificationAssets)
+                    Button("明天提醒我") {
                         updateService.dismissPrompt()
                     }
+                    .buttonStyle(QuietButtonStyle(compact: true))
+                    Spacer()
+                    Link("在 GitHub 查看 ↗", destination: update.releasePageURL)
+                        .font(AppTheme.Typography.caption)
+                }
+                Text(update.hasVerificationAssets
+                     ? "更新包校验通过后将自动安装并重启应用。"
+                     : "发布文件尚未齐全，暂时无法安装。请稍后再检查更新。")
+                    .font(AppTheme.Typography.micro)
+                    .foregroundStyle(AppTheme.Palette.textSecondary)
+                if !update.releaseNotes.isEmpty {
+                    ReleaseNotesView(notes: update.notes)
                 }
             }
-            .padding(8)
+            .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: 6)
                     .fill(AppTheme.Palette.accent.opacity(0.08))
@@ -970,11 +1002,10 @@ private struct SettingsView: View {
     }
 
 
-    /// Always-visible prompt at the top of settings, so opening settings from
-    /// the menu-bar update hint lands on the update without scrolling.
+    /// Avoid duplicating the prompt when the full update page is visible.
     @ViewBuilder
     private var updateBanner: some View {
-        if case .available(let update) = updateService.phase {
+        if category != .startup, case .available(let update) = updateService.phase {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.down.circle.fill")
                     .foregroundStyle(AppTheme.Palette.accent)
@@ -986,7 +1017,11 @@ private struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("立即更新") { updateService.installUpdate(update) }
+                Button("查看更新") {
+                    navigation.category = .startup
+                    navigation.updateRequest += 1
+                }
+                .buttonStyle(AccentActionButtonStyle(compact: true))
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -1258,6 +1293,9 @@ enum SettingsKey {
     static let onboardingCompleted = "WallpaperMac.onboardingCompleted"
     static let autoCheckUpdates = "WallpaperMac.autoCheckUpdates"
     static let autoInstallUpdates = "WallpaperMac.autoInstallUpdates"
+    static let updateNotifications = "WallpaperMac.updateNotifications"
+    static let updateSchedule = "WallpaperMac.updateSchedule"
+    static let updateReminder = "WallpaperMac.updateReminder"
     static let appearanceTheme = "WallpaperMac.appearanceTheme"
     static let lastUpdateCheckDate = "WallpaperMac.lastUpdateCheckDate"
     static let lastAutomaticUpdateAttemptDate = "WallpaperMac.lastAutomaticUpdateAttemptDate"

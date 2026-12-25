@@ -89,6 +89,9 @@ swift run WallpaperMacCoreTests
 printf '%s\n' '== Scene audio permission behavior =='
 ./scripts/scene-audio-permission-test.sh
 
+printf '%s\n' '== Update scheduling and notifications =='
+./scripts/update-runtime-test.sh
+
 printf '%s\n' '== Debug build =='
 swift build
 
@@ -152,6 +155,8 @@ printf '%s\n' '== App smoke test =='
 printf '%s\n' '== Bundle checks =='
 test -x "$APP/Contents/MacOS/WallpaperMac"
 test -f "$APP/Contents/Resources/AppIcon.icns"
+cmp "$ROOT/Assets/WallpaperMacLogo.png" "$APP/Contents/Resources/WallpaperMacLogo.png"
+"$ROOT/scripts/lib/release-notes.sh" "$VERSION" | cmp - "$APP/Contents/Resources/ReleaseNotes.md"
 test -x "$APP/Contents/Resources/ffmpeg"
 test -d "$APP/Contents/Resources/ffmpeg-libs"
 "$APP/Contents/Resources/ffmpeg" -version | head -1

@@ -1,32 +1,22 @@
 import AppKit
 import Foundation
+import Network
 import WallpaperMacCore
 
-/// Owns the update check/install lifecycle.
-///
-/// Lives outside SwiftUI views so daily checks run at app launch (not only
-/// when the settings window appears) and an in-flight install is never
-/// cancelled just because the window closed.
+/// The scheduler belongs to the menu-bar session, independent of any window.
 @MainActor
 final class UpdateService: ObservableObject {
     static let shared = UpdateService()
 
-    /// Groups update failures so the UI can tell a retryable download problem
-    /// apart from a verification or install failure.
     enum FailureKind: Equatable {
         case network
         case verification
         case install
         case other
-
-        var canRetryDownload: Bool {
-            true
-        }
     }
 
     enum Phase: Equatable {
         case idle
-        case checking
         case upToDate(String)
         case available(AvailableUpdate)
         case downloading(AvailableUpdate, UpdateDownloadProgress?)
@@ -35,153 +25,246 @@ final class UpdateService: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .idle
-
-    /// The update most recently approved for download. Kept after a failure so
-    /// "retry download" can resume the install flow without re-checking.
+    @Published private(set) var isChecking = false
+    @Published private(set) var lastCheckDate: Date?
+    @Published private(set) var checkMessage: String?
     private(set) var retryUpdate: AvailableUpdate?
 
-    private var task: Task<Void, Never>?
-    private var dailyTimer: Timer?
+    private let defaults: UserDefaults
+    private let clock: @MainActor @Sendable () -> Date
+    private let checker: UpdateChecker
+    private let notify: @MainActor (String) async -> Bool
+    private let clearNotification: @MainActor () -> Void
+    private var schedule: UpdateCheckSchedule {
+        didSet { defaults.set(try? JSONEncoder().encode(schedule), forKey: SettingsKey.updateSchedule) }
+    }
+    private var reminder: UpdateReminder {
+        didSet { defaults.set(try? JSONEncoder().encode(reminder), forKey: SettingsKey.updateReminder) }
+    }
+    private var previousResponse: UpdateChecker.Response?
+    private var checkTask: Task<Void, Never>?
+    private var installTask: Task<Void, Never>?
+    private var notificationTask: Task<Void, Never>?
+    private var checkingAutomatically = false
+    private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
-    /// True only for a check started by the automatic scheduler. A manual
-    /// check never turns into an unattended install.
-    private var automaticInstallRequested = false
-    private let clock: @MainActor () -> Date
-    private let dailyCheckInterval: TimeInterval
+    private var monitor: NWPathMonitor?
+    private var isOnline = true
 
     init(
-        clock: @escaping @MainActor () -> Date = { Date() },
-        dailyCheckInterval: TimeInterval = 24 * 60 * 60
+        defaults: UserDefaults = .standard,
+        clock: @escaping @MainActor @Sendable () -> Date = { Date() },
+        checker: UpdateChecker? = nil,
+        notify: @escaping @MainActor (String) async -> Bool = { await UpdateNotifications.shared.send(version: $0) },
+        clearNotification: @escaping @MainActor () -> Void = { UpdateNotifications.shared.clear() }
     ) {
+        self.defaults = defaults
         self.clock = clock
-        self.dailyCheckInterval = dailyCheckInterval
+        self.checker = checker ?? UpdateChecker(currentVersion: ApplicationVersionInfo(
+            infoDictionary: Bundle.main.infoDictionary ?? [:],
+            fallbackVersion: ApplicationVersionInfo.developmentFallbackVersion
+        ).version)
+        self.notify = notify
+        self.clearNotification = clearNotification
+        let lastCheck = defaults.object(forKey: SettingsKey.lastUpdateCheckDate) as? Date
+        self.lastCheckDate = lastCheck
+        let lastAttempt = defaults.object(forKey: SettingsKey.lastAutomaticUpdateAttemptDate) as? Date
+        schedule = defaults.data(forKey: SettingsKey.updateSchedule).flatMap {
+            try? JSONDecoder().decode(UpdateCheckSchedule.self, from: $0)
+        } ?? UpdateCheckSchedule(lastAttempt: [lastAttempt, lastCheck].compactMap { $0 }.max())
+        reminder = defaults.data(forKey: SettingsKey.updateReminder).flatMap {
+            try? JSONDecoder().decode(UpdateReminder.self, from: $0)
+        } ?? UpdateReminder()
     }
 
-    private var automationPreferences: UpdateAutomationPreferences {
-        let defaults = UserDefaults.standard
-        return UpdateAutomationPreferences(
-            dailyCheckEnabled: defaults.object(forKey: SettingsKey.autoCheckUpdates) as? Bool ?? true,
-            automaticInstallEnabled: defaults.object(forKey: SettingsKey.autoInstallUpdates) as? Bool ?? false
+    private var preferences: UpdateAutomationPreferences {
+        UpdateAutomationPreferences(
+            automaticCheckEnabled: defaults.object(forKey: SettingsKey.autoCheckUpdates) as? Bool ?? true,
+            automaticInstallEnabled: defaults.bool(forKey: SettingsKey.autoInstallUpdates)
         )
     }
 
-    /// Applies the current update settings and keeps a repeating daily check
-    /// alive for the whole menu-bar session, not just app launch. Called at
-    /// startup and whenever either update toggle changes.
-    func updateAutomaticPreferences() {
-        dailyTimer?.invalidate()
-        dailyTimer = nil
-        let preferences = automationPreferences
-        // Reuse an already discovered update before starting another network
-        // check. A version that failed an automatic install stays manual-only.
-        var startedInstall = false
-        if preferences.shouldInstallAutomatically,
-           case .available(let update) = phase,
-           !isAutomaticInstallBlocked(update.version) {
-            // Reusing an available result is still an automatic attempt: a
-            // network failure must consume a daily slot just like a check-
-            // initiated download, rather than retrying on every launch.
-            UserDefaults.standard.set(clock(), forKey: SettingsKey.lastAutomaticUpdateAttemptDate)
-            startInstall(update, automatic: true)
-            startedInstall = true
+    func updateAutomaticPreferences(observeSystemEvents: Bool = true) {
+        guard preferences.automaticCheckEnabled else {
+            timer?.invalidate()
+            timer = nil
+            if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+            wakeObserver = nil
+            monitor?.cancel()
+            monitor = nil
+            isOnline = true
+            if checkingAutomatically {
+                checkTask?.cancel()
+                finishCheck()
+            }
+            updateNotificationPreference()
+            return
         }
-        if preferences.shouldScheduleDailyCheck {
-            if wakeObserver == nil {
-                wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                    forName: NSWorkspace.didWakeNotification,
-                    object: nil,
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.runDailyCheckIfNeeded()
-                    }
-                }
-            }
-            if !startedInstall {
-                runDailyCheckIfNeeded()
-            }
-            dailyTimer = Timer.scheduledTimer(withTimeInterval: dailyCheckInterval, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.runDailyCheckIfNeeded()
-                }
-            }
-            dailyTimer?.tolerance = 300
+        guard monitor == nil else { return }
+        if observeSystemEvents { observeWakeAndConnectivity() }
+        scheduleCheck(.resume)
+    }
+
+    private func observeWakeAndConnectivity() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleCheck(.resume) }
         }
+        let pathMonitor = NWPathMonitor()
+        monitor = pathMonitor
+        pathMonitor.pathUpdateHandler = { [weak self, weak pathMonitor] path in
+            let online = path.status == .satisfied
+            Task { @MainActor in
+                guard let self, let pathMonitor, self.monitor === pathMonitor else { return }
+                self.networkChanged(online: online)
+            }
+        }
+        pathMonitor.start(queue: .main)
+    }
+
+    func networkChanged(online: Bool) {
+        guard online != isOnline else { return }
+        isOnline = online
+        scheduleCheck(.reconnect)
+    }
+
+    func scheduleCheck(_ trigger: UpdateCheckSchedule.Trigger = .periodic) {
+        let manual = trigger == .manual
+        if !manual {
+            timer?.invalidate()
+            timer = nil
+            guard preferences.automaticCheckEnabled, isOnline else { return }
+        }
+        guard !isBusy else { return }
+        let now = clock()
+        let deadline = schedule.deadline(now: now, trigger: trigger)
+        guard deadline > now else {
+            startCheck(manual: manual, at: now)
+            return
+        }
+        if manual {
+            checkMessage = UpdateCheckError.retryAfter(deadline).localizedDescription
+            return
+        }
+        let delay = deadline.timeIntervalSince(now)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.scheduleCheck(trigger) }
+        }
+        timer.tolerance = min(5, delay / 10)
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     var isBusy: Bool {
         switch phase {
-        case .checking, .downloading, .installing:
-            return true
-        case .idle, .upToDate, .available, .failed:
-            return false
+        case .downloading, .installing: return true
+        default: return isChecking
         }
     }
 
-    /// True when the current failure came from the download path and the same
-    /// update can be tried again without a network round-trip to GitHub.
     var canRetryDownload: Bool {
-        guard retryUpdate != nil, !isBusy else { return false }
-        if case .failed(let kind, _) = phase {
-            return kind.canRetryDownload
-        }
+        if case .failed = phase { return retryUpdate != nil && !isBusy }
         return false
     }
 
-    func checkForUpdates(userInitiated: Bool) {
-        checkForUpdates(origin: userInitiated ? .manual : .scheduled)
-    }
-
-    private enum CheckOrigin {
-        case manual
-        case scheduled
-    }
-
-    private func checkForUpdates(origin: CheckOrigin) {
-        guard !isBusy else { return }
-        phase = .checking
-        retryUpdate = nil
-        automaticInstallRequested = origin == .scheduled && automationPreferences.shouldInstallAutomatically
-        if origin == .scheduled {
-            // Attempts, not just successful checks, consume a daily slot. A
-            // failed network/install attempt must not retry on every launch.
-            UserDefaults.standard.set(clock(), forKey: SettingsKey.lastAutomaticUpdateAttemptDate)
-        }
-        let currentVersion = ApplicationVersionInfo(
-            infoDictionary: Bundle.main.infoDictionary ?? [:],
-            fallbackVersion: ApplicationVersionInfo.developmentFallbackVersion
-        ).version
-
-        task = Task {
-            let checker = UpdateChecker(currentVersion: currentVersion)
+    private func startCheck(manual: Bool, at now: Date) {
+        timer?.invalidate()
+        timer = nil
+        isChecking = true
+        checkingAutomatically = !manual
+        checkMessage = nil
+        schedule.recordAttempt(at: now)
+        let allowInstall = !manual && preferences.shouldInstallAutomatically
+        checkTask = Task { [weak self, checker, previousResponse, clock] in
             do {
-                let result = try await checker.check()
-                switch result {
-                case .upToDate(let version):
-                    self.phase = .upToDate(version)
-                case .updateAvailable(let update):
-                    self.phase = .available(update)
-                    if self.automaticInstallRequested,
-                       self.automationPreferences.shouldInstallAutomatically,
-                       !self.isAutomaticInstallBlocked(update.version) {
-                        // Re-check the preference: the user may have disabled
-                        // automatic installation while the request was in flight.
-                        self.startInstall(update, automatic: true)
-                    }
-                }
-                UserDefaults.standard.set(self.clock(), forKey: SettingsKey.lastUpdateCheckDate)
+                let response = try await checker.fetch(previous: previousResponse, now: clock)
+                guard !Task.isCancelled, let self else { return }
+                self.previousResponse = response
+                let now = self.clock()
+                self.schedule.recordSuccess(at: now, notBefore: response.notBefore)
+                self.defaults.set(now, forKey: SettingsKey.lastUpdateCheckDate)
+                self.lastCheckDate = now
+                self.accept(response.result, manual: manual, allowInstall: allowInstall)
+                self.finishCheck()
             } catch {
-                // Silent background checks only surface real updates.
-                self.phase = origin == .manual
-                    ? .failed(Self.failureKind(for: error), error.localizedDescription)
-                    : .idle
+                guard !Task.isCancelled, let self else { return }
+                self.schedule.recordFailure(at: self.clock(), error: error)
+                // A transient error must never erase a discovered version, an
+                // install failure, or the user's ability to retry a download.
+                self.checkMessage = error.localizedDescription
+                if case .upToDate = self.phase { self.phase = .idle }
+                self.finishCheck()
             }
-            self.automaticInstallRequested = false
         }
+    }
+
+    private func finishCheck() {
+        checkingAutomatically = false
+        isChecking = false
+        checkTask = nil
+        scheduleCheck()
+    }
+
+    private func accept(_ result: UpdateCheckResult, manual: Bool, allowInstall: Bool) {
+        switch result {
+        case .upToDate(let version):
+            retryUpdate = nil
+            phase = .upToDate(version)
+            if notificationTask != nil || reminder.notifiedVersion != nil { cancelNotification() }
+        case .updateAvailable(let update):
+            let now = clock()
+            guard manual || !reminder.isDeferred(update.version, now: now) else { return }
+            // GitHub can expose the ZIP before the checksums and signature.
+            // Do not block an incomplete publication as a failed installation.
+            let retrying = retryUpdate?.version == update.version && update.hasVerificationAssets
+            if !retrying || manual {
+                retryUpdate = nil
+                if phase != .available(update) { phase = .available(update) }
+            } else {
+                retryUpdate = update
+            }
+            guard update.hasVerificationAssets else { return }
+            if allowInstall, preferences.shouldInstallAutomatically,
+               reminder.canAttemptInstall(update.version, now: now),
+               !isAutomaticInstallBlocked(update.version) {
+                startInstall(update, automatic: true)
+            } else if !manual, !retrying {
+                updateNotificationPreference()
+            }
+        }
+    }
+
+    func updateNotificationPreference() {
+        guard preferences.automaticCheckEnabled, defaults.bool(forKey: SettingsKey.updateNotifications) else {
+            if notificationTask != nil || reminder.notifiedVersion != nil { cancelNotification() }
+            return
+        }
+        guard case .available(let update) = phase, update.hasVerificationAssets,
+              reminder.shouldNotify(update.version, now: clock()), notificationTask == nil else { return }
+        notificationTask = Task { [weak self, notify] in
+            let sent = await notify(update.version)
+            guard let self, !Task.isCancelled else { return }
+            if sent { self.reminder.markNotified(update.version) }
+            self.notificationTask = nil
+        }
+    }
+
+    private func cancelNotification() {
+        notificationTask?.cancel()
+        notificationTask = nil
+        clearNotification()
+    }
+
+    func dismissPrompt() {
+        guard case .available(let update) = phase else { return }
+        reminder.deferPrompt(for: update.version, now: clock())
+        cancelNotification()
+        phase = .idle
     }
 
     func installUpdate(_ update: AvailableUpdate) {
-        guard !isBusy else { return }
+        guard !isBusy, update.hasVerificationAssets, phase == .available(update) else { return }
         retryUpdate = update
         startInstall(update, automatic: false)
     }
@@ -194,6 +277,9 @@ final class UpdateService: ObservableObject {
     }
 
     private func startInstall(_ update: AvailableUpdate, automatic: Bool) {
+        timer?.invalidate()
+        timer = nil
+        cancelNotification()
         // A process can outlive the bundle it was launched from (for example
         // after installing the DMG over a running copy). Compare against the
         // version on disk before downloading or replacing anything, so a
@@ -201,6 +287,7 @@ final class UpdateService: ObservableObject {
         if let diskVersion = UpdateInstaller.installedVersion(at: Bundle.main.bundleURL),
            !UpdateInstaller.shouldInstall(updateVersion: update.version, installedVersion: diskVersion) {
             phase = .upToDate(diskVersion)
+            scheduleCheck()
             return
         }
         phase = .downloading(update, nil)
@@ -209,7 +296,7 @@ final class UpdateService: ObservableObject {
             .appendingPathComponent("WallpaperMacUpdate", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
 
-        task = Task.detached(priority: .userInitiated) { [weak self] in
+        installTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
                 try UpdateInstaller.preflight()
@@ -251,23 +338,21 @@ final class UpdateService: ObservableObject {
                 // Hard failure: remove the attempt's staging directory so no
                 // partially downloaded or extracted update lingers.
                 try? FileManager.default.removeItem(at: stagingDirectory)
-                if !automatic {
-                    UserDefaults.standard.removeObject(forKey: SettingsKey.lastUpdateCheckDate)
-                }
                 await MainActor.run {
                     self.retryUpdate = update
+                    self.reminder.deferInstallRetry(for: update.version, now: self.clock())
                     if automatic {
                         let kind = Self.failureKind(for: error)
-                        // Network failures may be retried on the next daily
-                        // cycle. Deterministic verification/install failures
+                        // Deterministic verification/install failures
                         // block only this version; manual retry remains
                         // available. Another owner holding the install lock is
                         // a defer, not a reason to block the package.
                         if kind != .network, !(error is UpdateInstallError && Self.isAlreadyInstalling(error)) {
-                            UserDefaults.standard.set(update.version, forKey: SettingsKey.automaticUpdateBlockedVersion)
+                            self.defaults.set(update.version, forKey: SettingsKey.automaticUpdateBlockedVersion)
                         }
                     }
                     self.phase = .failed(Self.failureKind(for: error), error.localizedDescription)
+                    self.scheduleCheck()
                 }
             }
         }
@@ -279,32 +364,7 @@ final class UpdateService: ObservableObject {
     }
 
     private func isAutomaticInstallBlocked(_ version: String) -> Bool {
-        UserDefaults.standard.string(forKey: SettingsKey.automaticUpdateBlockedVersion) == version
-    }
-
-    func runDailyCheckIfNeeded() {
-        let defaults = UserDefaults.standard
-        let lastCheck = defaults.object(forKey: SettingsKey.lastUpdateCheckDate) as? Date
-        let lastAttempt = defaults.object(forKey: SettingsKey.lastAutomaticUpdateAttemptDate) as? Date
-        guard automationPreferences.shouldCheck(
-            now: clock(),
-            lastCheck: lastCheck,
-            lastAutomaticAttempt: lastAttempt,
-            isBusy: isBusy,
-            interval: dailyCheckInterval
-        ) else { return }
-        checkForUpdates(origin: .scheduled)
-    }
-
-    /// Clears a visible "update available" or error prompt without touching a
-    /// download/install already in flight.
-    func dismissPrompt() {
-        switch phase {
-        case .available, .failed, .upToDate:
-            phase = .idle
-        case .idle, .checking, .downloading, .installing:
-            break
-        }
+        defaults.string(forKey: SettingsKey.automaticUpdateBlockedVersion) == version
     }
 
     private static func failureKind(for error: Error) -> FailureKind {

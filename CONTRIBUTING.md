@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **0.3.12（2026-12-23）**。开始改动前请阅读 README（[简体中文](README.md) · [English](README.en.md)）、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
+感谢你改进 WallpaperMac。项目是 macOS 13+ 的 Swift Package：UI 使用 SwiftUI/AppKit，领域模型与可测试策略位于独立的 `WallpaperMacCore` target。最新发布版本为 **1.0.0（2026-12-26）**。开始改动前请阅读 README（[简体中文](README.md) · [English](README.en.md)）、[安全政策](SECURITY.md) 和现有 [更新记录](CHANGELOG.md)。
 
 本项目采用 [MIT](LICENSE)。提交代码即表示你有权提交，并同意贡献按同一许可证发布。
 
@@ -74,7 +74,10 @@ open dist/WallpaperMac.app
 # 隔离验证锁屏同步、旧版恢复、Scene 渲染与视频编码（需要 macOS 图形会话）
 ./scripts/lock-screen-runtime-test.sh
 
-# 完整发布验证（已包含上面的构建、核心测试和锁屏运行验证）
+# 隔离验证自动检查、通知去重与延后提醒，使用模拟发布数据和通知接收器
+./scripts/update-runtime-test.sh
+
+# 完整发布验证（含上述构建、核心测试和运行验证）
 ./scripts/test.sh release
 
 git diff --check

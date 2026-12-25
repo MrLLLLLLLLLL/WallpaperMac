@@ -126,10 +126,28 @@ public struct UpdateChecker: Sendable {
 
     // MARK: - Network
 
+    /// An ETag can only be reused with the exact release endpoint and the
+    /// running version that produced the parsed result. Keep both in memory.
+    public struct Response: Sendable {
+        public let result: UpdateCheckResult
+        public let notBefore: Date?
+        fileprivate let apiURL: URL
+        fileprivate let currentVersion: String
+        fileprivate let etag: String?
+    }
+
     public func check() async throws -> UpdateCheckResult {
+        try await fetch(previous: nil).result
+    }
+
+    public func fetch(previous: Response?, now: @Sendable () async -> Date = { Date() }) async throws -> Response {
+        let cached = previous.flatMap {
+            $0.apiURL == apiURL && $0.currentVersion == currentVersion && $0.etag != nil ? $0 : nil
+        }
         var request = URLRequest(url: apiURL)
         request.timeoutInterval = 30
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue(cached?.etag, forHTTPHeaderField: "If-None-Match")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue(
             "WallpaperMac/\(currentVersion)",
@@ -148,16 +166,50 @@ public struct UpdateChecker: Sendable {
             throw UpdateCheckError.invalidResponse
         }
 
+        let notBefore = Self.retryDate(response: http, now: await now())
+        let result: UpdateCheckResult
+        var etag = http.value(forHTTPHeaderField: "ETag")
         switch http.statusCode {
         case 200..<300:
-            return try Self.parseLatestRelease(data: data, currentVersion: currentVersion)
+            result = try Self.parseLatestRelease(data: data, currentVersion: currentVersion)
+        case 304:
+            guard let cached else { throw UpdateCheckError.invalidResponse }
+            result = cached.result
+            etag = etag ?? cached.etag
         case 404:
             throw UpdateCheckError.notFound
         case 403, 429:
+            if let notBefore { throw UpdateCheckError.retryAfter(notBefore) }
             throw UpdateCheckError.rateLimited
         default:
+            if let notBefore { throw UpdateCheckError.retryAfter(notBefore) }
             throw UpdateCheckError.network("HTTP \(http.statusCode)")
         }
+        return Response(result: result, notBefore: notBefore, apiURL: apiURL,
+                        currentVersion: currentVersion, etag: etag)
+    }
+
+    public static func retryDate(response: HTTPURLResponse, now: Date) -> Date? {
+        var deadlines = [Date]()
+        if let retry = response.value(forHTTPHeaderField: "Retry-After") {
+            if let seconds = Int(retry), seconds > 0 {
+                deadlines.append(now.addingTimeInterval(TimeInterval(seconds)))
+            } else {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = TimeZone(secondsFromGMT: 0)
+                formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+                if let date = formatter.date(from: retry) { deadlines.append(date) }
+            }
+        }
+        // GitHub also sends the reset timestamp when plenty of quota remains.
+        let remaining = response.value(forHTTPHeaderField: "X-RateLimit-Remaining")
+        let limited = response.statusCode == 403 || response.statusCode == 429
+        if remaining == "0" || (limited && remaining == nil && deadlines.isEmpty),
+           let reset = response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Int.init) {
+            deadlines.append(Date(timeIntervalSince1970: TimeInterval(reset)))
+        }
+        return deadlines.filter { $0 > now }.max()
     }
 
     // MARK: - Helpers

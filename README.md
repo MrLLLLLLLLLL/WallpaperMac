@@ -1,4 +1,4 @@
-<img src="Assets/WallpaperMacLogo.svg" width="88" alt="WallpaperMac">
+<img src="Assets/WallpaperMacLogo.png" width="88" alt="WallpaperMac">
 
 # WallpaperMac
 
@@ -6,9 +6,9 @@
 
 WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支持**图片、视频、网页和 Wallpaper Engine 场景壁纸**。你可以直接浏览并下载 Steam 创意工坊的壁纸，为每块显示器设置独立的壁纸或自动轮播队列，还能让场景壁纸跟随鼠标产生 X-ray 透视和视差效果。
 
-**版本 0.3.12** · macOS 13 及以上 · 仅支持 Apple Silicon（M 系列芯片） · [MIT 许可](LICENSE)
+**版本 1.0.0** · macOS 13 及以上 · 仅支持 Apple Silicon（M 系列芯片） · [MIT 许可](LICENSE)
 
-**[官方网站](https://wallpapermac.mrleft-zjb.com)** · **[下载 DMG 安装包](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.12/WallpaperMac-v0.3.12-macOS.dmg)** · [发布页与校验文件](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12) · [更新记录](CHANGELOG.md)
+**[官方网站](https://wallpapermac.mrleft-zjb.com)** · **[下载 DMG 安装包](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v1.0.0/WallpaperMac-v1.0.0-macOS.dmg)** · [发布页与校验文件](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v1.0.0) · [更新记录](CHANGELOG.md)
 
 ## 界面预览
 
@@ -39,7 +39,7 @@ WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支
 
 ### 使用 DMG 安装
 
-1. 点击上方链接下载 `WallpaperMac-v0.3.12-macOS.dmg`。
+1. 点击上方链接下载 `WallpaperMac-v1.0.0-macOS.dmg`。
 2. 打开 DMG，将 `WallpaperMac.app` 拖入 `Applications`（应用程序）文件夹。
 3. 从“应用程序”启动，按引导选择壁纸库位置即可开始使用。
 
@@ -48,10 +48,10 @@ WallpaperMac 是一款原生 macOS 动态壁纸引擎与壁纸库管理器，支
 如需核对下载文件是否完整，可在“终端”中进入下载目录并运行：
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.12-macOS.dmg
+shasum -a 256 WallpaperMac-v1.0.0-macOS.dmg
 ```
 
-将输出结果与[发布页](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12)中 `WallpaperMac-v0.3.12-SHA256SUMS.txt` 的 DMG 一行对比即可。
+将输出结果与[发布页](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v1.0.0)中 `WallpaperMac-v1.0.0-SHA256SUMS.txt` 的 DMG 一行对比即可。
 
 ### 从旧版本升级
 
@@ -153,7 +153,10 @@ shasum -a 256 WallpaperMac-v0.3.12-macOS.dmg
 ### 10. 菜单栏与自动更新
 
 - **常驻菜单栏**：关闭主窗口不会退出应用。点击屏幕顶部菜单栏的 WallpaperMac 图标，可随时重新打开主窗口、暂停/恢复动态壁纸、静音、隐藏私密壁纸或彻底退出。
-- **自动更新**：默认每天检查一次 GitHub Release，发现新版本时提示。在“设置 → 启动与更新”中可开启“每天自动检查并安装更新”，更新包会经过 SHA-256 校验和 Ed25519 签名校验，安装失败会自动回滚。
+- 应用运行时默认约每 5 分钟检查一次 GitHub Releases，启动、唤醒或恢复联网时会补查。菜单栏红点和主窗口的**“有更新”**可直接打开更新页。网络故障或 GitHub 限流时会延后重试。
+- 在**“设置 → 启动与更新”**中可手动检查更新，或按需开启**“系统通知”**。开启后，应用会为每个可安装的新版本通知一次。选择**“明天提醒我”**可将该版本的提醒和自动安装延后 24 小时。
+- 更新页支持阅读和复制 Markdown 更新说明。安装后，点击**“本版更新说明”**即可离线查看当前版本的变更。
+- **“自动下载并安装更新”**默认关闭。开启后，应用在自动检查发现新版时下载更新包，通过 SHA-256 校验和 Ed25519 签名验证后安装并重启。安装失败时自动回滚。
 
 ## 技术概览与自行构建
 

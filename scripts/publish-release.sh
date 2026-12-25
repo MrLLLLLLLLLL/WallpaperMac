@@ -21,12 +21,7 @@ PUBLIC_KEY="${WALLPAPERMAC_UPDATE_SIGNING_PUBLIC_KEY:-$ROOT/secrets/WallpaperMac
 NOTES_FILE="$(mktemp "${TMPDIR:-/tmp}/wallpapermac-release-body.XXXXXX")"
 trap 'rm -f "$NOTES_FILE"' EXIT INT TERM
 
-awk -v version="$VERSION" '
-    index($0, "## [" version "] - ") == 1 { found = 1; next }
-    found && index($0, "## [") == 1 { exit }
-    found { print }
-' CHANGELOG.md > "$NOTES_FILE"
-[[ -s "$NOTES_FILE" ]] || { print -u2 "Missing CHANGELOG section for version $VERSION"; exit 1; }
+"$ROOT/scripts/lib/release-notes.sh" "$VERSION" > "$NOTES_FILE"
 
 for f in "$ZIP" "$ZIP.sig" "$DMG" "$SUMS"; do
     [[ -f "$f" ]] || { print -u2 "Missing release artifact: $f (run build-release.sh first)"; exit 1; }

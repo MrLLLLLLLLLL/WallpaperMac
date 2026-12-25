@@ -1,4 +1,4 @@
-<img src="Assets/WallpaperMacLogo.svg" width="88" alt="WallpaperMac">
+<img src="Assets/WallpaperMacLogo.png" width="88" alt="WallpaperMac">
 
 # WallpaperMac
 
@@ -6,9 +6,9 @@
 
 WallpaperMac is a native macOS live wallpaper engine and library manager for **images, videos, web pages, and Wallpaper Engine scenes**. Browse and download Steam Workshop wallpapers, assign independent wallpapers or rotating playlists to each display, and bring scenes to life with mouse-driven X-ray reveals and parallax.
 
-**Version 0.3.12** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
+**Version 1.0.0** · macOS 13 or later · Apple Silicon (M-series) only · [MIT License](LICENSE)
 
-**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v0.3.12/WallpaperMac-v0.3.12-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12) · [Changelog](CHANGELOG.md)
+**[Official Website](https://wallpapermac.mrleft-zjb.com)** · **[Download DMG](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/download/v1.0.0/WallpaperMac-v1.0.0-macOS.dmg)** · [Release & Checksums](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v1.0.0) · [Changelog](CHANGELOG.md)
 
 ## Screenshots
 
@@ -39,16 +39,16 @@ WallpaperMac is a native macOS live wallpaper engine and library manager for **i
 
 ### Install from DMG
 
-1. Download `WallpaperMac-v0.3.12-macOS.dmg` using the link above.
+1. Download `WallpaperMac-v1.0.0-macOS.dmg` using the link above.
 2. Open the DMG and drag `WallpaperMac.app` into `Applications`.
 3. Launch it from Applications and follow the onboarding prompt to choose a library folder.
 
 > **First launch**: The app is ad-hoc signed and is not notarized with an Apple Developer ID. Download only from this project's release page. If macOS says the developer cannot be verified, confirm the download source and choose "Open Anyway" in **System Settings → Privacy & Security**.
 
-To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v0.3.12-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v0.3.12):
+To verify your download, run this in the download folder and compare the output with the DMG entry in `WallpaperMac-v1.0.0-SHA256SUMS.txt` on the [release page](https://github.com/MrLLLLLLLLLL/WallpaperMac/releases/tag/v1.0.0):
 
 ```bash
-shasum -a 256 WallpaperMac-v0.3.12-macOS.dmg
+shasum -a 256 WallpaperMac-v1.0.0-macOS.dmg
 ```
 
 ### Upgrading from an older version
@@ -151,7 +151,10 @@ Turn on **Sync Current Wallpaper to Lock Screen** under **Settings → Interacti
 ### 10. Menu bar & automatic updates
 
 - **Menu bar app**: Closing the main window keeps WallpaperMac running. Use the menu bar icon to reopen the window, pause/resume playback, mute, hide private wallpapers, or quit.
-- **Automatic updates**: Checks GitHub Releases daily by default. Enable "Check and Install Updates Automatically" in **Settings → Launch & Updates** for hands-free updates. Packages are verified with SHA-256 and Ed25519 signatures, with automatic rollback on failure.
+- While running, WallpaperMac checks GitHub Releases about every five minutes by default. It also checks at launch, on wake and when connectivity returns. A menu bar dot and an **Update Available** button in the main window open the update page. Checks back off on network errors and respect GitHub rate limits.
+- In **Settings → Launch & Updates**, check manually or enable optional macOS notifications. Each version triggers one notification when ready to install. **Remind Me Tomorrow** defers reminders and automatic installation for that version for 24 hours.
+- Read formatted release notes and copy the original Markdown on the update page. After installing, select **Current Release Notes** to read the bundled notes offline.
+- **Automatically Download and Install Updates** is off by default. When enabled, automatic checks trigger a download, SHA-256 and Ed25519 verification, installation and a restart. Failed installations roll back automatically.
 
 ## Technical Overview & Building from Source
 

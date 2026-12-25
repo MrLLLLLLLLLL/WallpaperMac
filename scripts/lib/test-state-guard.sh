@@ -64,6 +64,10 @@ wm_state_guard_restore() {
             WallpaperMac.storageMode \
             WallpaperMac.autoCheckUpdates \
             WallpaperMac.autoInstallUpdates \
+            WallpaperMac.updateNotifications \
+            WallpaperMac.updateSchedule \
+            WallpaperMac.updateReminder \
+            WallpaperMac.lastUpdateCheckDate \
             WallpaperMac.lastAutomaticUpdateAttemptDate \
             WallpaperMac.automaticUpdateBlockedVersion \
             WallpaperMac.hideHiddenHotKey \

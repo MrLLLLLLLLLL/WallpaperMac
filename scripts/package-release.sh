@@ -26,6 +26,8 @@ swift build -c release
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/Assets/WallpaperMacLogo.png" "$APP/Contents/Resources/WallpaperMacLogo.png"
+"$ROOT/scripts/lib/release-notes.sh" "$VERSION" > "$APP/Contents/Resources/ReleaseNotes.md"
 cp "$BUILD" "$APP/Contents/MacOS/WallpaperMac"
 chmod +x "$APP/Contents/MacOS/WallpaperMac"
 

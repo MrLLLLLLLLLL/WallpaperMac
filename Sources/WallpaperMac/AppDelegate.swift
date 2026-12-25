@@ -9,6 +9,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminationTask: Task<Void, Never>?
     private var terminationPrepared = false
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UpdateNotifications.shared.connect()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureMainMenu()
         // Apply the saved app appearance before any window is created so the
@@ -22,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController = StatusBarController(
             showMainWindow: { [weak self] in self?.showMainWindow() },
             showSettings: { [weak self] in self?.showSettingsWindow() },
+            showUpdates: { [weak self] in self?.showUpdateSettings() },
             openLibrary: { [weak self] in self?.openLibrary() },
             quitApplication: { [weak self] in self?.requestApplicationTermination() }
         )
@@ -42,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let failure = UpdateInstallJournal.takeFailure() {
             // Do not automatically reinstall the same version after a
             // detached-install failure. The journal's failure is shown to the
-            // user, while the next daily check may discover a different one.
+            // user, while the next check may discover a different one.
             if let version = failure.version {
                 UserDefaults.standard.set(version, forKey: SettingsKey.automaticUpdateBlockedVersion)
             }
@@ -51,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Daily checks and optional unattended installs run for the whole
+        // Scheduled checks and optional unattended installs run for the whole
         // menu-bar session, independent of the settings UI.
         UpdateService.shared.updateAutomaticPreferences()
 
@@ -294,11 +299,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func showSettingsWindow() {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController()
+            settingsWindowController = SettingsWindowController(updateService: .shared)
         }
         settingsWindowController?.showWindow(nil)
         settingsWindowController?.window?.makeKeyAndOrderFront(nil)
         activateApplication()
+    }
+
+    func showUpdateSettings(fromNotification: Bool = false) {
+        showSettingsWindow()
+        settingsWindowController?.showUpdates()
+        // A notification can outlive the process that posted it. Obtain a
+        // fresh release before offering actions in a newly launched app.
+        let service = UpdateService.shared
+        if fromNotification, service.phase == .idle {
+            service.scheduleCheck(.manual)
+        }
     }
 
     /// A direct-exec launched copy can start behind the previously active app.

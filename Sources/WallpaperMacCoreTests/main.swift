@@ -1016,17 +1016,17 @@ func testHotKeyShortcutValidationAndPersistence() throws {
 func testUpdateAutomationPreferencesGateSchedulingAndInstall() throws {
     let now = Date()
     let defaults = UpdateAutomationPreferences()
-    try expect(defaults.shouldScheduleDailyCheck, "daily checks should remain enabled by default")
+    try expect(defaults.automaticCheckEnabled, "automatic checks should remain enabled by default")
     try expect(!defaults.shouldInstallAutomatically, "unattended installs must be opt-in")
     try expect(defaults.shouldCheck(now: now, lastCheck: nil), "a missing last-check date should trigger the first check")
-    try expect(!defaults.shouldCheck(now: now, lastCheck: now), "a check within 24 hours should be throttled")
+    try expect(!defaults.shouldCheck(now: now, lastCheck: now), "a second immediate check should be throttled")
     try expect(
-        defaults.shouldCheck(now: now.addingTimeInterval(24 * 60 * 60), lastCheck: now),
-        "a check exactly 24 hours later should be allowed"
+        defaults.shouldCheck(now: now.addingTimeInterval(5 * 60), lastCheck: now),
+        "a check exactly five minutes later should be allowed"
     )
     try expect(
         !defaults.shouldCheck(
-            now: now.addingTimeInterval(60 * 60),
+            now: now.addingTimeInterval(4 * 60),
             lastCheck: now.addingTimeInterval(-24 * 60 * 60),
             lastAutomaticAttempt: now
         ),
@@ -1044,7 +1044,7 @@ func testUpdateAutomationPreferencesGateSchedulingAndInstall() throws {
     let automatic = UpdateAutomationPreferences(dailyCheckEnabled: true, automaticInstallEnabled: true)
     try expect(automatic.shouldInstallAutomatically, "enabling both switches should allow automatic installation")
     let checksDisabled = UpdateAutomationPreferences(dailyCheckEnabled: false, automaticInstallEnabled: true)
-    try expect(!checksDisabled.shouldScheduleDailyCheck, "disabling checks must stop the daily timer")
+    try expect(!checksDisabled.automaticCheckEnabled, "disabling checks must stop the timer")
     try expect(!checksDisabled.shouldInstallAutomatically, "disabling checks must also stop unattended installs")
     try expect(!checksDisabled.shouldCheck(now: now, lastCheck: nil), "disabled checks must not run even without a last-check date")
 }
@@ -4817,6 +4817,15 @@ let tests: [(String, () throws -> Void)] = [
     }),
     ("validates and round trips custom hotkeys", testHotKeyShortcutValidationAndPersistence),
     ("gates automatic update checks and installation", testUpdateAutomationPreferencesGateSchedulingAndInstall),
+    ("schedules update checks and handles network recovery", testUpdateScheduleAndNetworkRecovery),
+    ("persists update rate limits across relaunches", testUpdateRateLimitPersistence),
+    ("interprets update retry and quota headers", testUpdateRateLimitHeaders),
+    ("revalidates update responses using ETags", { try runAsyncTest { try await testUpdateETagRevalidation() } }),
+    ("deduplicates update notifications and defers downloads", testUpdateReminderPersistence),
+    ("restores one update notification after a 24-hour snooze", testUpdateReminderAfterSnooze),
+    ("reads legacy update notes and empty sections", testReleaseNotesLegacySections),
+    ("renders structured update Markdown", testReleaseNotesMarkdown),
+    ("limits update links and removes remote image references", testReleaseNotesLimitLinksAndImages),
     ("suspends on screen sleep and session inactivity", testScreenSleepAndSessionInactivityAlwaysSuspend),
     ("converts fullscreen geometry quartz to cocoa", testFullscreenGeometryConvertsQuartzToCocoa),
     ("tolerates menu bar inset in fullscreen detection", testFullscreenGeometryToleratesMenuBarInset),

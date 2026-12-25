@@ -922,9 +922,11 @@ private struct PrimaryNavigationRailView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Image(systemName: "square.stack.3d.up.fill")
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(AppTheme.Palette.accent)
+            Image(nsImage: AppArtwork.logo)
+                .renderingMode(.original)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
                 .frame(width: 42, height: 42)
                 .padding(.top, 8)
                 .help("WallpaperMac")
@@ -952,6 +954,8 @@ private struct PrimaryNavigationRailView: View {
             }
 
             Spacer(minLength: 8)
+
+            NavigationUpdateButton()
 
             ThemeIconButton(systemName: "gearshape", help: "设置") {
                 (NSApp.delegate as? AppDelegate)?.showSettingsWindow()
@@ -998,6 +1002,29 @@ private struct PrimaryNavigationRailView: View {
         .help(title)
         .accessibilityLabel(title)
         .accessibilityValue(isSelected ? "已选中" : "")
+    }
+}
+
+private struct NavigationUpdateButton: View {
+    @ObservedObject private var service = UpdateService.shared
+
+    var body: some View {
+        if case .available(let update) = service.phase {
+            Button {
+                (NSApp.delegate as? AppDelegate)?.showUpdateSettings()
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "arrow.down.circle.fill").font(.system(size: 17))
+                    Text("有更新").font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(AppTheme.Palette.accent)
+                .frame(width: 64, height: 46)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("查看 WallpaperMac \(update.version) 的更新说明")
+            .accessibilityLabel("查看 \(update.version) 更新说明")
+        }
     }
 }
 

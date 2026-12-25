@@ -15,21 +15,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var updatePhaseObservation: AnyCancellable?
     private let showMainWindow: () -> Void
     private let showSettings: () -> Void
+    private let showUpdates: () -> Void
     private let openLibrary: () -> Void
     private let quitApplication: () -> Void
 
-    private lazy var normalStatusImage = Self.makeStatusImage(showUpdateBadge: false)
-    private lazy var updateStatusImage = Self.makeStatusImage(showUpdateBadge: true)
+    private let updateDot = NSView()
 
     init(
         showMainWindow: @escaping () -> Void,
         showSettings: @escaping () -> Void,
+        showUpdates: @escaping () -> Void,
         openLibrary: @escaping () -> Void,
         quitApplication: @escaping () -> Void
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.showMainWindow = showMainWindow
         self.showSettings = showSettings
+        self.showUpdates = showUpdates
         self.openLibrary = openLibrary
         self.quitApplication = quitApplication
         super.init()
@@ -39,38 +41,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func configureStatusItem() {
-        // Use a deterministic monochrome icon so the menu extra remains visible
-        // even if the system symbol catalog is unavailable.
         statusItem.length = NSStatusItem.variableLength
         statusItem.isVisible = true
 
         guard let button = statusItem.button else { return }
-        button.image = normalStatusImage
-        // Keep the short label visible as a fallback and as an accessible name
-        // when the menu bar chooses not to render template artwork.
+        if let logo = AppArtwork.logo.copy() as? NSImage {
+            logo.size = NSSize(width: 20, height: 20)
+            logo.isTemplate = false
+            button.image = logo
+            button.imagePosition = .imageLeading
+        }
         button.title = "WM"
         button.imageScaling = .scaleProportionallyDown
         button.toolTip = "WallpaperMac"
         button.setAccessibilityLabel("WallpaperMac")
-    }
-
-    private static func makeStatusImage(showUpdateBadge: Bool) -> NSImage {
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-            NSColor.black.setStroke()
-            let back = NSBezierPath(roundedRect: NSRect(x: 2, y: 5, width: 10, height: 9), xRadius: 2, yRadius: 2)
-            back.lineWidth = 1.5
-            back.stroke()
-            let front = NSBezierPath(roundedRect: NSRect(x: 6, y: 2, width: 10, height: 9), xRadius: 2, yRadius: 2)
-            front.lineWidth = 1.5
-            front.stroke()
-            if showUpdateBadge {
-                NSColor.black.setFill()
-                NSBezierPath(ovalIn: NSRect(x: 12.5, y: 12.5, width: 5, height: 5)).fill()
-            }
-            return true
-        }
-        image.isTemplate = true
-        return image
+        // The update indicator is independent of the original artwork.
+        updateDot.isHidden = true
+        updateDot.wantsLayer = true
+        updateDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+        updateDot.layer?.cornerRadius = 2.5
+        updateDot.translatesAutoresizingMaskIntoConstraints = false
+        button.addSubview(updateDot)
+        NSLayoutConstraint.activate([
+            updateDot.widthAnchor.constraint(equalToConstant: 5),
+            updateDot.heightAnchor.constraint(equalToConstant: 5),
+            updateDot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -1),
+            updateDot.topAnchor.constraint(equalTo: button.topAnchor, constant: 2)
+        ])
     }
 
     private func configureMenu() {
@@ -186,20 +183,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             updateItem.title = "正在安装更新 \(update.version)…"
             updateItem.isHidden = false
             showUpdateBadge(version: update.version)
-        case .idle, .checking, .upToDate, .failed:
+        case .failed:
+            updateItem.title = "更新失败，查看详情…"
+            updateItem.isHidden = false
+            updateDot.isHidden = false
+            statusItem.button?.toolTip = "WallpaperMac 更新失败"
+            statusItem.button?.setAccessibilityLabel("WallpaperMac，更新失败")
+        case .idle, .upToDate:
             updateItem.isHidden = true
             clearUpdateBadge()
         }
     }
 
     private func showUpdateBadge(version: String) {
-        statusItem.button?.image = updateStatusImage
+        updateDot.isHidden = false
         statusItem.button?.toolTip = "WallpaperMac：发现新版本 \(version)"
         statusItem.button?.setAccessibilityLabel("WallpaperMac，发现新版本 \(version)")
     }
 
     private func clearUpdateBadge() {
-        statusItem.button?.image = normalStatusImage
+        updateDot.isHidden = true
         statusItem.button?.toolTip = "WallpaperMac"
         statusItem.button?.setAccessibilityLabel("WallpaperMac")
     }
@@ -217,7 +220,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showUpdateSettingsAction() {
-        showSettings()
+        showUpdates()
     }
 
     @objc private func togglePlaybackAction() {

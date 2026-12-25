@@ -3,7 +3,8 @@ import Foundation
 /// A GitHub release that is newer than the running application.
 public struct AvailableUpdate: Equatable, Sendable {
     public let version: String
-    public let releaseNotes: String
+    public let notes: ReleaseNotes
+    public var releaseNotes: String { notes.markdown }
     public let releasePageURL: URL
     public let zipURL: URL
     /// Published asset size, so the settings UI can show the package size
@@ -12,6 +13,7 @@ public struct AvailableUpdate: Equatable, Sendable {
     public let checksumsURL: URL?
     public let signatureURL: URL?
     public let publishedAt: Date?
+    public var hasVerificationAssets: Bool { checksumsURL != nil && signatureURL != nil }
 
     public init(
         version: String,
@@ -24,7 +26,7 @@ public struct AvailableUpdate: Equatable, Sendable {
         publishedAt: Date?
     ) {
         self.version = version
-        self.releaseNotes = releaseNotes
+        self.notes = ReleaseNotes(markdown: releaseNotes)
         self.releasePageURL = releasePageURL
         self.zipURL = zipURL
         self.downloadSizeBytes = downloadSizeBytes
@@ -43,6 +45,7 @@ public enum UpdateCheckError: Error, Equatable, Sendable, LocalizedError {
     case invalidCurrentVersion(String)
     case network(String)
     case rateLimited
+    case retryAfter(Date)
     case notFound
     case invalidResponse
     case missingAsset(String)
@@ -57,6 +60,8 @@ public enum UpdateCheckError: Error, Equatable, Sendable, LocalizedError {
             return "网络请求失败：\(message)"
         case .rateLimited:
             return "检查更新过于频繁，请稍后再试"
+        case .retryAfter(let date):
+            return "GitHub 暂时限制了请求，将在 \(date.formatted(date: .omitted, time: .standard)) 后重试。"
         case .notFound:
             return "未找到任何发布版本"
         case .invalidResponse:
