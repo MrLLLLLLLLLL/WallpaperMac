@@ -176,13 +176,14 @@ WORKSHOP_BUTTON="创意工坊"
 VIDEO_BUTTON="工坊类型筛选：视频"
 WEB_BUTTON="工坊类型筛选：网页"
 SCENE_BUTTON="工坊类型筛选：场景"
+PRESETS_BUTTON="工坊类型筛选：显示预设"
 
 wait_for_control press "$WORKSHOP_BUTTON" || {
     echo 'Workshop navigation control is unavailable through Accessibility' >&2
     exit 1
 }
 sleep 1
-for button in "$VIDEO_BUTTON" "$WEB_BUTTON" "$SCENE_BUTTON"; do
+for button in "$VIDEO_BUTTON" "$WEB_BUTTON" "$SCENE_BUTTON" "$PRESETS_BUTTON"; do
     wait_for_control value "$button" || {
         screencapture -x "$TEST_ROOT/ui-screenshot.png" >/dev/null 2>&1 || true
         printf 'Workshop type control is unavailable: %s\n' "$button" >&2
@@ -190,17 +191,27 @@ for button in "$VIDEO_BUTTON" "$WEB_BUTTON" "$SCENE_BUTTON"; do
     }
 done
 
-# No selected type means all items are shown, including presets, applications
-# and unknown types. Selecting types is an explicit, user-driven filter.
+# Presets are independent of normal types and require an explicit opt-in.
 assert_control_value "$VIDEO_BUTTON" '未选'
 assert_control_value "$SCENE_BUTTON" '未选'
 assert_control_value "$WEB_BUTTON" '未选'
+assert_control_value "$PRESETS_BUTTON" '未选'
 
 ax_control press "$WEB_BUTTON" >/dev/null
 sleep 0.5
 assert_control_value "$WEB_BUTTON" '已选'
 assert_control_value "$VIDEO_BUTTON" '未选'
 assert_control_value "$SCENE_BUTTON" '未选'
+assert_control_value "$PRESETS_BUTTON" '未选'
+
+ax_control press "$PRESETS_BUTTON" >/dev/null
+sleep 0.5
+assert_control_value "$PRESETS_BUTTON" '已选'
+assert_control_value "$WEB_BUTTON" '已选'
+ax_control press "$PRESETS_BUTTON" >/dev/null
+sleep 0.5
+assert_control_value "$PRESETS_BUTTON" '未选'
+assert_control_value "$WEB_BUTTON" '已选'
 
 ax_control press "$VIDEO_BUTTON" >/dev/null
 sleep 0.5
@@ -216,6 +227,12 @@ ax_control press "$SCENE_BUTTON" >/dev/null
 sleep 2
 assert_control_value "$SCENE_BUTTON" '未选'
 assert_control_value "$WEB_BUTTON" '已选'
+ax_control press "$PRESETS_BUTTON" >/dev/null
+sleep 0.5
+ax_control press "清除全部筛选条件" >/dev/null
+sleep 0.5
+assert_control_value "$PRESETS_BUTTON" '未选'
+assert_control_value "$WEB_BUTTON" '未选'
 sleep 4
 screencapture -x "$TEST_ROOT/ui-screenshot.png" >/dev/null 2>&1 || true
 

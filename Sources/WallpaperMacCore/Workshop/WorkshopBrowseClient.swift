@@ -2,9 +2,8 @@ import Foundation
 
 /// One tile in the Workshop browse grid.
 public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
-    /// Kept for source compatibility with older callers. The Workshop browser does
-    /// not hide presets, customizable/interactive items, applications, or unknown types.
-    public static let hiddenBrowseTagNames: [String] = []
+    /// Default exclusions only. A query can explicitly include presets.
+    public static let hiddenBrowseTagNames = ["Preset"]
 
     public let id: String
     public let title: String
@@ -48,21 +47,21 @@ public struct WorkshopBrowseItem: Identifiable, Equatable, Sendable {
         return nil
     }
 
-    /// Compatibility property: browsing no longer suppresses any Wallpaper Engine item.
-    public var isHiddenFromBrowse: Bool { false }
-
-    /// Every available Wallpaper Engine Workshop item is visible, including presets,
-    /// applications and items whose type cannot be inferred from Steam tags.
-    public var isBrowseable: Bool { true }
+    /// Default visibility for callers without a query.
+    public var isHiddenFromBrowse: Bool { isPreset }
+    public var isBrowseable: Bool { !isHiddenFromBrowse }
 
     public var isPreset: Bool {
-        tags.contains { Self.normalizedTag($0) == "preset" }
+        tags.contains(where: Self.isPresetTag)
+    }
+
+    static func isPresetTag(_ tag: String) -> Bool {
+        normalizedTag(tag) == "preset"
     }
 
     /// Tag-level download eligibility; the import planner validates the
-    /// downloaded project's manifest and entry files. Presets remain visible,
-    /// but are not offered as standalone downloads because their dependency is
-    /// a separate Workshop item.
+    /// downloaded project's manifest and entry files. Presets depend on a
+    /// separate Workshop item and are never standalone downloads.
     public var isImportable: Bool {
         (kind == .video || kind == .web || kind == .scene) && !isPreset
     }
@@ -89,10 +88,8 @@ public struct WorkshopBrowsePage: Equatable, Sendable {
     }
 }
 
-/// Fetches Steam's public Workshop browse pages for Wallpaper Engine and
-/// enriches the ids with `GetPublishedFileDetails` (title, preview, tags).
-/// Browse itself needs no login; steamcommunity.com must be reachable
-/// (mainland China typically needs a system proxy for that host).
+/// Each client owns one session's caches. A Steam Community loader supplies
+/// complete items directly. Guests use the public listing and details API.
 public actor WorkshopBrowseClient {
     public enum BrowseError: Error, Equatable, Sendable, LocalizedError {
         case network(String)
@@ -101,6 +98,7 @@ public actor WorkshopBrowseClient {
         case emptyPage
         case detailsUnavailable
         case videoProjectsOnly
+        case presetHidden
 
         public var errorDescription: String? {
             switch self {
@@ -116,6 +114,8 @@ public actor WorkshopBrowseClient {
                 return "已找到此页工坊条目，但 Steam 暂未返回条目详情。请重试，当前页不会被当作末页。"
             case .videoProjectsOnly:
                 return "只能查看 Wallpaper Engine 创意工坊中当前可访问的条目。"
+            case .presetHidden:
+                return "这是预设壁纸。勾选「显示预设」后可查看。"
             }
         }
     }
@@ -125,6 +125,7 @@ public actor WorkshopBrowseClient {
 
     private let session: URLSession
     private let metadataClient: WorkshopMetadataClient
+    private let community: WorkshopCommunityPage.Loader?
     private struct CachedPage {
         let value: WorkshopBrowsePage
         let storedAt: Date
@@ -135,9 +136,14 @@ public actor WorkshopBrowseClient {
     private let maximumCachedPages = 42
     private let listingRetryLimit = 3
 
-    public init(session: URLSession = .shared, metadataClient: WorkshopMetadataClient = WorkshopMetadataClient()) {
+    public init(
+        session: URLSession = .shared,
+        metadataClient: WorkshopMetadataClient = WorkshopMetadataClient(),
+        community: WorkshopCommunityPage.Loader? = nil
+    ) {
         self.session = session
         self.metadataClient = metadataClient
+        self.community = community
     }
 
     /// Builds the public browse URL from a query. Required tags are conjunctive;
@@ -163,6 +169,9 @@ public actor WorkshopBrowseClient {
         items.append(contentsOf: query.excludedKindTags
             .map { ("excludedtags[]", $0) })
         items.append(contentsOf: query.excludedAgeRatingTags.map { ("excludedtags[]", $0) })
+        if !query.showPresets {
+            items.append(contentsOf: WorkshopBrowseItem.hiddenBrowseTagNames.map { ("excludedtags[]", $0) })
+        }
         let unreserved = CharacterSet(
             charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
         )
@@ -243,9 +252,7 @@ public actor WorkshopBrowseClient {
             return cached.value
         }
         let listing = try await browseListing(for: query)
-        let result = try await loadDetails(for: listing, query: query)
-        cache(result, for: query)
-        return result
+        return try await loadDetails(for: listing, query: query)
     }
 
     /// Returns server-rendered names and previews before the slower details API
@@ -292,19 +299,12 @@ public actor WorkshopBrowseClient {
             let byID = Dictionary(uniqueKeysWithValues: details.map { ($0.id, $0) })
             // `enrich` has already established Steam availability and the consumer
             // app. Do not let placeholder cards for unavailable or non-Wallpaper-
-            // Engine items back into the enriched page; no wallpaper kind is filtered.
-            enrichedItems = listing.items.compactMap { byID[$0.id] }
+            // Engine items back into the enriched page.
+            enrichedItems = listing.items.compactMap { $0.metadataLoaded ? $0 : byID[$0.id] }
         }
-        // Type selections are explicit user filters. Without one, retain every
-        // available item instead of dropping presets, applications or unknown types.
-        let matchingItems = query.map { query in
-            enrichedItems.filter { item in
-                let matchesKind = query.kindFilters.isEmpty
-                    ? !query.excludedKinds.contains(item.kind)
-                    : query.kindFilters.contains(item.kind)
-                return matchesKind && query.matchesAnySelectedTag(in: item.tags)
-            }
-        } ?? enrichedItems
+        // Steam sometimes returns excluded tags. Check again before caching or
+        // showing tiles, including those from prefetched pages.
+        let matchingItems = enrichedItems.filter((query ?? WorkshopBrowseQuery()).matches)
         let result = WorkshopBrowsePage(
             items: matchingItems,
             page: listing.page,
@@ -345,7 +345,7 @@ public actor WorkshopBrowseClient {
             return true
         case .httpStatus(let status):
             return status == 429 || (500...599).contains(status)
-        case .layoutChanged, .emptyPage, .detailsUnavailable, .videoProjectsOnly:
+        case .layoutChanged, .emptyPage, .detailsUnavailable, .videoProjectsOnly, .presetHidden:
             return false
         }
     }
@@ -359,10 +359,17 @@ public actor WorkshopBrowseClient {
 
     private func fetchListing(for query: WorkshopBrowseQuery) async throws -> WorkshopBrowsePage {
         let url = Self.browseURL(for: query)
+        if let community {
+            let result = try await community(url)
+            try Task.checkCancellation()
+            guard result.page.page == query.page else { throw BrowseError.layoutChanged }
+            return result.page
+        }
         var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
         request.timeoutInterval = 25
         request.setValue(
-            "WallpaperMac/0.3.4 (macOS; public Workshop browser)",
+            "WallpaperMac (macOS; public Workshop browser)",
             forHTTPHeaderField: "User-Agent"
         )
 
@@ -383,7 +390,6 @@ public actor WorkshopBrowseClient {
 
         let ids = Self.itemIDs(in: pageHTML)
         guard !ids.isEmpty else {
-            if query.page <= 1 { throw BrowseError.layoutChanged }
             if Self.isConfirmedEmptyPage(pageHTML) {
                 return WorkshopBrowsePage(items: [], page: query.page, hasNext: false)
             }
@@ -422,13 +428,15 @@ public actor WorkshopBrowseClient {
             pages.append(query.page + distance)
             if query.page - distance >= 1 { pages.append(query.page - distance) }
         }
+        var hasMore = pageCache[query]?.value.hasNext ?? true
         for pageNumber in pages {
             guard !Task.isCancelled else { return }
+            if pageNumber > query.page && !hasMore { continue }
             var pageQuery = query
             pageQuery.page = pageNumber
             do {
                 let result = try await browse(for: pageQuery)
-                if pageNumber > query.page, !result.hasNext { return }
+                if pageNumber > query.page { hasMore = result.hasNext }
             } catch is CancellationError {
                 return
             } catch {
@@ -458,12 +466,21 @@ public actor WorkshopBrowseClient {
     }
 
     /// Looks up a single item (paste-a-link path) as a page of one.
-    public func lookup(itemID: String) async throws -> WorkshopBrowseItem {
-        let meta = try await metadataClient.fetch(itemID: itemID)
-        let item = Self.tile(from: meta)
-        guard meta.isAvailable, meta.isWallpaperEngineItem else {
-            throw BrowseError.videoProjectsOnly
+    public func lookup(itemID: String, showPresets: Bool = false) async throws -> WorkshopBrowseItem {
+        let url = try WorkshopCommunityPage.detailURL(itemID: itemID)
+        let item: WorkshopBrowseItem
+        if let community {
+            let result = try await community(url)
+            try Task.checkCancellation()
+            guard result.page.items.count == 1, let match = result.page.items.first,
+                  match.id == itemID else { throw WorkshopMetadataError.unavailable }
+            item = match
+        } else {
+            let meta = try await metadataClient.fetch(itemID: itemID)
+            guard meta.isAvailable, meta.isWallpaperEngineItem else { throw BrowseError.videoProjectsOnly }
+            item = Self.tile(from: meta)
         }
+        guard showPresets || !item.isPreset else { throw BrowseError.presetHidden }
         return item
     }
 

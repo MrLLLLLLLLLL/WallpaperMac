@@ -1,8 +1,7 @@
 import SwiftUI
 import WallpaperMacCore
 
-/// Steam account login form. Used from Settings and when a Workshop download
-/// needs a session; browsing itself is anonymous.
+/// SteamCMD login for downloads. Community browsing has a separate Steam sign-in.
 struct SteamLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
     /// Called after a successful login so the caller can continue (e.g. start

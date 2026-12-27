@@ -371,7 +371,7 @@ private struct SettingsView: View {
                     "同步当前壁纸到锁屏",
                     description: LockScreenAerial.supported
                         ? "要独立同步，请在系统“墙纸”中关闭“在所有空间中显示”，为每块屏幕选用不同的 Apple 航拍，并开启“显示为屏幕保护程序”。"
-                        : "各屏幕使用自己的静态画面。每块屏幕的轮播每 6 小时最多同步一次，测得系统图片缓存达到 1 GiB 时暂停更新。",
+                        : "各屏幕使用自己的静态画面。每块屏幕的轮播每 6 小时最多同步一次，系统图片缓存达到 1 GiB 时暂停更新。开启自动清理后改用下方设置的总上限。",
                     binding: Binding(get: { lockScreenSyncEnabled }, set: { enabled in
                         if enabled {
                             confirmLockScreenSync = true
@@ -542,7 +542,11 @@ private struct SettingsView: View {
                             .buttonStyle(AccentActionButtonStyle(compact: true))
                         }
                     }
-                    Text("浏览创意工坊列表不需要登录；下载壁纸需要拥有 Wallpaper Engine 的 Steam 账号。密码只交给 SteamCMD 的 stdin，本应用不保存密码；登录成功后会话缓存在本地 SteamHome。")
+                    Text("登录后优先通过 Steam 社区查询壁纸。若要按账号偏好浏览，请在创意工坊右上角登录 Steam 社区。退出下载账号也会清除本应用的社区登录。")
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("下载需要拥有 Wallpaper Engine 的 Steam 账号。密码只通过标准输入交给 SteamCMD，应用不保存密码。登录成功后由 SteamCMD 在本机缓存会话。")
                         .font(AppTheme.Typography.micro)
                         .foregroundStyle(AppTheme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1305,6 +1309,7 @@ enum SettingsKey {
     static func lockScreenSyncEnabled(useAerial: Bool) -> String {
         useAerial ? "WallpaperMac.lockScreenFollowDesktopEnabled" : "WallpaperMac.lockScreenSyncEnabled"
     }
+    static let lockScreenCachePolicy = "WallpaperMac.lockScreenCachePolicy"
     static let lockScreenIncludeHidden = "WallpaperMac.lockScreenIncludeHidden"
     static let lockScreenLastQueueWrites = "WallpaperMac.lockScreenLastQueueWrites"
     static let lockScreenLastLegacyQueueWrite = "WallpaperMac.lockScreenLastLegacyQueueWrite"

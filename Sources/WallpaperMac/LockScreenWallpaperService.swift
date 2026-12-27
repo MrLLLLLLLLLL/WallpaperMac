@@ -28,7 +28,11 @@ final class LockScreenWallpaperService: ObservableObject {
     static let shared = LockScreenWallpaperService(
         defaults: .standard,
         support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
-        refreshAerial: LockScreenAerial.reloadSystemAerials
+        refreshAerial: LockScreenAerial.reloadSystemAerials,
+        // App-level regression launches may share the user's defaults. They
+        // must never start a real cleanup timer. Isolated probes inject their
+        // own controller and operate solely on synthetic fixtures.
+        cacheController: ProcessInfo.processInfo.environment["WALLPAPERMAC_TEST_DISABLE_AUTO_CLEANUP"] == "1" ? nil : .shared
     )
 
     struct Context {
@@ -52,6 +56,37 @@ final class LockScreenWallpaperService: ObservableObject {
         let properties: [String: WorkshopJSONValue]
         let defaults: [String: WorkshopJSONValue]
     }
+
+    /// macOS keys Aerial BMPs by slot, display geometry and source mtime.
+    /// Reuse a date only for the same public, file-backed rendition. Never
+    /// retain a movie, path or persisted history just to reuse a system BMP.
+    private struct AerialRevision: Equatable {
+        let item: UUID
+        let slot: UUID
+        let type: WallpaperType
+        let size: CGSize
+        let fit: WallpaperFitMode
+        let device: dev_t
+        let inode: ino_t
+        let bytes: Int64
+        let modified: Int
+        let modifiedNanos: Int
+        let changed: Int
+        let changedNanos: Int
+
+        static func read(_ input: Input) async -> Self? {
+            guard let slot = input.slot, !input.hidden, input.type == .video || input.type == .image,
+                  input.source.isFileURL else { return nil }
+            var file = stat()
+            guard lstat(input.source.path, &file) == 0, file.st_mode & S_IFMT == S_IFREG else { return nil }
+            return Self(item: input.id, slot: slot, type: input.type, size: input.size, fit: input.fitMode,
+                        device: file.st_dev, inode: file.st_ino, bytes: file.st_size,
+                        modified: file.st_mtimespec.tv_sec, modifiedNanos: file.st_mtimespec.tv_nsec,
+                        changed: file.st_ctimespec.tv_sec, changedNanos: file.st_ctimespec.tv_nsec)
+        }
+    }
+
+    private var cacheDates: [(revision: AerialRevision, date: Date)] = []
 
     private struct Target {
         let item: WallpaperItem
@@ -90,6 +125,11 @@ final class LockScreenWallpaperService: ObservableObject {
     private let queueSpacing: TimeInterval
     private let now: () -> Date
     private let measureLegacyCache: () async throws -> LockScreenStorage.Usage
+    private let cacheController: LockScreenCacheController?
+    private var legacyLimit: Int64 {
+        guard let policy = cacheController?.policy, policy.enabled else { return LockScreenCachePolicy.gibibyte }
+        return policy.limits.maximumBytes
+    }
     private let prepareMovie: (WallpaperItem, CGSize, WallpaperFitMode, CGImage?, URL) async throws -> URL
     private var legacy: LockScreenLegacyDesktop?
     private var workspace: LockScreenWorkspace?
@@ -115,6 +155,7 @@ final class LockScreenWallpaperService: ObservableObject {
         defaults: UserDefaults,
         support: URL,
         refreshAerial: @escaping () -> Void,
+        cacheController: LockScreenCacheController? = nil,
         useAerial: Bool? = nil,
         desktopAccess: LockScreenLegacyDesktop.Access = .init(),
         installSpacing: Duration = .seconds(30),
@@ -137,6 +178,7 @@ final class LockScreenWallpaperService: ObservableObject {
         self.queueSpacing = queueSpacing
         self.now = now
         self.measureLegacyCache = measureLegacyCache
+        self.cacheController = cacheController
         self.lastLegacyQueueInstall = defaults.dictionary(forKey: SettingsKey.lockScreenLastQueueWrites) as? [String: Date] ?? [:]
         self.prepareMovie = prepareMovie
         aerial = LockScreenAerial(support: support, refresh: refreshAerial)
@@ -170,6 +212,14 @@ final class LockScreenWallpaperService: ObservableObject {
 
     func configure(context: Context) {
         self.context = context
+        cacheController?.onMeasurement = { [weak self] summary in
+            guard let self, !self.useAerial, self.failures.values.contains(where: { $0.quotaReached }) else { return }
+            let usage = self.cacheController?.policy.enabled == true ? summary.combined : summary.image
+            guard let bytes = usage.allocatedBytes, bytes < self.legacyLimit else { return }
+            self.failures = self.failures.filter { !$0.value.quotaReached }
+            self.synchronizeAll()
+        }
+        cacheController?.start()
         migrateLegacyPreference()
         updatePreference()
     }
@@ -211,7 +261,7 @@ final class LockScreenWallpaperService: ObservableObject {
         let frame = display.screen.frame
         let scale = display.screen.backingScaleFactor
         let size = LockScreenMedia.boundedSize(CGSize(width: frame.width * scale, height: frame.height * scale))
-        let source = item.playbackURL ?? item.entryURL ?? item.sourceURL
+        let source = item.playbackURL ?? (item.type == .video ? item.sourceURL : item.entryURL ?? item.sourceURL)
         let fit = item.effectiveFitMode(global: context.fitMode())
         let web = item.type == .web
         let usesProperties = item.type == .scene || web
@@ -350,7 +400,9 @@ final class LockScreenWallpaperService: ObservableObject {
             if let issue = failures[id] {
                 plan.errors.append("\(display.name) · \(issue.message)")
                 if issue.waitingForWeb { plan.messages[id] = "正在等待网页加载完成" }
-                if issue.quotaReached { plan.messages[id] = "系统图片缓存已达 1 GiB，暂停更新" }
+                if issue.quotaReached {
+                    plan.messages[id] = "系统墙纸缓存已达 \(LockScreenCachePolicy.number(legacyLimit)) GiB，暂停更新"
+                }
             } else if installed[id] == target.input {
                 plan.messages[id] = (useAerial ? "已写入 Apple 航拍" : "已同步静态画面") + " · \(target.title)"
             } else if target.isQueued, legacyQueueIsCoolingDown(id) {
@@ -449,10 +501,10 @@ final class LockScreenWallpaperService: ObservableObject {
             }
             do {
                 guard self.isCurrent(next), let workspace = self.workspace else { return }
-                if !self.useAerial, case .measured(let bytes, _) = try await self.measureLegacyCache(),
-                   bytes >= 1_073_741_824 {
+                if !self.useAerial, try await self.legacyCacheAtLimit() {
                     guard self.isCurrent(next) else { return }
-                    self.failures[id] = Issue(input: target.input, message: "请整理系统图片缓存后重试。", quotaReached: true)
+                    self.failures[id] = Issue(input: target.input, message: "系统墙纸缓存降到上限以下后将重试。", quotaReached: true)
+                    self.cacheController?.checkAutomatically()
                     return
                 }
                 guard self.isCurrent(next) else { return }
@@ -466,6 +518,14 @@ final class LockScreenWallpaperService: ObservableObject {
                 self.failures[id] = Issue(input: target.input, message: reason, waitingForWeb: waiting)
             }
         }
+    }
+
+    private func legacyCacheAtLimit() async throws -> Bool {
+        if let cacheController, cacheController.policy.enabled {
+            let plan = try await LockScreenCacheCleanup.scan(under: cacheController.home, protecting: [])
+            return plan.summary.reached(legacyLimit)
+        }
+        return (try await measureLegacyCache().allocatedBytes ?? 0) >= legacyLimit
     }
 
     private func isCurrent(_ request: Request) -> Bool {
@@ -483,6 +543,7 @@ final class LockScreenWallpaperService: ObservableObject {
         let target = request.target
         let id = target.displayID
         let size = target.input.size
+        let revision = await AerialRevision.read(target.input)
         let image: CGImage?
         switch target.item.type {
         case .image:
@@ -503,20 +564,29 @@ final class LockScreenWallpaperService: ObservableObject {
                 catch { NSLog("WallpaperMac lock screen workspace cleanup: %@", error.localizedDescription) }
             }
             let output = try await prepareMovie(target.item, size, target.input.fitMode, image, directory)
+            let stable = revision == (await AerialRevision.read(target.input)) ? revision : nil
             // The user can change the selected Aerial during a long render.
             guard isCurrent(request), let context,
                   makePlan(context.displays(), context: context).targets[id]?.input == target.input else { return }
-            do { try aerial.install(output, in: slot) }
+            let date = stable.map { version in cacheDates.first { $0.revision == version }?.date ?? Date() }
+            do { try aerial.install(output, in: slot, cacheDate: date) }
             catch {
                 installed[id] = nil
                 unrecoveredSlots.insert(slot)
                 throw error
             }
+            if let stable, let date {
+                cacheDates.removeAll { $0.revision == stable }
+                if cacheDates.count >= 256 { cacheDates.removeFirst() }
+                cacheDates.append((stable, date))
+            }
+            cacheController?.wallpaperDidChange()
         } else if let image, !useAerial, let legacy {
             let data = try await LockScreenMedia.jpeg(image)
             guard isCurrent(request) else { return }
             let still = try workspace.storeStill(data)
             let result = legacy.show(still, on: target.display, requireRestorableOriginal: target.input.hidden)
+            if result.written { cacheController?.wallpaperDidChange() }
             if result.written && target.isQueued {
                 lastLegacyQueueInstall[id] = now()
                 defaults.set(lastLegacyQueueInstall, forKey: SettingsKey.lockScreenLastQueueWrites)
@@ -548,6 +618,7 @@ final class LockScreenWallpaperService: ObservableObject {
     @discardableResult
     func stopPreparingForTermination() -> Task<Void, Never>? {
         terminating = true
+        cacheController?.shutdown()
         pending.removeAll()
         wake?.cancel()
         worker?.cancel()

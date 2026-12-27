@@ -118,8 +118,7 @@ private struct WorkshopTagFlowLayout: Layout {
 }
 
 /// Browse Wallpaper Engine Workshop wallpapers by type, then download and
-/// import supported items. Browsing is anonymous; the login sheet appears only
-/// when a download needs a Steam session.
+/// import supported items. A saved Steam login enables direct Community queries.
 struct SteamWorkshopBrowseSheet: View {
     @Environment(\.locale) private var systemLocale
     @ObservedObject var model: LibraryViewModel
@@ -133,9 +132,10 @@ struct SteamWorkshopBrowseSheet: View {
     private var workshopDownloadRetryLimit = WorkshopDownloadRetryPolicy.defaultRetryLimit
     @State private var searchText = ""
     @FocusState private var isSearchFocused: Bool
-    // No selected type means every Workshop type is shown, including applications
-    // and items whose tags do not declare a known type.
+    // Presets can also have a normal type and are controlled independently.
     @State private var selectedKindFilters: Set<WorkshopKind> = []
+    @State private var showPresets = false
+    @State private var hiddenPresetLookup = false
     @State private var selectedAgeRatings: Set<WorkshopAgeRating> = []
     @State private var selectedTags: Set<String> = []
     @State private var selectedResolutionTags: Set<String> = []
@@ -162,6 +162,8 @@ struct SteamWorkshopBrowseSheet: View {
     @State private var browseRequestID = UUID()
     @State private var lastSuccessfulPage = 1
     @State private var showDownloadLogin = false
+    @State private var showCommunityLogin = false
+    @ObservedObject var workshopSession = SteamWorkshopSession.shared
     /// Set when the login sheet finishes: success continues the pending download;
     /// cancel/close only dismisses the login sheet, leaving browse open.
     @State private var loginSheetCompleted = false
@@ -169,6 +171,7 @@ struct SteamWorkshopBrowseSheet: View {
     /// Recovery retries only after an explicit login success, never a stale session marker.
     @State private var isSessionRecoveryLogin = false
     @State private var selected: WorkshopBrowseItem?
+    @State private var fullDescription: (id: String, text: String)?
     @State private var downloadProgress: WorkshopDownloadProgress?
     @State private var isDownloading = false
     @State private var isCheckingDownloadLogin = false
@@ -207,7 +210,6 @@ struct SteamWorkshopBrowseSheet: View {
         let recovery: DownloadRecovery
     }
 
-    private let browseClient = WorkshopBrowseClient()
     private let loginService = SteamLoginService()
 
     private var workshopCardSize: WorkshopBrowseCardSize {
@@ -230,6 +232,7 @@ struct SteamWorkshopBrowseSheet: View {
 
     private var activeFilterCount: Int {
         (selectedKindFilters == Self.defaultKindFilters ? 0 : 1)
+            + (showPresets ? 1 : 0)
             + selectedAgeRatings.count + selectedTags.count + selectedResolutionTags.count
             + (sort == .trending ? 0 : 1)
     }
@@ -248,7 +251,8 @@ struct SteamWorkshopBrowseSheet: View {
             excludedKinds: [],
             kindFilters: selectedKindFilters,
             ageRatings: selectedAgeRatings,
-            matchingAnyTags: selectedTags.union(selectedResolutionTags)
+            matchingAnyTags: selectedTags.union(selectedResolutionTags),
+            showPresets: showPresets
         )
     }
 
@@ -311,7 +315,12 @@ struct SteamWorkshopBrowseSheet: View {
         )
         .task(id: isActive) {
             if isActive {
-                activateBrowse()
+                if workshopSession.usingPublicFallback {
+                    isClosing = false
+                    workshopSession.resetClient()
+                } else {
+                    activateBrowse()
+                }
             } else {
                 deactivateBrowse()
             }
@@ -319,12 +328,26 @@ struct SteamWorkshopBrowseSheet: View {
         .onChange(of: model.workshopShutdownRequest) { _ in
             stopWorkshopWork()
         }
+        .onChange(of: workshopSession.revision) { _ in
+            // Neither old selections nor cached tags should survive a change
+            // of account. The download queue is independent of browsing.
+            deactivateBrowse()
+            items = []
+            selected = nil
+            availableWorkshopTags = []
+            isCompactDetailPresented = false
+            if workshopSession.clearing { showCommunityLogin = false }
+            if isActive && !isClosing && !workshopSession.clearing { activateBrowse() }
+        }
         .onChange(of: model.workshopNavigationRequest) { _ in
             guard let destination = model.takePendingWorkshopDestination() else { return }
             requestCloseBrowse(to: destination)
         }
         .onDisappear {
             stopWorkshopWork()
+        }
+        .sheet(isPresented: $showCommunityLogin) {
+            SteamCommunityLoginSheet(session: workshopSession)
         }
         .sheet(isPresented: $showDownloadLogin, onDismiss: {
             let attempt = loginAttempt
@@ -383,11 +406,15 @@ struct SteamWorkshopBrowseSheet: View {
                 Text("Steam 创意工坊")
                     .font(AppTheme.Typography.display(20))
                     .foregroundStyle(AppTheme.Palette.text)
-                Text("Wallpaper Engine · 第 \(page) 页")
+                Text(workshopSession.source == .steamCommunity &&
+                     (workshopSession.state == .signedOut || workshopSession.state == .expired)
+                     ? "Steam 社区 · 公开结果 · 第 \(page) 页"
+                     : "Wallpaper Engine · 第 \(page) 页")
                     .font(AppTheme.Typography.caption)
                     .foregroundStyle(AppTheme.Palette.textSecondary)
             }
             Spacer()
+            communityControls
             if isLoading || isLoadingDetails {
                 ProgressView()
                     .controlSize(.small)
@@ -405,6 +432,35 @@ struct SteamWorkshopBrowseSheet: View {
         .padding(.horizontal, 20)
         .padding(.top, 16)
         .padding(.bottom, 12)
+    }
+
+    @ViewBuilder
+    private var communityControls: some View {
+        if workshopSession.usingPublicFallback {
+            Button("公开结果 · 重试社区查询") { workshopSession.resetClient() }
+                .buttonStyle(QuietButtonStyle(compact: true))
+                .help("Steam 社区查询暂不可用，已改用公开结果。")
+        }
+        if workshopSession.clearing || (workshopSession.state == .checking && !workshopSession.usingPublicFallback) {
+            Text(workshopSession.clearing ? "正在退出社区…" : "正在检查社区登录…")
+                .font(.caption)
+                .foregroundStyle(AppTheme.Palette.textSecondary)
+        } else if workshopSession.state == .signedIn || workshopSession.state == .checking {
+            Menu {
+                Button("退出社区登录") { Task { await workshopSession.signOut() } }
+            } label: {
+                Label(workshopSession.state == .signedIn ? "Steam 社区已登录" : "社区登录待验证", systemImage: "person.crop.circle")
+            }
+            .fixedSize()
+            .help("使用 Steam 社区账号查询。退出社区登录不影响 SteamCMD 下载。")
+        } else {
+            Button(workshopSession.state == .expired ? "重新登录 Steam 社区" : "登录 Steam 社区") {
+                prefetchTask?.cancel()
+                showCommunityLogin = true
+            }
+            .buttonStyle(QuietButtonStyle(compact: true))
+            .help("SteamCMD 下载登录与社区登录相互独立。登录社区后可按账号偏好查询壁纸。")
+        }
     }
 
     private var compactDetailPanel: some View {
@@ -445,26 +501,25 @@ struct SteamWorkshopBrowseSheet: View {
                 .onReceive(NotificationCenter.default.publisher(for: .wallpaperMacFocusSearch)) { _ in
                     if isActive { isSearchFocused = true }
                 }
-                .onSubmit { reload() }
+                .onSubmit { applyFilters() }
                 .onChange(of: searchText) { _ in
                     // Debounced live search: pasted links are handled on submit.
                     let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                     searchDebounce?.cancel()
                     guard WorkshopLink.parse(trimmed) == nil else { return }
+                    if trimmed.isEmpty {
+                        applyFilters()
+                        return
+                    }
                     searchDebounce = Task {
                         try? await Task.sleep(for: .milliseconds(400))
                         guard !Task.isCancelled else { return }
-                        await MainActor.run {
-                            page = 1
-                            reload()
-                        }
+                        await MainActor.run { applyFilters() }
                     }
                 }
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
-                    page = 1
-                    reload()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -533,7 +588,8 @@ struct SteamWorkshopBrowseSheet: View {
                 ProgressView().controlSize(.small)
             } else {
                 Button {
-                    reload()
+                    // Revalidate the session and bypass the previous page cache.
+                    workshopSession.resetClient()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -603,10 +659,10 @@ struct SteamWorkshopBrowseSheet: View {
                 VStack(alignment: .leading, spacing: 15) {
                     filterSection(
                         filterText("类型", "Type"),
-                        selectedCount: selectedKindFilters.count,
+                        selectedCount: selectedKindFilters.count + (showPresets ? 1 : 0),
                         isExpanded: $isTypeSectionExpanded
                     ) {
-                        Text(filterText("不选类型时显示全部；可多选筛选", "All types are shown unless you select a filter"))
+                        Text(filterText("类型可多选，预设默认隐藏", "Select any type. Presets are hidden by default."))
                             .font(AppTheme.Typography.micro)
                             .foregroundStyle(AppTheme.Palette.textTertiary)
                         ForEach([WorkshopKind.video, .web, .scene], id: \.self) { kind in
@@ -619,7 +675,12 @@ struct SteamWorkshopBrowseSheet: View {
                                 toggleKindFilter(kind)
                             }
                         }
-
+                        sidebarOption(
+                            filterText("显示预设", "Show presets"),
+                            isSelected: showPresets,
+                            accessibilityLabel: filterText("工坊类型筛选：显示预设", "Workshop type filter: Show presets"),
+                            action: togglePresets
+                        )
                     }
 
                     ThemeHairline()
@@ -827,6 +888,9 @@ struct SteamWorkshopBrowseSheet: View {
                                 }
                             }
                         }
+                    }
+                    if showPresets {
+                        filterChip(filterText("显示预设", "Show presets"), onRemove: togglePresets)
                     }
                     ForEach(WorkshopAgeRating.allCases.filter { selectedAgeRatings.contains($0) }) { rating in
                         filterChip(workshopBrowseLanguage.ageRatingTitle(rating)) { toggleAgeRating(rating) }
@@ -1273,7 +1337,10 @@ struct SteamWorkshopBrowseSheet: View {
                 .foregroundStyle(AppTheme.Palette.textTertiary)
             Text(emptyStateMessage)
                 .font(.callout.weight(.medium))
-            if loadError == nil && hasNext {
+            if hiddenPresetLookup {
+                Button(filterText("显示预设", "Show presets"), action: togglePresets)
+                    .buttonStyle(.borderedProminent)
+            } else if loadError == nil && hasNext {
                 Button("下一页") {
                     page += 1
                     reload()
@@ -1293,6 +1360,9 @@ struct SteamWorkshopBrowseSheet: View {
 
     private var emptyStateMessage: String {
         guard loadError == nil else { return "暂时无法加载结果" }
+        if hiddenPresetLookup {
+            return filterText("这是一张预设壁纸，当前已隐藏。", "This preset is currently hidden.")
+        }
         if hasTagFilterSelection {
             return hasNext
                 ? "本页没有匹配所选任一分辨率或标签的项目"
@@ -1430,8 +1500,14 @@ struct SteamWorkshopBrowseSheet: View {
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 30, alignment: .topLeading)
                     HStack(spacing: 6) {
-                        if item.metadataLoaded {
+                        if item.isPreset {
+                            Label(filterText("预设", "Preset"), systemImage: "slider.horizontal.3")
+                                .font(AppTheme.Typography.micro.weight(.semibold))
+                                .foregroundStyle(AppTheme.Palette.textSecondary)
+                                .fixedSize()
+                        } else if item.metadataLoaded {
                             kindBadge(item.kind)
+                                .fixedSize()
                         } else {
                             Text("读取详情…")
                                 .font(AppTheme.Typography.micro)
@@ -1441,6 +1517,8 @@ struct SteamWorkshopBrowseSheet: View {
                             Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
                                 .font(AppTheme.Typography.micro)
                                 .foregroundStyle(AppTheme.Palette.textTertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                     }
                     Group {
@@ -1566,7 +1644,7 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func kindNote(_ item: WorkshopBrowseItem) -> String {
         if item.isPreset {
-            return "预设条目会完整显示；当前仅展示预设，不直接导入其依赖项目。"
+            return "预设依赖原壁纸，仅供浏览，无法单独下载。"
         }
         switch item.kind {
         case .web:
@@ -1654,8 +1732,9 @@ struct SteamWorkshopBrowseSheet: View {
                             .foregroundStyle(AppTheme.Palette.textSecondary)
                     }
 
-                    if !item.itemDescription.isEmpty {
-                        Text(readableDescription(item.itemDescription))
+                    let description = fullDescription.flatMap { $0.id == item.id ? $0.text : nil } ?? item.itemDescription
+                    if !description.isEmpty {
+                        Text(readableDescription(description))
                             .font(.callout)
                             .foregroundStyle(AppTheme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1736,6 +1815,22 @@ struct SteamWorkshopBrowseSheet: View {
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: item.id) { await expandDescriptionIfNeeded(for: item) }
+    }
+
+    /// Community listings can truncate descriptions at 256 characters.
+    /// Fetch only the selected item's full text, keeping the listing usable.
+    @MainActor
+    private func expandDescriptionIfNeeded(for item: WorkshopBrowseItem) async {
+        guard isActive, workshopSession.source == .steamCommunity,
+              WorkshopLink.parse(searchText) == nil, fullDescription?.id != item.id,
+              item.itemDescription.isEmpty || item.itemDescription.unicodeScalars.count >= 256 else { return }
+        let requestID = browseRequestID
+        guard let browser = try? await client(for: requestID),
+              let details = try? await browser.lookup(itemID: item.id, showPresets: showPresets),
+              !Task.isCancelled, browseRequestID == requestID, selected?.id == item.id,
+              !details.itemDescription.isEmpty else { return }
+        fullDescription = (item.id, details.itemDescription)
     }
 
     private var downloadActionTitle: String {
@@ -2012,7 +2107,18 @@ struct SteamWorkshopBrowseSheet: View {
         page = 1
         lastSuccessfulPage = 1
         hasNext = false
-        reload()
+        // Keep paging consistent within a search, but don't let a failed
+        // Community lookup force every future search into guest mode.
+        if workshopSession.usingPublicFallback {
+            workshopSession.resetClient()
+        } else {
+            reload()
+        }
+    }
+
+    private func togglePresets() {
+        showPresets.toggle()
+        applyFilters()
     }
 
     private func toggleAgeRating(_ rating: WorkshopAgeRating) {
@@ -2063,6 +2169,7 @@ struct SteamWorkshopBrowseSheet: View {
 
     private func clearAllFilters() {
         selectedKindFilters = Self.defaultKindFilters
+        showPresets = false
         selectedAgeRatings.removeAll()
         selectedTags.removeAll()
         selectedResolutionTags.removeAll()
@@ -2076,9 +2183,26 @@ struct SteamWorkshopBrowseSheet: View {
         availableWorkshopTags.formUnion(items.flatMap(\.tags))
     }
 
+    @MainActor
+    private func client(for requestID: UUID) async throws -> WorkshopBrowseClient {
+        let loggedIn = await loginService.isLoggedIn
+        guard !Task.isCancelled, browseRequestID == requestID else { throw CancellationError() }
+        return workshopSession.client(steamLoggedIn: loggedIn)
+    }
+
     private func reload(preservingSelection: Bool = false) {
         searchDebounce?.cancel()
         searchDebounce = nil
+        hiddenPresetLookup = false
+        fullDescription = nil
+        if !showPresets {
+            items.removeAll(where: \.isPreset)
+            if selected?.isPreset == true {
+                selected = nil
+                isCompactDetailPresented = false
+            }
+        }
+        if !preservingSelection { isCompactDetailPresented = false }
         let queryText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         // Pasted link / bare id jumps straight to that item.
         if let link = WorkshopLink.parse(queryText) {
@@ -2098,9 +2222,10 @@ struct SteamWorkshopBrowseSheet: View {
         let query = currentQuery
         browseTask = Task { @MainActor in
             do {
+                let browseClient = try await client(for: requestID)
                 let listing = try await browseClient.browseListing(for: query)
                 guard !Task.isCancelled, browseRequestID == requestID else { return }
-                if listing.items.isEmpty, query.page > 1 {
+                if listing.items.isEmpty, !listing.hasNext, query.page > 1 {
                     page = lastSuccessfulPage
                     hasNext = false
                     reachedEndOfResults = true
@@ -2108,9 +2233,7 @@ struct SteamWorkshopBrowseSheet: View {
                     isLoadingDetails = false
                     return
                 }
-                // Listing tiles have no authoritative project type until the
-                // metadata request finishes. Keep them out of the UI entirely
-                // so non-video items are never flashed as temporary results.
+                // Do not display placeholders before their tags are known.
                 items = []
                 hasNext = listing.hasNext
                 page = query.page
@@ -2127,14 +2250,14 @@ struct SteamWorkshopBrowseSheet: View {
                    let refreshed = result.items.first(where: { $0.id == selected.id }) {
                     self.selected = refreshed
                 }
-                if !listing.items.isEmpty {
-                    startNeighborPrefetch(around: query, requestID: requestID)
+                if !listing.items.isEmpty, listing.hasNext || query.page > 1 {
+                    startNeighborPrefetch(using: browseClient, around: query, requestID: requestID)
                 }
             } catch is CancellationError {
                 return
             } catch let error as WorkshopBrowseClient.BrowseError {
                 guard !Task.isCancelled, browseRequestID == requestID else { return }
-                let shouldPrefetchNeighbors = isLoadingDetails && !items.isEmpty
+                if workshopSession.fallBackIfNeeded(error) { return }
                 isLoading = false
                 isLoadingDetails = false
                 if case .emptyPage = error {
@@ -2150,20 +2273,17 @@ struct SteamWorkshopBrowseSheet: View {
                     if query.page != lastSuccessfulPage { page = lastSuccessfulPage }
                     setLoadError(error)
                 }
-                if shouldPrefetchNeighbors { startNeighborPrefetch(around: query, requestID: requestID) }
             } catch {
                 guard !Task.isCancelled, browseRequestID == requestID else { return }
-                let shouldPrefetchNeighbors = isLoadingDetails && !items.isEmpty
                 isLoading = false
                 isLoadingDetails = false
                 if query.page != lastSuccessfulPage { page = lastSuccessfulPage }
                 setLoadError(error)
-                if shouldPrefetchNeighbors { startNeighborPrefetch(around: query, requestID: requestID) }
             }
         }
     }
 
-    private func startNeighborPrefetch(around query: WorkshopBrowseQuery, requestID: UUID) {
+    private func startNeighborPrefetch(using browseClient: WorkshopBrowseClient, around query: WorkshopBrowseQuery, requestID: UUID) {
         prefetchTask?.cancel()
         prefetchTask = Task {
             await browseClient.prefetch(around: query, radius: 3)
@@ -2206,22 +2326,31 @@ struct SteamWorkshopBrowseSheet: View {
         clearLoadError()
         reachedEndOfResults = false
         selected = nil
+        items = []
+        hasNext = false
+        page = 1
+        lastSuccessfulPage = 1
+        let includePresets = showPresets
         browseTask = Task { @MainActor in
             do {
-                let item = try await browseClient.lookup(itemID: id)
+                let browseClient = try await client(for: requestID)
+                let item = try await browseClient.lookup(itemID: id, showPresets: includePresets)
                 guard !Task.isCancelled, browseRequestID == requestID else { return }
                 rememberFilterTags(from: [item])
                 items = [item]
-                hasNext = false
-                page = 1
-                lastSuccessfulPage = 1
                 selected = item
                 isLoading = false
                 isLoadingDetails = false
             } catch is CancellationError {
                 return
+            } catch WorkshopBrowseClient.BrowseError.presetHidden {
+                guard !Task.isCancelled, browseRequestID == requestID else { return }
+                hiddenPresetLookup = true
+                isLoading = false
+                isCompactDetailPresented = false
             } catch {
                 guard !Task.isCancelled, browseRequestID == requestID else { return }
+                if workshopSession.fallBackIfNeeded(error) { return }
                 isLoading = false
                 isLoadingDetails = false
                 setLoadError(error)
@@ -2553,6 +2682,8 @@ struct SteamWorkshopBrowseSheet: View {
     }
 
     private func deactivateBrowse() {
+        browseRequestID = UUID()
+        fullDescription = nil
         searchDebounce?.cancel()
         searchDebounce = nil
         browseTask?.cancel()

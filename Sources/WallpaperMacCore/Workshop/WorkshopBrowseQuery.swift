@@ -51,6 +51,9 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     public var sort: WorkshopBrowseSort
     public var page: Int
     public var ageRatings: Set<WorkshopAgeRating>
+    /// Presets also carry a regular type (such as Web). This switch includes
+    /// them alongside ordinary wallpapers without requiring the Preset tag.
+    public var showPresets: Bool
     /// Server-side Workshop tags are conjunctive: an item must carry all of
     /// them. Type and age-rating options use exclusions for OR within a facet.
     public var requiredTags: Set<String>
@@ -58,8 +61,7 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
     /// cannot express this in one browse URL, so matching happens after details
     /// are loaded.
     public var matchingAnyTags: Set<String>
-    /// Types to exclude when no explicit type selection is active. Browsing is
-    /// unfiltered by default; import eligibility is handled separately.
+    /// Types to exclude when no explicit type selection is active.
     public var excludedKinds: Set<WorkshopKind>
 
     /// Compatibility accessor for callers that still model a single type.
@@ -82,12 +84,14 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
         kindFilters: Set<WorkshopKind> = [],
         ageRatings: Set<WorkshopAgeRating> = [],
         requiredTags: Set<String> = [],
-        matchingAnyTags: Set<String> = []
+        matchingAnyTags: Set<String> = [],
+        showPresets: Bool = false
     ) {
         self.search = search
         self.kindFilters = kindFilters.isEmpty ? kindFilter.map { Set([$0]) } ?? [] : kindFilters
         self.sort = sort
         self.page = max(1, page)
+        self.showPresets = showPresets
         self.ageRatings = ageRatings.isEmpty ? ageRating.map { Set([$0]) } ?? [] : ageRatings
         let normalizedTags = requiredTags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -105,6 +109,14 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
                 itemTag.localizedCaseInsensitiveCompare(selectedTag) == .orderedSame
             }
         }
+    }
+
+    public func matches(_ item: WorkshopBrowseItem) -> Bool {
+        guard showPresets || !item.isPreset else { return false }
+        let matchesKind = kindFilters.isEmpty
+            ? !excludedKinds.contains(item.kind)
+            : kindFilters.contains(item.kind)
+        return matchesKind && matchesAnySelectedTag(in: item.tags)
     }
 
     /// Tag name used for a single type selection. Multiple types are OR-ed
@@ -151,6 +163,7 @@ public struct WorkshopBrowseQuery: Equatable, Hashable, Sendable {
 
     /// Tags accepted by Steam in `requiredtags[]`, sorted for stable URLs.
     public var requiredTagList: [String] {
-        requiredTags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        requiredTags.filter { showPresets || !WorkshopBrowseItem.isPresetTag($0) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 }

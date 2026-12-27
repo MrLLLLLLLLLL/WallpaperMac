@@ -1,5 +1,6 @@
 #!/bin/zsh
 set -euo pipefail
+export WALLPAPERMAC_TEST_DISABLE_AUTO_CLEANUP=1
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EXEC="$ROOT/dist/WallpaperMac.app/Contents/MacOS/WallpaperMac"

@@ -1,5 +1,6 @@
 #!/bin/zsh
 set -euo pipefail
+export WALLPAPERMAC_TEST_DISABLE_AUTO_CLEANUP=1
 
 # End-to-end installer tests using the production handoff: the probe acquires
 # the target lock, writes and spawns install.sh, waits for its startup marker

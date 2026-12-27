@@ -108,12 +108,12 @@ private final class Fixtures {
         )
     }
 
-    func makeService(useAerial: Bool, installSpacing: Duration = .zero, queueSpacing: TimeInterval = 6 * 60 * 60)
+    func makeService(useAerial: Bool, cacheController: LockScreenCacheController? = nil, installSpacing: Duration = .zero, queueSpacing: TimeInterval = 6 * 60 * 60)
         -> LockScreenWallpaperService
     {
         let service = LockScreenWallpaperService(
             defaults: defaults, support: support, refreshAerial: { [weak self] in self?.refreshes += 1 },
-            useAerial: useAerial, desktopAccess: .init(
+            cacheController: cacheController, useAerial: useAerial, desktopAccess: .init(
                 get: { [weak self] screen in
                     guard let self, let display = self.screens.first(where: { $0.screen == screen }) else { return nil }
                     return self.currentDesktop[display.id]
@@ -191,6 +191,63 @@ private func wait(_ message: String, seconds: Double = 6, until: () throws -> Bo
         try await Task.sleep(for: .milliseconds(40))
     }
     throw Failure(message)
+}
+
+@MainActor
+private func testReusableCacheDates(_ f: Fixtures) async throws {
+    let a = try f.wallpaper("stable", color: .green)
+    let b = try f.wallpaper("video", color: .blue, type: .video)
+    let web = try f.wallpaper("dynamic", color: .red, type: .web)
+    f.webSnapshot = NSImage(contentsOf: web.sourceURL)
+    let slot = try f.aerialSlot()
+    try f.setSelections([slot], shared: true)
+    let home = f.support.appendingPathComponent("cache-home")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    LockScreenCachePolicy(maximum: "3.5", target: "1.25", enabled: true)!.save(to: f.defaults)
+    let cache = LockScreenCacheController(defaults: f.defaults, home: home, writeDelay: .milliseconds(50), desktops: { [] })
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: true))
+    let service = f.makeService(useAerial: true, cacheController: cache)
+    defer { service.restoreOriginalWallpapers() }
+    func stamp(_ file: URL) throws -> String {
+        var s = stat()
+        try require(lstat(file.path, &s) == 0, "missing timestamp fixture")
+        return "\(s.st_mtimespec.tv_sec)-\(s.st_mtimespec.tv_nsec)"
+    }
+    func install(_ item: WallpaperItem) async throws -> String {
+        let count = f.refreshes
+        f.select(item)
+        try await wait("rotation did not install \(item.name)") { f.refreshes > count }
+        return try stamp(slot)
+    }
+    let input = try stamp(a.sourceURL)
+    let first = try await install(a)
+    let video = try await install(b)
+    let repeated = try await install(a)
+    let repeatedVideo = try await install(b)
+    try require(first == repeated && video == repeatedVideo && video != first, "A-B-A repeated source generated a new Aerial key")
+    try require(try stamp(a.sourceURL) == input, "source file time changed")
+    try writePNG(colour: .purple, to: a.sourceURL)
+    let changed = try await install(a)
+    try require(changed != first, "changed source reused stale Aerial image")
+    let dynamic = try await install(web)
+    _ = try await install(b)
+    let newDynamic = try await install(web)
+    try require(dynamic != newDynamic, "web snapshot dates must remain fresh")
+    f.items[a.id]?.fitModeOverride = .fit
+    let resized = try await install(a)
+    try require(resized != changed, "changing the fit mode reused the previous rendition")
+    let hidden = try f.wallpaper("private", color: .gray)
+    f.items[hidden.id]?.isHidden = true
+    f.showsHidden = true
+    f.defaults.set(true, forKey: SettingsKey.lockScreenIncludeHidden)
+    let privateDate = try await install(hidden)
+    _ = try await install(b)
+    let laterDate = try await install(hidden)
+    try require(privateDate != laterDate, "private files must not enter the cache-date history")
+    try require(cache.lastChecked != nil, "configured cache manager never measured")
+    let before = cache.lastChecked
+    _ = try await install(a)
+    try await wait("committing a wallpaper did not schedule a cache check") { cache.lastChecked != before }
 }
 
 @MainActor
@@ -520,6 +577,39 @@ private func testStaleDesktopHistory(_ f: Fixtures) async throws {
 }
 
 @MainActor
+private func testLegacyAdjustedLimits(_ f: Fixtures) async throws {
+    let home = f.support.appendingPathComponent("cache-home")
+    try CacheProbe.populate(home, from: 0, count: 20)
+    // Each extension is under the cap. Only the combined total reaches it.
+    let small = LockScreenCachePolicy(maximum: "0.002", target: "0.001", enabled: true)!
+    small.save(to: f.defaults)
+    let policy = LockScreenCacheController(defaults: f.defaults, home: home, desktops: { [] })
+    let red = try f.wallpaper("needs-quota", color: .red)
+    let blue = try f.wallpaper("needs-reset", color: .blue)
+    f.select(red)
+    f.defaults.set(true, forKey: SettingsKey.lockScreenSyncEnabled(useAerial: false))
+    let service = f.makeService(useAerial: false, cacheController: policy)
+    defer { service.restoreOriginalWallpapers() }
+    try await wait("custom combined limit failed to pause legacy sync") {
+        policy.activity == nil && service.status?.contains("0.002 GiB") == true
+    }
+    try require(f.desktops.isEmpty && policy.summary?.candidateCount == 0, "recent pictures should be protected")
+    policy.save(LockScreenCachePolicy(maximum: "0.004", target: "0.001", enabled: true)!)
+    try await wait("raising limit did not resume legacy sync") { service.status?.contains("· needs-quota") == true }
+    policy.save(small)
+    f.select(blue)
+    try await wait("lowering limit failed to pause legacy sync") {
+        policy.activity == nil && service.status?.contains("0.002 GiB") == true
+    }
+    try require(f.desktops.count == 1, "second wallpaper ignored reduced limit")
+    var disabled = small
+    disabled.enabled = false
+    policy.save(disabled)
+    try await wait("opting out did not restore legacy image-only quota") { service.status?.contains("· needs-reset") == true }
+    try require(f.desktops.count == 2, "opt-out should resume a paused display exactly once")
+}
+
+@MainActor
 private func testLegacy(_ f: Fixtures) async throws {
     let red = try f.wallpaper("red", color: .red)
     let blue = try f.wallpaper("blue", color: .blue)
@@ -719,6 +809,10 @@ struct RunLockScreenProbe {
         _ = NSApplication.shared
         let screens = DisplayService().displays
         try require(!screens.isEmpty, "requires macOS GUI session")
+        try await CacheProbe.run(home: root.appendingPathComponent("cache"))
+        try await CacheProbe.testSettings(home: root.appendingPathComponent("cache-panel"))
+        try await testReusableCacheDates(Fixtures(root: root.appendingPathComponent("revisions"), screens: screens))
+        print("STABLE IMAGE AND VIDEO AERIAL CACHE DATES, SOURCE AND FIT CHANGES, PRIVATE FILES AND DYNAMIC WEB PASSED")
         try await testAerial(Fixtures(root: root.appendingPathComponent("aerial"), screens: screens))
         print("AERIAL DEDUP, QUEUE, MIGRATION, WEB READY AND RESTORE PASSED (\(screens.count) displays)")
         if screens.count >= 2 {
@@ -736,6 +830,8 @@ struct RunLockScreenProbe {
         print("MISSING ORIGINAL, MANUAL DESKTOP CHANGE AND STALE SECONDARY RECORD PASSED")
         try await testLegacy(Fixtures(root: root.appendingPathComponent("legacy"), screens: screens))
         print("LEGACY STORAGE LIMIT, OVERRIDE REMOVAL, QUEUE CADENCE AND RESTORE PASSED")
+        try await testLegacyAdjustedLimits(Fixtures(root: root.appendingPathComponent("legacy-quota"), screens: screens))
+        print("LEGACY COMBINED LIMIT, ADJUSTMENT AND OPT-OUT RECOVERY PASSED")
         try await testLegacyHiddenRecovery(Fixtures(root: root.appendingPathComponent("legacy-hidden"), screens: screens))
         print("LEGACY HIDDEN WALLPAPER PROTECTION AND WITHDRAWAL PASSED")
         try await testLegacyFailures(Fixtures(root: root.appendingPathComponent("errors"), screens: screens))

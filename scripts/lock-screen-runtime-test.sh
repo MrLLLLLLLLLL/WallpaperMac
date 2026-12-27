@@ -19,6 +19,7 @@ swiftc -parse-as-library -I "$BIN/Modules" \
     -framework AppKit -framework AVFoundation -framework CoreMedia -framework CoreVideo \
     -framework VideoToolbox -framework WebKit -framework Metal -framework CoreText -framework QuartzCore \
     -framework ApplicationServices -framework ScreenCaptureKit -framework ServiceManagement -framework Carbon \
+    "$ROOT/scripts/lib/lock-screen-cache-probe.swift" \
     "$ROOT/scripts/lib/lock-screen-runtime-probe.swift" -Xlinker -filelist -Xlinker "$TEST_ROOT/objects" \
     -o "$TEST_ROOT/lock-screen-probe"
 env HOME="$TEST_ROOT/Home" CFFIXED_USER_HOME="$TEST_ROOT/Home" "$TEST_ROOT/lock-screen-probe" "$TEST_ROOT"

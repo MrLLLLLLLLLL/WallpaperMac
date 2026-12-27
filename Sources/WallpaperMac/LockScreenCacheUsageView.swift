@@ -2,162 +2,207 @@ import AppKit
 import SwiftUI
 import WallpaperMacCore
 
+@MainActor
 struct LockScreenCacheUsageView: View {
-    let home: URL
-    let systemDirectory: URL
-    let appDirectory: URL
-    let now: () -> Date
-    let trash: @Sendable (URL) throws -> Void
-
-    @State private var systemUsage: LockScreenStorage.Usage?
-    @State private var appUsage: LockScreenStorage.Usage?
-    @State private var scanID: UUID?
-    @State private var isScanning = false
+    @ObservedObject private var controller: LockScreenCacheController
     @State private var finderFailures: Set<URL> = []
-    @State private var cleanupPlan: LockScreenCacheCleanup.Plan?
-    @State private var cleanupTask: Task<Void, Never>?
-    @State private var cleanupMessage: String?
+    @State private var maximum: String
+    @State private var target: String
+    @State private var pendingPolicy: LockScreenCachePolicy?
+    private enum Field { case maximum, target }
+    @FocusState private var editing: Field?
 
-    init(
-        home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        appDirectory: URL = LockScreenStorage.appFiles(
-            under: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        ),
-        now: @escaping () -> Date = Date.init,
-        trash: @escaping @Sendable (URL) throws -> Void = {
-            try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
-        }
-    ) {
-        self.home = home.resolvingSymlinksInPath()
-        self.systemDirectory = LockScreenStorage.systemImageCache(under: self.home)
-        self.appDirectory = appDirectory
-        self.now = now
-        self.trash = trash
+    init() { self.init(controller: .shared) }
+
+    init(controller: LockScreenCacheController) {
+        self.controller = controller
+        _maximum = State(initialValue: controller.policy.maximum)
+        _target = State(initialValue: controller.policy.target)
     }
 
+    private var draft: LockScreenCachePolicy? {
+        LockScreenCachePolicy(maximum: maximum, target: target, enabled: controller.policy.enabled)
+    }
+
+    private var busy: Bool { controller.activity != nil || controller.previewPlan != nil }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("锁屏缓存占用")
-                .font(AppTheme.Typography.body)
-                .foregroundStyle(AppTheme.Palette.text)
-            usageRow("macOS 系统图片缓存", systemUsage,
-                     directory: systemDirectory, identifier: "openSystemImageCache")
-            usageRow("WallpaperMac 锁屏文件", appUsage,
-                     directory: appDirectory, identifier: "openWallpaperMacLockScreenFiles")
-            Text("系统图片缓存由所有墙纸共享。清理只会将旧 BMP 移到废纸篓，保留最近一小时使用过的图片和每种分辨率最新的 3 张。应用的临时视频和航拍备份不参与清理。")
-                .font(AppTheme.Typography.micro)
-                .foregroundStyle(AppTheme.Palette.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button(systemUsage == nil ? "统计占用" : "刷新占用") { scanID = UUID() }
-                    .buttonStyle(QuietButtonStyle(compact: true))
-                    .disabled(isScanning || cleanupTask != nil)
-                Button("清理锁屏缓存…", action: previewCleanup)
-                    .buttonStyle(QuietButtonStyle(compact: true))
-                    .accessibilityIdentifier("previewLockScreenCacheCleanup")
-                    .disabled(isScanning || cleanupTask != nil)
-                if isScanning || cleanupTask != nil {
-                    ProgressView().controlSize(.small).accessibilityLabel("正在处理锁屏缓存")
-                }
-                if let cleanupTask {
-                    Button("停止") { cleanupTask.cancel() }
-                        .buttonStyle(QuietButtonStyle(compact: true))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("锁屏缓存占用")
+                    .font(AppTheme.Typography.body)
+                    .foregroundStyle(AppTheme.Palette.text)
+                Spacer()
+                if let checked = controller.lastChecked {
+                    Text("统计于 \(checked.formatted(date: .omitted, time: .standard))")
+                        .monospacedDigit()
+                        .font(AppTheme.Typography.micro)
+                        .foregroundStyle(AppTheme.Palette.textTertiary)
                 }
             }
-            if let cleanupMessage {
-                Text(cleanupMessage)
-                    .font(AppTheme.Typography.micro)
-                    .foregroundStyle(AppTheme.Palette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+            total
+            usageRow("macOS 系统图片缓存", controller.summary?.image,
+                     directory: LockScreenStorage.systemImageCache(under: controller.home), identifier: "openSystemImageCache")
+            usageRow("macOS 航拍缓存", controller.summary?.aerial,
+                     directory: LockScreenStorage.systemAerialCache(under: controller.home), identifier: "openSystemAerialCache")
+            limitControls
+            actions
+            if let warning = controller.warning {
+                note(warning, warning: true).textSelection(.enabled)
             }
+            if let message = controller.message {
+                note(message).textSelection(.enabled)
+            }
+            ThemeHairline()
+            usageRow("WallpaperMac 锁屏文件", controller.appUsage,
+                     directory: controller.appDirectory, identifier: "openWallpaperMacLockScreenFiles")
+            if let backup = controller.backupUsage, backup != .missing {
+                usageRow("其中 · 航拍恢复备份", backup, directory: LockScreenStorage.aerialBackups(in: controller.appDirectory),
+                         identifier: "openWallpaperMacAerialBackups")
+            }
+            note("锁屏文件包含临时视频、静态画面和恢复备份，不计入系统缓存上限，也不参与清理。")
         }
-        .task(id: scanID) { await refresh(includeSystem: scanID != nil) }
-        .onDisappear { cleanupTask?.cancel() }
-        .alert(item: $cleanupPlan) { plan in
+        .onAppear { controller.refresh() }
+        .onDisappear { controller.panelClosed() }
+        .onChange(of: controller.policy) { saved in
+            maximum = saved.maximum
+            target = saved.target
+        }
+        .alert(item: $controller.previewPlan) { plan in
             Alert(
-                title: Text("将 \(plan.fileCount) 张旧缓存图片移到废纸篓？"),
-                message: Text("估算占用 \(size(plan.allocatedBytes))。这些是 macOS 共享的 BMP 缓存，可能包含其他墙纸的图片。已排除能识别的当前画面，不会改动壁纸原文件、数据库或航拍备份。系统可能重新生成部分缓存。清空废纸篓后才会释放空间。"),
-                primaryButton: .destructive(Text("移到废纸篓")) { performCleanup(plan) },
+                title: Text("将最多 \(plan.fileCount) 张旧缓存图片移到废纸篓？"),
+                message: Text("预计占用 \(LockScreenCacheController.size(plan.allocatedBytes))。图片与航拍缓存由 macOS 共享，可能包含其他墙纸的图片。将复核文件并跳过仍在使用的图片。清空废纸篓后才会释放空间。"),
+                primaryButton: .destructive(Text("移到废纸篓")) { controller.moveToTrash(plan) },
                 secondaryButton: .cancel(Text("取消"))
             )
         }
     }
 
-    @MainActor
-    private func protectedImages() -> [URL] {
-        var urls = NSScreen.screens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) }
-        for key in [SettingsKey.originalDesktopImages, SettingsKey.lastSyncedDesktopImages] {
-            let paths = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
-            urls += paths.values.map { URL(fileURLWithPath: $0) }
+    @ViewBuilder private var total: some View {
+        let combined = controller.summary?.combined
+        let policy = controller.policy
+        let high = policy.limits.maximumBytes
+        HStack {
+            Text("系统墙纸缓存合计")
+            Spacer()
+            Text(description(for: combined))
+                .monospacedDigit()
         }
-        return urls
-    }
-
-    @MainActor
-    private func previewCleanup() {
-        guard cleanupTask == nil, !isScanning else { return }
-        cleanupMessage = "正在检查可清理的图片…"
-        cleanupTask = Task {
-            defer { cleanupTask = nil }
-            do {
-                let plan = try await LockScreenCacheCleanup.preview(under: home, protecting: protectedImages(), now: now())
-                await refresh(includeSystem: true)
-                try Task.checkCancellation()
-                cleanupMessage = plan.fileCount == 0 ? "没有符合清理条件的旧图片。" : nil
-                if plan.fileCount > 0 { cleanupPlan = plan }
-            } catch is CancellationError {
-                cleanupMessage = nil
-            } catch {
-                cleanupMessage = error.localizedDescription
-                await refresh(includeSystem: true)
-            }
+        .font(AppTheme.Typography.body)
+        .foregroundStyle(AppTheme.Palette.text)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("wallpaperCacheTotal")
+        if policy.enabled, let bytes = combined?.allocatedBytes {
+            ProgressView(value: min(Double(bytes) / Double(high), 1))
+                .tint(bytes >= high ? AppTheme.Palette.warning : AppTheme.Palette.accent)
+                .accessibilityLabel("系统墙纸缓存用量")
+                .accessibilityValue("\(LockScreenCacheController.size(bytes))，总上限 \(policy.maximum) GiB")
+        }
+        if let summary = controller.summary, summary.cleanupFailure == nil {
+            note("预计可清理 \(LockScreenCacheController.size(summary.candidateBytes)) · \(summary.candidateCount) 张旧图片")
         }
     }
 
-    @MainActor
-    private func performCleanup(_ plan: LockScreenCacheCleanup.Plan) {
-        guard cleanupTask == nil else { return }
-        cleanupMessage = "正在重新核对文件…"
-        cleanupTask = Task {
-            defer { cleanupTask = nil }
-            do {
-                let result = try await LockScreenCacheCleanup.moveToTrash(
-                    plan, protecting: protectedImages(), now: now(),
-                    progress: { count in
-                        await MainActor.run { cleanupMessage = "正在移到废纸篓 · \(count) / \(plan.fileCount)" }
-                    },
-                    trash: trash
-                )
-                var message = "已移到废纸篓 \(result.moved) 张（\(size(result.movedBytes))），跳过 \(result.skipped) 张，失败 \(result.failed) 张。"
-                if result.stopped { message = "清理已停止。" + message }
-                if result.moved > 0 { message += "从废纸篓删除这些图片后才会释放空间。" }
-                if let problem = result.firstError { message += "\n\(problem)" }
-                cleanupMessage = message
-            } catch is CancellationError {
-                cleanupMessage = "清理已停止，已移动的文件仍在废纸篓内。"
-            } catch {
-                cleanupMessage = error.localizedDescription
+    private var limitControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("到达上限自动清理")
+                    .font(AppTheme.Typography.body)
+                    .foregroundStyle(AppTheme.Palette.text)
+                Spacer()
+                Toggle("到达上限自动清理", isOn: Binding(
+                    get: { controller.policy.enabled },
+                    set: { enabled in
+                        editing = nil
+                        if enabled, var policy = draft {
+                            policy.enabled = true
+                            pendingPolicy = policy
+                        } else if !enabled {
+                            var policy = controller.policy
+                            policy.enabled = false
+                            controller.save(policy)
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityIdentifier("automaticWallpaperCacheCleanup")
+                .disabled(!controller.policy.enabled && (draft == nil || busy))
             }
-            // A cancelled cleanup can still have moved files. Refresh with a
-            // new task so the cancelled task does not suppress the new counts.
-            scanID = UUID()
+            HStack(spacing: 12) {
+                limitField(.maximum, title: "总上限", value: $maximum, identifier: "wallpaperCacheMaximum")
+                limitField(.target, title: "清理至", value: $target, identifier: "wallpaperCacheTarget")
+                Spacer(minLength: 0)
+                Button("保存上限", action: saveDraft)
+                    .buttonStyle(QuietButtonStyle(compact: true))
+                    .fixedSize()
+                    .disabled(draft == nil || draft == controller.policy || busy)
+                    .accessibilityIdentifier("saveWallpaperCacheLimits")
+            }
+            if draft == nil {
+                note("总上限需大于 0，清理目标可为 0，且必须低于总上限。最多保留三位小数。", warning: true)
+            } else if draft != controller.policy {
+                note("修改尚未保存。当前总上限 \(controller.policy.maximum) GiB，清理目标 \(controller.policy.target) GiB。")
+            }
+            note("图片和航拍缓存由 macOS 共享。自动清理会永久删除最久未使用的旧 BMP，手动清理会移到废纸篓。保留可识别的当前画面、最近一小时使用过的图片和每组最新的 3 张，实际占用可能高于目标。")
+        }
+        .alert(controller.policy.enabled ? "更改自动清理上限？" : "开启自动清理并保存上限？", isPresented: Binding(
+            get: { pendingPolicy != nil },
+            set: { if !$0 { pendingPolicy = nil } }
+        ), presenting: pendingPolicy) { policy in
+            Button("保存并自动清理", role: .destructive) { controller.save(policy) }
+            Button("取消", role: .cancel) {}
+        } message: { policy in
+            Text("保存后立即检查。系统图片与航拍缓存合计达到 \(policy.maximum) GiB 时，将尝试清到 \(policy.target) GiB。符合条件的旧 BMP 会永久删除，不经过废纸篓，可能包含其他墙纸的缓存。不会删除原图、航拍视频、恢复备份或数据库。")
         }
     }
 
-    @MainActor
-    private func refresh(includeSystem: Bool) async {
-        isScanning = true
-        finderFailures.removeAll()
-        defer { if !Task.isCancelled { isScanning = false } }
-        do {
-            appUsage = try await LockScreenStorage.measure(at: appDirectory)
-            if includeSystem {
-                systemUsage = try await LockScreenStorage.measure(at: systemDirectory)
-            }
-        } catch {
-            // Leaving the panel cancels the scan; keep the last complete value.
+    private func limitField(_ field: Field, title: String, value: Binding<String>, identifier: String) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+            TextField(title, text: value)
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 67)
+                .focused($editing, equals: field)
+                .onSubmit(saveDraft)
+                .accessibilityIdentifier(identifier)
+                .accessibilityLabel("\(title)（GiB）")
+            Text("GiB")
         }
+        .font(AppTheme.Typography.micro)
+        .foregroundStyle(AppTheme.Palette.textSecondary)
+        .fixedSize()
+    }
+
+    private func saveDraft() {
+        guard !busy, let policy = draft, policy != controller.policy else { return }
+        editing = nil
+        if policy.enabled { pendingPolicy = policy } else { controller.save(policy) }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            Button("刷新占用") {
+                finderFailures.removeAll()
+                controller.refresh()
+            }
+            .disabled(busy)
+            .accessibilityIdentifier("refreshWallpaperCacheUsage")
+            Button("清理锁屏缓存…", action: controller.preview)
+                .accessibilityIdentifier("previewLockScreenCacheCleanup")
+                .disabled(busy)
+            if let activity = controller.activity {
+                ProgressView().controlSize(.small).accessibilityLabel("正在处理锁屏缓存")
+                if activity != .refresh {
+                    Button(activity == .automatic ? "停止并关闭自动清理" : "停止", action: controller.stop)
+                }
+            }
+        }
+        .buttonStyle(QuietButtonStyle(compact: true))
     }
 
     @ViewBuilder
@@ -184,33 +229,30 @@ struct LockScreenCacheUsageView: View {
             }
             .buttonStyle(QuietButtonStyle(compact: true))
             .fixedSize()
+            .disabled(usage == .missing)
             .help(directory.path)
             .accessibilityLabel("在访达中打开 \(title)")
             .accessibilityIdentifier(identifier)
         }
-        if finderFailures.contains(directory) || usage == .unavailable || usage == .missing {
-            Text(usage == .missing ? "此目录尚不存在。" : "如无法打开，可在访达按 ⇧⌘G 前往下列路径。")
-                .font(AppTheme.Typography.micro)
-                .foregroundStyle(AppTheme.Palette.textSecondary)
-            Text(directory.path)
-                .font(AppTheme.Typography.micro)
-                .foregroundStyle(AppTheme.Palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+        if finderFailures.contains(directory) || usage == .unavailable {
+            note("如无法打开，可在访达按 ⇧⌘G 前往下列路径。\n\(directory.path)").textSelection(.enabled)
         }
+    }
+
+    private func note(_ text: String, warning: Bool = false) -> some View {
+        Text(text)
+            .font(AppTheme.Typography.micro)
+            .foregroundStyle(warning ? AppTheme.Palette.warning : AppTheme.Palette.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func description(for usage: LockScreenStorage.Usage?) -> String {
         switch usage {
         case let .measured(bytes, count):
-            return "\(size(bytes)) · \(count) 个文件"
-        case .missing: return "未找到目录"
+            return "\(LockScreenCacheController.size(bytes)) · \(count) 个文件"
+        case .missing: return "暂无文件"
         case .unavailable: return "无法读取"
-        case nil: return "尚未统计"
+        case nil: return "正在统计…"
         }
-    }
-
-    private func size(_ bytes: Int64) -> String {
-        bytes == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

@@ -55,6 +55,10 @@ public enum WorkshopResolutionGroup: String, CaseIterable, Identifiable, Sendabl
 /// endpoint for the complete, changing tag catalog, so live tags are merged
 /// into this known catalog as browse pages are read.
 public enum WorkshopBrowseTaxonomy {
+    private static let reserved: Set<String> = [
+        "video", "web", "scene", "application", "everyone", "questionable", "mature", "wallpaper", "preset"
+    ]
+
     public static var knownFilterTags: [String] {
         let knownSteamTags = [
             "Abstract", "Anime", "Animal", "Animals", "Architecture", "Audio responsive", "Artwork",
@@ -71,9 +75,6 @@ public enum WorkshopBrowseTaxonomy {
             "Triple screen", "Video", "Web", "Scene", "Application", "Everyone", "Questionable", "Mature",
             "Preset", "Wallpaper"
         ]
-        let reserved: Set<String> = [
-            "video", "web", "scene", "application", "everyone", "questionable", "mature", "wallpaper"
-        ]
         return Set(knownSteamTags)
             .filter { tag in
                 let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -88,9 +89,6 @@ public enum WorkshopBrowseTaxonomy {
         discoveredTags: Set<String>,
         selectedTags: Set<String> = []
     ) -> [String] {
-        let reserved: Set<String> = [
-            "video", "web", "scene", "application", "everyone", "questionable", "mature", "wallpaper"
-        ]
         var tagsByNormalizedName = Dictionary(
             uniqueKeysWithValues: knownFilterTags.map {
                 ($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0)

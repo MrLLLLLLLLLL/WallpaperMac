@@ -1,23 +1,58 @@
 import Foundation
 
-/// Read-only measurements. The macOS directory is shared with other wallpaper
-/// clients; neither location should be treated as a list of deletable files.
+/// The two macOS extensions share their caches with other wallpaper clients.
+/// The app's encoder workspace and recovery files are never part of the limit.
 public enum LockScreenStorage {
-    public static func systemImageCache(under home: URL) -> URL {
+    public static func systemCacheRoot(under home: URL) -> URL {
         home.appendingPathComponent(
-            "Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches/extension-com.apple.wallpaper.extension.image",
+            "Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches",
             isDirectory: true
         )
+    }
+
+    public static func systemImageCache(under home: URL) -> URL {
+        systemCacheRoot(under: home).appendingPathComponent("extension-com.apple.wallpaper.extension.image", isDirectory: true)
+    }
+
+    public static func systemAerialCache(under home: URL) -> URL {
+        systemCacheRoot(under: home).appendingPathComponent("extension-com.apple.wallpaper.extension.aerials", isDirectory: true)
+    }
+
+    public static func aerialVideos(under applicationSupport: URL) -> URL {
+        applicationSupport.appendingPathComponent("com.apple.wallpaper/aerials/videos", isDirectory: true)
     }
 
     public static func appFiles(under applicationSupport: URL) -> URL {
         applicationSupport.appendingPathComponent("WallpaperMac/LockScreen", isDirectory: true)
     }
 
+    public static func aerialBackups(in appFiles: URL) -> URL {
+        appFiles.appendingPathComponent("AerialBackups", isDirectory: true)
+    }
+
     public enum Usage: Equatable, Sendable {
         case measured(allocatedBytes: Int64, fileCount: Int)
         case missing
         case unavailable
+
+        public var allocatedBytes: Int64? {
+            switch self {
+            case .measured(let bytes, _): return bytes
+            case .missing: return 0
+            case .unavailable: return nil
+            }
+        }
+
+        func adding(_ other: Usage) -> Usage {
+            switch (self, other) {
+            case (.unavailable, _), (_, .unavailable): return .unavailable
+            case (.missing, _): return other
+            case (_, .missing): return self
+            case let (.measured(a, x), .measured(b, y)):
+                let (total, overflow) = a.addingReportingOverflow(b)
+                return overflow ? .unavailable : .measured(allocatedBytes: total, fileCount: x + y)
+            }
+        }
     }
 
     public static func measure(at directory: URL) async throws -> Usage {
@@ -31,7 +66,7 @@ public enum LockScreenStorage {
         }
     }
 
-    private static func measureFiles(at directory: URL) throws -> Usage {
+    static func measureFiles(at directory: URL) throws -> Usage {
         try Task.checkCancellation()
         guard directory.isFileURL else { return .unavailable }
         // Settings reuses the same URL when refreshing after a Finder change.

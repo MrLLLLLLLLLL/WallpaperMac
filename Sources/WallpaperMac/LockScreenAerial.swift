@@ -17,8 +17,8 @@ final class LockScreenAerial: NSObject {
     init(support: URL, refresh: @escaping () -> Void) {
         index = support.appendingPathComponent("com.apple.wallpaper/Store/Index.plist")
         store = AerialSlotStore(
-            videos: support.appendingPathComponent("com.apple.wallpaper/aerials/videos", isDirectory: true),
-            backups: LockScreenStorage.appFiles(under: support).appendingPathComponent("AerialBackups", isDirectory: true)
+            videos: LockScreenStorage.aerialVideos(under: support),
+            backups: LockScreenStorage.aerialBackups(in: LockScreenStorage.appFiles(under: support))
         )
         self.refresh = refresh
         super.init()
@@ -69,8 +69,8 @@ final class LockScreenAerial: NSObject {
     func recoveryIDs() throws -> Set<UUID> { try store.recoveryIDs() }
     func removeInterruptedStaging() throws { try store.removeInterruptedStaging() }
 
-    func install(_ movie: URL, in slot: UUID) throws {
-        try store.install(movie, in: slot)
+    func install(_ movie: URL, in slot: UUID, cacheDate: Date?) throws {
+        try store.install(movie, in: slot, cacheDate: cacheDate)
         installed.insert(slot)
         refreshPending = true
     }

@@ -29,7 +29,7 @@ WallpaperMac is a native macOS live wallpaper engine and library manager for **i
 ## Key Features
 
 - **Four wallpaper types**: Local images, videos (built-in ffmpeg fallback for codecs like AV1/VP9), local HTML projects or online URLs, and Wallpaper Engine scenes.
-- **Steam Workshop**: Browse and search anonymously with all items shown by default—including Presets. Sign in with a Steam account that owns Wallpaper Engine to download.
+- **Steam Workshop** supports guest browsing and queries Steam Community directly after sign-in. Presets are hidden by default. Downloads require a Steam account that owns Wallpaper Engine.
 - **Multi-display & queues**: Assign a fixed wallpaper or named queue per display, with sequential/random order, fixed-interval or video-completion advance, transitions, and hot-plug recovery.
 - **Interactive & power-efficient scenes**: X-ray reveal, parallax, and audio reactivity. Static scenes pause when idle to save power, and moving the pointer across displays clears the previous screen.
 - **Library organization**: Custom groups plus a smart "Ungrouped" filter, favorites, multi-tag filtering, bulk actions, missing-asset checks, and password-protected hidden wallpapers.
@@ -88,8 +88,10 @@ You can choose between two storage modes (default: **Copy to App Library**):
 ### 3. Download from Steam Workshop
 
 1. Open **"Workshop"** in the left sidebar to browse trending items, search by name, or paste a Workshop link or ID.
-2. By default, **no item types are filtered out**: scenes, web wallpapers, videos, Presets, applications, and unknown types all appear. Use the left filters to narrow by type, age rating, resolution, or tags.
-3. Click **"Sign in to Steam"** with an account that **owns Wallpaper Engine** (anonymous mode is browse-only).
+2. Filter by type, age rating, resolution, or tags. Presets are hidden by default. Select **Type → Show presets** to include them alongside regular wallpapers. Clearing filters hides presets again. Pasted links and IDs follow the same setting.
+3. Sign in with an account that owns Wallpaper Engine in **Settings → Steam Workshop** or at your first download. After SteamCMD sign-in, searches and page requests go directly to Steam Community.
+   - For account-specific results, use **Sign in to Steam Community** in the top-right corner of the Workshop and sign in on Steam’s own page. This session is separate from SteamCMD downloads. On macOS 14 and later the app can retain the Community session across launches. On macOS 13 it lasts until you quit.
+   - If the Community query fails, the app indicates when it switches to public results and offers a retry. Signing out of the download account also clears the app’s Community session.
 4. Select an item to download:
    - Standalone **videos, web wallpapers, and scenes** show a download button and import automatically when finished.
    - Dependent **Presets**, **Windows applications**, and unknown types are view-only so you don't download unplayable packages.
@@ -142,9 +144,17 @@ Turn on **Sync Current Wallpaper to Lock Screen** under **Settings → Interacti
 - **Independent displays** require different Aerials. Turn off **Show on all Spaces** in [Wallpaper settings](https://support.apple.com/guide/mac-help/mchlp1103/mac), select a different fixed Aerial for each display, wait for downloads to finish and click **Retry** in WallpaperMac. Displays that share an Aerial show the same picture, with priority given to the main display.
 - **Sync Hidden Wallpapers** is off by default. Unlock hidden mode in the library and confirm this option separately in lock screen settings. Each time you unlock hidden mode, anyone looking at the lock screen may see those wallpapers. Leaving hidden mode or revoking consent cancels pending private exports and attempts to restore the originals. macOS may retain cached images.
 - **Upgrading from still sync to Aerials** requires a new confirmation. If the previous desktop image is unavailable, select an Aerial for each affected display, return to WallpaperMac, click **Retry** and enable sync. The app keeps any snapshot still in use until you change that wallpaper.
-- **Older macOS**: Uses a still. Identical frames reuse the same file, queue updates are limited to once every six hours per display, and new stills stop when the readable macOS image cache reaches 1 GiB. Desktop rotation is not affected.
-- **Measure Storage** shows the size and file count of the shared macOS image cache and WallpaperMac’s lock screen files separately. Click **Open in Finder** on either row to open its folder, or hover over the button to see the full path.
-- **Clean Lock Screen Cache…** previews the estimated count and size of old BMP images. The shared cache can include images from other apps. After confirmation, WallpaperMac moves eligible images to the Trash. It keeps recognizable current images, files used within the last hour and the three newest images per resolution. The database, original wallpapers and Aerial backups stay intact. Check your desktop and lock screen before deleting those images from the Trash to reclaim space. macOS may rebuild some cached images.
+- **Older macOS versions** use a still. Identical frames reuse the same file. Each display updates its queued still at most once every six hours. By default, new stills pause when the system image cache reaches 1 GiB. With automatic cleanup enabled, the combined limit below applies instead. Desktop rotation continues as usual.
+
+#### Lock screen storage
+
+Open **Settings → Interaction → Lock Screen** to see the macOS image and Aerial caches separately and in total. Refresh the measurements or open individual folders in Finder. WallpaperMac’s lock screen files include Aerial recovery backups and appear separately, outside the system cache limit.
+
+- **Total limit** triggers cleanup. **Clean down to** sets the target. Both values are editable in GiB to three decimal places and default to 5 and 4. The target must be nonnegative and below the limit. For example, 10 and 6 start cleanup at 10 GiB and aim for 6 GiB.
+- **Automatic cleanup** starts off. Saving limits alone keeps it off. After confirmation, WallpaperMac checks at startup, when settings are saved, after sync writes or wake, and about every five minutes while running. At the limit it **permanently deletes** eligible BMP files, least recently used first, bypassing the Trash.
+- **Clean Lock Screen Cache…** previews the estimated file count and size. Confirming moves all revalidated candidates to the Trash regardless of the automatic target. Check your desktop and lock screen before deleting those images from the Trash to reclaim space.
+
+Both macOS caches can include other apps’ wallpapers. Both cleanup modes skip identified current images, open files and images used within the last hour. They retain the three newest images per resolution, separately for each Aerial slot. Original images, videos, backups and databases stay intact. Protected files may keep usage above the target, and macOS may rebuild cached images.
 
 > **Scope**: Aerial sync backs up and temporarily replaces the downloaded Aerial videos selected by your displays. The desktop and screen saver may show the same wallpaper. Turning sync off or quitting normally restores the originals when possible. Do not delete `~/Library/Application Support/WallpaperMac/LockScreen/AerialBackups/` before restoration completes. FileVault and the pre-boot login screen aren't changed. Web snapshots can contain private content.
 

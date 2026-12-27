@@ -283,9 +283,7 @@ func testLockScreenCleanupRequiresAStablePreview() async throws {
     let nested = root.appendingPathComponent("nested")
     try fm.createDirectory(at: nested, withIntermediateDirectories: true)
     try Data("database".utf8).write(to: database)
-    // BMP file header with a little-endian file size of 8192.
-    var bitmap = Data([0x42, 0x4d, 0, 32, 0, 0])
-    bitmap.append(Data(repeating: 15, count: 8186))
+    let bitmap = cacheFixtureBitmap()
     try bitmap.write(to: unknown)
     func image(_ id: Int, group: String = "1600-2560-0", active: Bool = false, recent: Bool = false) throws -> URL {
         let time = active ? stamp : stamp.addingTimeInterval(-Double(id + 10))

@@ -1,5 +1,6 @@
 #!/bin/zsh
 set -euo pipefail
+export WALLPAPERMAC_TEST_DISABLE_AUTO_CLEANUP=1
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/dist/WallpaperMac.app"
@@ -91,6 +92,9 @@ printf '%s\n' '== Scene audio permission behavior =='
 
 printf '%s\n' '== Update scheduling and notifications =='
 ./scripts/update-runtime-test.sh
+
+printf '%s\n' '== Steam Workshop query sessions =='
+./scripts/workshop-session-runtime-test.sh
 
 printf '%s\n' '== Debug build =='
 swift build

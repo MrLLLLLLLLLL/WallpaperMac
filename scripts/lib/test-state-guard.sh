@@ -24,6 +24,8 @@ WM_CONFIG_EXISTED=0
 WM_STATE_GUARD_RESTORED=0
 
 wm_state_guard_init() {
+    # Suppress the real cache timer without rewriting either user limit.
+    export WALLPAPERMAC_TEST_DISABLE_AUTO_CLEANUP=1
     WM_STATE_GUARD_RESTORED=0
     WM_STATE_GUARD_DIR="$1"
     WM_DEFAULTS_BACKUP="$WM_STATE_GUARD_DIR/defaults.plist"

@@ -87,11 +87,17 @@ actor SteamLoginService {
             // or an old Steam cache; otherwise a failed attempt can look logged in.
             try Task.checkCancellation()
             if result.failure == nil && result.signInAccepted && result.exitedSuccessfully {
+                let previous = sessionStore.savedUsername
                 try sessionStore.writeSessionMarker(
                     username: trimmedUser,
                     configuration: context.sessionConfiguration
                 )
                 sessionStore.saveUsername(trimmedUser)
+                if let previous, previous.caseInsensitiveCompare(trimmedUser) != .orderedSame {
+                    await SteamWorkshopSession.shared.signOut()
+                } else {
+                    await SteamWorkshopSession.shared.resetClient()
+                }
                 return
             }
 
@@ -112,12 +118,13 @@ actor SteamLoginService {
         throw LoginError.exitedWithoutConfirmation
     }
 
-    func logout() throws {
+    func logout() async throws {
         let context = WorkshopDownloadCoordinator.Context(
             rootDirectory: WorkshopDownloadCoordinator.defaultRootDirectory(),
             credentials: nil
         )
         try sessionStore.logout(configuration: context.sessionConfiguration)
+        await SteamWorkshopSession.shared.signOut()
     }
 
     private func runLoginAttempt(

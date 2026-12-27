@@ -138,7 +138,7 @@ public struct AerialSlotStore: Sendable {
         }
     }
 
-    public func install(_ movie: URL, in id: UUID? = nil) throws {
+    public func install(_ movie: URL, in id: UUID? = nil, cacheDate: Date? = nil) throws {
         let slots = try downloadedSlots(matching: id)
         _ = try checkFile(movie)
         try fm.createDirectory(at: backups, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -170,6 +170,11 @@ public struct AerialSlotStore: Sendable {
                 let staged = backups.appendingPathComponent(".\(UUID()).partial")
                 try clone(movie, to: staged)
                 defer { try? fm.removeItem(at: staged) }
+                // Only the private clone may receive the reusable timestamp.
+                // Record its ownership signature after setting the date.
+                if let cacheDate {
+                    try fm.setAttributes([.modificationDate: cacheDate], ofItemAtPath: staged.path)
+                }
                 for key in ["SourceURL", "LastETag"] {
                     if let value = try attribute(key, at: original) {
                         try setAttribute(key, data: value, at: staged)
